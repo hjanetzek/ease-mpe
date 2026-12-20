@@ -1,7 +1,7 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-20):**
-- **Phase 1 (the MPE grid MVP) is done** on the branch `phase1-mvp`: the `ease_mpe` package
+- **Phase 1 (the MPE grid MVP) is done** (on main since 2026-12-20): the `ease_mpe` package
   (scaler, mapper, voices, MPE out, instrument, touch, ALSA, control socket), the QML play mode
   (KeyGrid filling the window, the settings bar, the MIDI monitor), the headless test path
   (`--no-gui`, offscreen screenshots, `--touch`, `--dump`, `--control`, `--midi-out-file`) and
@@ -11,6 +11,7 @@
   run into `aseqdump` (MCM, bend ranges, note with initial expression, bends, CC74, note offs).
   **Not yet checked on a real touchscreen** (the Duet, the X1 Yoga) nor with a synth by ear.
 - **Next:**
+  - packages for Arch and Nura (device-testing session), and the library split so the keygrid can be embedded in the zynthian Qt6 port (with the qt6-port session);
   - play it on the Duet / X1 Yoga (Wayland): touch ids and positions from MultiPointTouchArea, the
     feel of the in-tune band (default 0.3 of a cell) with the Duet's 0.7 s touch-down lock, the
     default grid size for 10" (12 × 6), the top bar's size for fingers;
