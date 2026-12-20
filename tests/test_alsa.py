@@ -17,7 +17,11 @@ NAME = f"ease-mpe (unittest {os.getpid()})"
 @unittest.skipUnless(alsa_seq.available(), "no ALSA sequencer")
 class AlsaTest(unittest.TestCase):
     def test_port_and_send(self):
-        out = alsa_seq.AlsaSeq(NAME, ["MPE out"])
+        try:
+            out = alsa_seq.AlsaSeq(NAME, ["MPE out"])
+        except alsa_seq.AlsaError as ex:
+            # /dev/snd/seq is there but can't be opened (a build chroot, no permission)
+            self.skipTest(f"no usable ALSA sequencer: {ex}")
         try:
             port = out.ports["MPE out"]
             ports = out.list_ports()

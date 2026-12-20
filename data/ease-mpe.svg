@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright (c) 2026 Hannes Janetzek. Licensed under GPLv3 or later - see COPYING -->
+<!-- The ease-mpe icon: a 4 x 3 keygrid (the keygrid's colours: tonic blue, in scale grey, outside
+     dark), one held cell with a touch ring and its glide trail. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="0" y="0" width="128" height="128" rx="20" fill="#121316"/>
+  <g transform="translate(10 24)">
+    <rect x="0" y="0" width="24" height="24" rx="3" fill="#3a3d47"/>
+    <rect x="28" y="0" width="24" height="24" rx="3" fill="#1d1e23"/>
+    <rect x="56" y="0" width="24" height="24" rx="3" fill="#3a3d47"/>
+    <rect x="84" y="0" width="24" height="24" rx="3" fill="#2f63c8"/>
+    <rect x="0" y="28" width="24" height="24" rx="3" fill="#3a3d47"/>
+    <rect x="28" y="28" width="24" height="24" rx="3" fill="#f2c14e"/>
+    <rect x="56" y="28" width="24" height="24" rx="3" fill="#3a3d47"/>
+    <rect x="84" y="28" width="24" height="24" rx="3" fill="#1d1e23"/>
+    <rect x="0" y="56" width="24" height="24" rx="3" fill="#2f63c8"/>
+    <rect x="28" y="56" width="24" height="24" rx="3" fill="#1d1e23"/>
+    <rect x="56" y="56" width="24" height="24" rx="3" fill="#9c7f32"/>
+    <rect x="84" y="56" width="24" height="24" rx="3" fill="#3a3d47"/>
+    <line x1="40" y1="40" x2="62" y2="36" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+    <circle cx="62" cy="36" r="13" fill="none" stroke="#ffffff" stroke-width="3.5"/>
+  </g>
+</svg>

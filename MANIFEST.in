@@ -1,0 +1,5 @@
+include COPYING README.md run.sh
+recursive-include doc *.md
+recursive-include data *.desktop *.svg
+recursive-include examples *.py
+recursive-include tests *.py

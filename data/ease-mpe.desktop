@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ease-mpe
+GenericName=Touch MPE Instrument
+Comment=Play MPE on a touchscreen: an isomorphic keygrid with glide and slide
+Exec=ease-mpe
+Icon=ease-mpe
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=MIDI;MPE;touch;keyboard;grid;isomorphic;
+StartupWMClass=ease-mpe
