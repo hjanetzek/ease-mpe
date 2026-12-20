@@ -58,11 +58,20 @@ typedef struct easempe easempe;
 enum easempe_mode { EASEMPE_MODE_MPE = 0, EASEMPE_MODE_CHANNEL = 1 };
 enum easempe_y_mode { EASEMPE_Y_DRAG = 0, EASEMPE_Y_ABSOLUTE = 1 };
 enum easempe_touch_kind { EASEMPE_DOWN = 0, EASEMPE_MOVE = 1, EASEMPE_UP = 2, EASEMPE_CANCEL = 3 };
+/* Where the Note On velocity comes from: the fixed velocity, or the touch's first frame's
+ * ABS_MT_PRESSURE or ABS_MT_TOUCH_MAJOR mapped from [velocity_in_min, velocity_in_max] to 1..127
+ * (the fixed velocity when the touch has no such value). */
+enum easempe_velocity_source { EASEMPE_VELOCITY_FIXED = 0, EASEMPE_VELOCITY_PRESSURE = 1, EASEMPE_VELOCITY_SIZE = 2 };
+
+/* ABI growth: the structs a caller passes in start with `size` (sizeof, as this header has it;
+ * set by the *_init functions or the caller) and are refused with -EINVAL when it differs; the
+ * structs the library fills have reserved space. */
 
 /* ---- The table: everything the playing model needs, computed by Python ------------------ */
 
 /* The settings of the expression and the MIDI channels (ease_mpe.settings.Settings, resolved). */
 typedef struct easempe_settings {
+    uint32_t size;              /* sizeof(easempe_settings) */
     int32_t mode;               /* EASEMPE_MODE_MPE or EASEMPE_MODE_CHANNEL */
     int32_t master;             /* MPE master channel, or EASEMPE_NONE (nothing sent on one) */
     int32_t members[16];        /* MPE member channels in allocation order (Settings.members()) */
@@ -77,8 +86,11 @@ typedef struct easempe_settings {
     int32_t snap;               /* the note starts in tune; X relative to the touch-down point */
     double in_tune;             /* the in-tune band, fraction of the cell width, 0..0.9 */
     int32_t y_mode;             /* EASEMPE_Y_DRAG or EASEMPE_Y_ABSOLUTE */
-    int32_t reserved0;
+    int32_t velocity_source;    /* enum easempe_velocity_source (default fixed) */
     double y_drag_range;        /* drag: cell heights for 64 steps of CC74, > 0 */
+    double velocity_in_min;     /* the raw value for velocity 1 */
+    double velocity_in_max;     /* the raw value for velocity 127 (> velocity_in_min) */
+    int32_t reserved[8];        /* 0 */
 } easempe_settings;
 
 typedef struct easempe_cell {
@@ -123,6 +135,7 @@ typedef struct easempe_table {
  * grid_width or grid_height <= 0: the grid is the whole screen. On Wayland the host passes the
  * grid's rect in screen coordinates (fullscreen: its rect in the window). */
 typedef struct easempe_transform {
+    uint32_t size;              /* sizeof(easempe_transform); easempe_transform_init sets it */
     int32_t rotation;           /* 0, 90, 180, 270 */
     int32_t flip_x;
     int32_t flip_y;
@@ -130,6 +143,7 @@ typedef struct easempe_transform {
     double matrix[6];
     double screen_width, screen_height;
     double grid_x, grid_y, grid_width, grid_height;
+    int32_t reserved[8];        /* 0 */
 } easempe_transform;
 
 /* What the touch device reports (EVIOCGABS); set by the reader when it opens the device, or by
@@ -139,11 +153,24 @@ typedef struct easempe_device_info {
     int32_t x_resolution, y_resolution;    /* units per mm, 0 unknown */
     int32_t slots;                         /* ABS_MT_SLOT max + 1 */
     int32_t pressure_min, pressure_max;    /* both 0: no ABS_MT_PRESSURE */
-    int32_t major_max, minor_max;          /* 0: no ABS_MT_TOUCH_MAJOR / MINOR */
-    int32_t reserved;
+    int32_t major_max, minor_max;          /* ABS_MT_TOUCH_MAJOR / MINOR maxima */
+    int32_t has_pressure;                  /* ABS_MT_PRESSURE present (a velocity source) */
+    int32_t has_major;                     /* ABS_MT_TOUCH_MAJOR present (a velocity source) */
+    int32_t has_minor;
+    int32_t reserved[8];
     char path[256];
     char name[128];
 } easempe_device_info;
+
+/* A candidate device (easempe_list_devices): every /dev/input/event* with multitouch positions. */
+typedef struct easempe_device_entry {
+    easempe_device_info info;  /* path, name, ranges, slots, the axes present */
+    int32_t direct;            /* INPUT_PROP_DIRECT: a touchscreen (not a touchpad) */
+    int32_t pen;               /* reports a pen or stylus */
+    int32_t protocol_b;        /* has ABS_MT_SLOT (the reader needs it) */
+    int32_t usable;            /* direct, protocol B, not a pen: what "auto" picks from */
+    int32_t reserved[8];
+} easempe_device_entry;
 
 /* One evdev event for a replay: struct input_event with fixed-size fields (the kernel's layout
  * differs between 32- and 64-bit time_t). The time is CLOCK_MONOTONIC. */
@@ -190,6 +217,7 @@ typedef struct easempe_touch_state {
     int32_t raw_pressure;       /* ABS_MT_PRESSURE, -1 unknown (stored, not used yet) */
     int32_t raw_major;          /* ABS_MT_TOUCH_MAJOR, -1 unknown */
     int32_t raw_minor;          /* ABS_MT_TOUCH_MINOR, -1 unknown */
+    int32_t reserved[4];
     double pitch;               /* the float note sounding */
     double x, y;                /* the position, grid-normalised */
     double x0, y0;              /* the touch-down position */
@@ -216,6 +244,11 @@ typedef struct easempe_stats {
     uint64_t jack_dropped;      /* lost: the JACK ring or the port buffer was full */
     uint64_t jack_late;         /* placed at offset 0 because they came too late */
     uint64_t jack_clock;        /* placed at the cycle's end: the timestamp was off the JACK clock */
+    int32_t sched_policy;       /* the engine thread's: SCHED_OTHER 0, SCHED_FIFO 1 (SCHED_RR 2); -1 not running */
+    int32_t sched_priority;     /* its priority (0 for SCHED_OTHER) */
+    int32_t rt_error;           /* why SCHED_FIFO was refused (an errno, EPERM: no RLIMIT_RTPRIO);
+                                   0: granted or not asked */
+    int32_t reserved[9];
     char jack_client[64];       /* the client's actual name */
 } easempe_stats;
 
@@ -226,6 +259,9 @@ typedef struct easempe_midi_message {
 } easempe_midi_message;
 
 uint32_t easempe_abi_version(void);
+/* sizeof a struct of this header by its name without "easempe_" ("table", "settings", "state",
+ * ...), 0 if unknown: for bindings (ctypes, cffi) to check their layouts. */
+size_t easempe_sizeof(const char *name);
 const char *easempe_version(void);
 
 void easempe_config_init(easempe_config *config);
@@ -264,9 +300,9 @@ int easempe_release_all(easempe *engine);
 /* release_all, then CC123 (All Notes Off) on every channel notes play on. */
 int easempe_reset(easempe *engine);
 
-/* A touch in grid coordinates (the scripted touches, the parity tests, a host's own source).
- * Ignored while disabled. */
-int easempe_touch(easempe *engine, int kind, int32_t id, double x, double y);
+/* A touch in grid coordinates (the scripted touches, the parity tests, a host's own source), with
+ * its raw pressure and contact size for the velocity (-1: unknown). Ignored while disabled. */
+int easempe_touch(easempe *engine, int kind, int32_t id, double x, double y, int32_t pressure, int32_t size);
 
 /* The replay path: device info, then evdev events as the device would deliver them. */
 int easempe_set_device_info(easempe *engine, const easempe_device_info *info);
@@ -296,8 +332,11 @@ int easempe_connect(easempe *engine, const char *destination_port);
 /* The grid position of a raw device position: 0, or -EINVAL for a degenerate range. */
 int easempe_map_point(const easempe_transform *transform, const easempe_device_info *info,
                       double raw_x, double raw_y, double *x, double *y);
-/* The first direct-touch multitouch device that isn't a pen (by event number): 0 and its path,
- * -ENODEV if there is none readable. Opens each /dev/input/event* read-only for its caps. */
+/* The multitouch devices (ABS_MT_POSITION_X/Y), by event number: fills up to max entries and
+ * returns how many there are (may be more than max), or a negative errno. Opens each
+ * /dev/input/event* read-only for its capabilities (unreadable ones are left out). */
+int easempe_list_devices(easempe_device_entry *entries, size_t max);
+/* The first usable one (what "auto" opens): 0 and its path, -ENODEV if there is none. */
 int easempe_find_device(char *path, size_t size);
 
 #if defined(__GNUC__)

@@ -46,7 +46,9 @@ class TouchEvent:
     x: float
     y: float
     pressure: float | None = None
+    """The raw pressure (evdev ABS_MT_PRESSURE units), None unknown; a velocity source."""
     size: float | None = None
+    """The raw contact size (ABS_MT_TOUCH_MAJOR units), None unknown; a velocity source."""
 
 
 TouchSink = Callable[[TouchEvent], None]

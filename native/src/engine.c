@@ -43,7 +43,7 @@ typedef struct command {
     int type;
     uint64_t time_us;
     union {
-        struct { int kind; int32_t id; double x, y; } touch;
+        struct { int kind; int32_t id; double x, y; int32_t pressure, size; } touch;
         easempe_input_event event;
         easempe_device_info *devinfo;
         model_table *table;
@@ -71,6 +71,7 @@ struct easempe {
     _Atomic int running;
     _Atomic int stopping;
     int realtime;
+    int rt_error;
 
     /* Engine-thread state (under proc_lock) */
     model m;
@@ -109,6 +110,22 @@ static uint64_t now_us(void)
 
 uint32_t easempe_abi_version(void) { return EASEMPE_ABI_VERSION; }
 const char *easempe_version(void) { return EASEMPE_VERSION_STRING; }
+
+size_t easempe_sizeof(const char *name)
+{
+    static const struct { const char *name; size_t size; } sizes[] = {
+        {"settings", sizeof(easempe_settings)}, {"cell", sizeof(easempe_cell)},
+        {"table", sizeof(easempe_table)}, {"transform", sizeof(easempe_transform)},
+        {"device_info", sizeof(easempe_device_info)}, {"device_entry", sizeof(easempe_device_entry)},
+        {"input_event", sizeof(easempe_input_event)}, {"config", sizeof(easempe_config)},
+        {"touch_state", sizeof(easempe_touch_state)}, {"state", sizeof(easempe_state)},
+        {"stats", sizeof(easempe_stats)}, {"midi_message", sizeof(easempe_midi_message)},
+    };
+    for (size_t i = 0; name != NULL && i < sizeof sizes / sizeof sizes[0]; i++)
+        if (strcmp(name, sizes[i].name) == 0)
+            return sizes[i].size;
+    return 0;
+}
 
 void easempe_config_init(easempe_config *c)
 {
@@ -221,7 +238,7 @@ static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_
     if (kind == EASEMPE_UP) {
         if (i >= 0)
             e->ignored[i] = e->ignored[--e->nignored];
-        else if (model_input(&e->m, EASEMPE_UP, id, 0, 0, 1, time_us))
+        else if (model_input(&e->m, EASEMPE_UP, id, 0, 0, 1, time_us, -1, -1))
             publish(e);
         return;
     }
@@ -235,7 +252,7 @@ static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_
     double x, y;
     if (easempe_map_point(&e->tf, &e->dev, slot->x, slot->y, &x, &y) != 0)
         return;
-    int changed = model_input(&e->m, kind, id, x, y, 1, time_us);
+    int changed = model_input(&e->m, kind, id, x, y, 1, time_us, slot->pressure, slot->major);
     model_touch_raw(&e->m, id, slot->pressure, slot->major, slot->minor);
     if (changed)
         publish(e);
@@ -246,9 +263,9 @@ static void set_device(easempe *e, const easempe_device_info *info, int fd)
     e->dev = *info;
     e->have_dev = 1;
     mt_init(&e->parser, info->slots > 0 ? info->slots : MT_MAX_SLOTS, fd, on_mt, e);
-    e->parser.has_pressure = info->pressure_max > info->pressure_min;
-    e->parser.has_major = info->major_max > 0;
-    e->parser.has_minor = info->minor_max > 0;
+    e->parser.has_pressure = info->has_pressure;
+    e->parser.has_major = info->has_major;
+    e->parser.has_minor = info->has_minor;
     e->nignored = 0;
 }
 
@@ -258,7 +275,7 @@ static void drop_device_touches(easempe *e)
     int changed = 0;
     for (int i = e->m.ntouches - 1; i >= 0; i--)
         if (e->m.touches[i].from_device)
-            changed |= model_input(&e->m, EASEMPE_UP, e->m.touches[i].id, 0, 0, 1, e->now_us);
+            changed |= model_input(&e->m, EASEMPE_UP, e->m.touches[i].id, 0, 0, 1, e->now_us, -1, -1);
     e->nignored = 0;
     if (changed)
         publish(e);
@@ -344,7 +361,7 @@ static void execute(easempe *e, command *c)
     switch (c->type) {
     case CMD_TOUCH:
         if (e->enabled && model_input(&e->m, c->u.touch.kind, c->u.touch.id, c->u.touch.x, c->u.touch.y, 0,
-                                      c->time_us))
+                                      c->time_us, c->u.touch.pressure, c->u.touch.size))
             publish(e);
         break;
     case CMD_EVENT:
@@ -564,6 +581,9 @@ int easempe_start(easempe *e)
         pthread_attr_setschedparam(&attr, &sp);
         err = pthread_create(&e->thread, &attr, engine_thread, e);
         e->realtime = err == 0;
+        e->rt_error = err;
+    } else {
+        e->rt_error = 0;
     }
     if (err != 0)  /* no SCHED_FIFO allowed (or asked): a normal thread */
         err = pthread_create(&e->thread, NULL, engine_thread, e);
@@ -641,7 +661,8 @@ int easempe_set_table(easempe *e, const easempe_table *table)
 
 int easempe_set_transform(easempe *e, const easempe_transform *t)
 {
-    if (t == NULL || (t->rotation != 0 && t->rotation != 90 && t->rotation != 180 && t->rotation != 270))
+    if (t == NULL || t->size != sizeof(easempe_transform) ||
+        (t->rotation != 0 && t->rotation != 90 && t->rotation != 180 && t->rotation != 270))
         return -EINVAL;
     command c = {.type = CMD_TRANSFORM};
     c.u.transform = *t;
@@ -673,7 +694,7 @@ int easempe_reset(easempe *e)
     return post(e, &c);
 }
 
-int easempe_touch(easempe *e, int kind, int32_t id, double x, double y)
+int easempe_touch(easempe *e, int kind, int32_t id, double x, double y, int32_t pressure, int32_t size)
 {
     if (kind < EASEMPE_DOWN || kind > EASEMPE_CANCEL)
         return -EINVAL;
@@ -682,6 +703,8 @@ int easempe_touch(easempe *e, int kind, int32_t id, double x, double y)
     c.u.touch.id = id;
     c.u.touch.x = x;
     c.u.touch.y = y;
+    c.u.touch.pressure = pressure < 0 ? -1 : pressure;
+    c.u.touch.size = size < 0 ? -1 : size;
     return post(e, &c);
 }
 
@@ -720,6 +743,16 @@ int easempe_get_stats(easempe *e, easempe_stats *s)
     memset(s, 0, sizeof *s);
     s->running = atomic_load(&e->running);
     s->realtime = e->realtime;
+    s->rt_error = e->rt_error;
+    s->sched_policy = -1;
+    if (s->running) {
+        int policy;
+        struct sched_param sp;
+        if (pthread_getschedparam(e->thread, &policy, &sp) == 0) {
+            s->sched_policy = policy == SCHED_FIFO ? 1 : policy == SCHED_RR ? 2 : 0;
+            s->sched_priority = sp.sched_priority;
+        }
+    }
     s->device_open = atomic_load(&e->device_open);
     s->events_read = atomic_load(&e->events_read);
     s->syn_dropped = e->parser.syn_dropped;

@@ -70,8 +70,10 @@ line from its touch-down point, a bar for the bend and the bend and CC74 values.
 - **Y: CC74 (timbre).** `--y-mode drag` (default): 64 at touch-down, up/down from there (64 steps
   per cell height, `--y-drag-range`); `--y-mode absolute`: the position in the cell, 0 at the
   bottom, 127 at the top.
-- Velocity is fixed (`--velocity`); there is no pressure yet (most touch panels have none, see the
-  research).
+- Velocity is fixed (`--velocity`); with the evdev reader it can come from the landing's pressure
+  or contact size where the panel reports one (`--velocity-source pressure|size`,
+  `--velocity-in-min/max`; doc/NATIVE.md). There is no aftertouch yet (most touch panels have no
+  usable pressure, see the research).
 
 The bar at the top holds the settings: scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,

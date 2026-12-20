@@ -164,24 +164,17 @@ static int read_caps(int fd, unsigned long *props, unsigned long *abs_bits, unsi
     return 0;
 }
 
-int evdev_open(const char *path, easempe_device_info *info)
+/* The entry of an open device: 0, or -ENOTSUP if it has no multitouch positions. */
+static int describe(int fd, const char *path, easempe_device_entry *entry)
 {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return -errno;
     unsigned long props[NLONGS(INPUT_PROP_CNT)], abs_bits[NLONGS(ABS_CNT)], key_bits[NLONGS(KEY_CNT)];
     int err = read_caps(fd, props, abs_bits, key_bits);
-    if (err == 0 && !(TEST_BIT(abs_bits, ABS_MT_SLOT) && TEST_BIT(abs_bits, ABS_MT_POSITION_X) &&
-                      TEST_BIT(abs_bits, ABS_MT_POSITION_Y)))
-        err = -ENOTSUP;  /* not a protocol B multitouch device */
-    int clock = CLOCK_MONOTONIC;
-    if (err == 0 && ioctl(fd, EVIOCSCLOCKID, &clock) < 0)
-        err = -errno;
-    if (err != 0) {
-        close(fd);
+    if (err != 0)
         return err;
-    }
-    memset(info, 0, sizeof *info);
+    if (!TEST_BIT(abs_bits, ABS_MT_POSITION_X) || !TEST_BIT(abs_bits, ABS_MT_POSITION_Y))
+        return -ENOTSUP;
+    memset(entry, 0, sizeof *entry);
+    easempe_device_info *info = &entry->info;
     snprintf(info->path, sizeof info->path, "%s", path);
     if (ioctl(fd, EVIOCGNAME(sizeof info->name - 1), info->name) < 0)
         info->name[0] = 0;
@@ -196,16 +189,45 @@ int evdev_open(const char *path, easempe_device_info *info)
         info->y_max = a.maximum;
         info->y_resolution = a.resolution;
     }
-    if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) == 0)
+    if (TEST_BIT(abs_bits, ABS_MT_SLOT) && ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) == 0)
         info->slots = a.maximum + 1;
     if (TEST_BIT(abs_bits, ABS_MT_PRESSURE) && ioctl(fd, EVIOCGABS(ABS_MT_PRESSURE), &a) == 0) {
+        info->has_pressure = 1;
         info->pressure_min = a.minimum;
         info->pressure_max = a.maximum;
     }
-    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MAJOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &a) == 0)
+    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MAJOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &a) == 0) {
+        info->has_major = 1;
         info->major_max = a.maximum;
-    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MINOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MINOR), &a) == 0)
+    }
+    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MINOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MINOR), &a) == 0) {
+        info->has_minor = 1;
         info->minor_max = a.maximum;
+    }
+    entry->direct = (int32_t)TEST_BIT(props, INPUT_PROP_DIRECT);
+    entry->pen = TEST_BIT(key_bits, BTN_TOOL_PEN) || TEST_BIT(key_bits, BTN_STYLUS);
+    entry->protocol_b = (int32_t)TEST_BIT(abs_bits, ABS_MT_SLOT);
+    entry->usable = evdev_caps_match(props, abs_bits, key_bits);
+    return 0;
+}
+
+int evdev_open(const char *path, easempe_device_info *info)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    easempe_device_entry entry;
+    int err = describe(fd, path, &entry);
+    if (err == 0 && !entry.protocol_b)
+        err = -ENOTSUP;  /* not a protocol B multitouch device */
+    int clock = CLOCK_MONOTONIC;
+    if (err == 0 && ioctl(fd, EVIOCSCLOCKID, &clock) < 0)
+        err = -errno;
+    if (err != 0) {
+        close(fd);
+        return err;
+    }
+    *info = entry.info;
     return fd;
 }
 
@@ -215,34 +237,62 @@ static int event_number(const char *name)
         return -1;
     char *end;
     long n = strtol(name + 5, &end, 10);
-    return *end == 0 && end != name + 5 ? (int)n : -1;
+    return *end == 0 && end != name + 5 && n >= 0 && n < 100000 ? (int)n : -1;
+}
+
+static int cmp_int(const void *a, const void *b)
+{
+    return *(const int *)a - *(const int *)b;
+}
+
+int evdev_list(const char *dir, easempe_device_entry *entries, size_t max, int usable_only)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL)
+        return -errno;
+    int numbers[1024];
+    size_t n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < sizeof numbers / sizeof numbers[0]) {
+        int num = event_number(de->d_name);
+        if (num >= 0)
+            numbers[n++] = num;
+    }
+    closedir(d);
+    qsort(numbers, n, sizeof numbers[0], cmp_int);
+    int count = 0;
+    for (size_t i = 0; i < n; i++) {
+        char path[300];
+        snprintf(path, sizeof path, "%s/event%d", dir, numbers[i]);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        easempe_device_entry entry;
+        int err = describe(fd, path, &entry);
+        close(fd);
+        if (err != 0 || (usable_only && !entry.usable))
+            continue;
+        if ((size_t)count < max)
+            entries[count] = entry;
+        count++;
+    }
+    return count;
+}
+
+int easempe_list_devices(easempe_device_entry *entries, size_t max)
+{
+    return evdev_list("/dev/input", entries, max, 0);
 }
 
 int easempe_find_device(char *path, size_t size)
 {
-    DIR *dir = opendir("/dev/input");
-    if (dir == NULL)
-        return -errno;
-    int best = -1;
-    struct dirent *d;
-    while ((d = readdir(dir)) != NULL) {
-        int n = event_number(d->d_name);
-        if (n < 0 || (best >= 0 && n >= best))
-            continue;
-        char p[300];
-        snprintf(p, sizeof p, "/dev/input/%s", d->d_name);
-        int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0)
-            continue;
-        unsigned long props[NLONGS(INPUT_PROP_CNT)], abs_bits[NLONGS(ABS_CNT)], key_bits[NLONGS(KEY_CNT)];
-        if (read_caps(fd, props, abs_bits, key_bits) == 0 && evdev_caps_match(props, abs_bits, key_bits))
-            best = n;
-        close(fd);
-    }
-    closedir(dir);
-    if (best < 0)
+    easempe_device_entry first;
+    int n = evdev_list("/dev/input", &first, 1, 1);
+    if (n < 0)
+        return n;
+    if (n == 0)
         return -ENODEV;
-    if ((size_t)snprintf(path, size, "/dev/input/event%d", best) >= size)
+    if ((size_t)snprintf(path, size, "%s", first.info.path) >= size)
         return -ENAMETOOLONG;
     return 0;
 }

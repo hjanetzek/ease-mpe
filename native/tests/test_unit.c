@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "easempe.h"
 #include "evdev.h"
@@ -88,6 +89,7 @@ typedef struct table_buf {
 static void default_settings(easempe_settings *s)
 {
     memset(s, 0, sizeof *s);
+    s->size = sizeof *s;
     s->mode = EASEMPE_MODE_MPE;
     s->master = 0;
     for (int i = 0; i < 15; i++)
@@ -104,6 +106,9 @@ static void default_settings(easempe_settings *s)
     s->in_tune = 0.3;
     s->y_mode = EASEMPE_Y_DRAG;
     s->y_drag_range = 1.0;
+    s->velocity_source = EASEMPE_VELOCITY_FIXED;
+    s->velocity_in_min = 0;
+    s->velocity_in_max = 127;
 }
 
 static easempe_table *chromatic(table_buf *b, int columns, int rows)
@@ -335,6 +340,34 @@ static void test_in_tune(void)
     chromatic(&b, 12, 6);
     b.t.settings.members[1] = 1;
     CHECK(model_table_copy(&b.t, &err) == NULL);  /* a member twice */
+    chromatic(&b, 12, 6);
+    b.t.settings.size = 8;
+    CHECK(model_table_copy(&b.t, &err) == NULL);  /* the settings' size */
+    chromatic(&b, 12, 6);
+    b.t.settings.velocity_source = EASEMPE_VELOCITY_PRESSURE;
+    b.t.settings.velocity_in_max = 0;
+    CHECK(model_table_copy(&b.t, &err) == NULL);  /* an empty velocity range */
+    b.t.settings.velocity_source = 3;
+    b.t.settings.velocity_in_max = 127;
+    CHECK(model_table_copy(&b.t, &err) == NULL);
+}
+
+static void test_velocity(void)
+{
+    easempe_settings s;
+    default_settings(&s);
+    CHECK_EQ(model_velocity(&s, 50, 9), 100);  /* fixed */
+    s.velocity_source = EASEMPE_VELOCITY_PRESSURE;
+    s.velocity_in_min = 10;
+    s.velocity_in_max = 60;
+    CHECK_EQ(model_velocity(&s, -1, 9), 100);  /* unknown: the fixed one */
+    CHECK_EQ(model_velocity(&s, 0, 9), 1);
+    CHECK_EQ(model_velocity(&s, 10, 9), 1);
+    CHECK_EQ(model_velocity(&s, 35, 9), 64);
+    CHECK_EQ(model_velocity(&s, 60, 9), 127);
+    CHECK_EQ(model_velocity(&s, 99, 9), 127);
+    s.velocity_source = EASEMPE_VELOCITY_SIZE;
+    CHECK_EQ(model_velocity(&s, 99, 22), 1 + model_round(12.0 / 50 * 126));
 }
 
 /* ---- The model ----------------------------------------------------------------------------- */
@@ -358,35 +391,35 @@ static void test_model_mpe(void)
            0xB2, 101, 0, 0xB2, 100, 0, 0xB2, 6, 48, 0xB2, 38, 0, 0xB2, 101, 127, 0xB2, 100, 127,
            0xB0, 101, 0, 0xB0, 100, 0, 0xB0, 6, 2, 0xB0, 38, 0, 0xB0, 101, 127, 0xB0, 100, 127);
     /* a note: the rest values, then the Note On */
-    model_input(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     LOG_IS(&l, 0xE1, 0x00, 0x40, 0xB1, 74, 64, 0xD1, 0, 0x91, 48, 100);
     /* a glide of a cell: +1 semitone; Y up half a cell: CC74 96 */
-    model_input(&m, EASEMPE_MOVE, 1, cx(src, 1, 0.5), cy(src, 0, 1.0), 0, 0);
+    model_input(&m, EASEMPE_MOVE, 1, cx(src, 1, 0.5), cy(src, 0, 1.0), 0, 0, -1, -1);
     LOG_IS(&l, 0xE1, 0x2B, 0x41, 0xB1, 74, 96);
-    model_input(&m, EASEMPE_MOVE, 1, cx(src, 1, 0.5), cy(src, 0, 1.0), 0, 0);
+    model_input(&m, EASEMPE_MOVE, 1, cx(src, 1, 0.5), cy(src, 0, 1.0), 0, 0, -1, -1);
     LOG_EMPTY(&l);  /* no repeats */
     /* two more: the third steals the oldest */
-    model_input(&m, EASEMPE_DOWN, 2, cx(src, 4, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_DOWN, 2, cx(src, 4, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     LOG_IS(&l, 0xE2, 0x00, 0x40, 0xB2, 74, 64, 0xD2, 0, 0x92, 52, 100);
-    model_input(&m, EASEMPE_DOWN, 3, cx(src, 7, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_DOWN, 3, cx(src, 7, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     LOG_IS(&l, 0x81, 48, 64, 0xE1, 0x00, 0x40, 0xB1, 74, 64, 0xD1, 0, 0x91, 55, 100);
     CHECK(m.touches[0].stolen);
-    model_input(&m, EASEMPE_MOVE, 1, cx(src, 3, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_MOVE, 1, cx(src, 3, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     LOG_EMPTY(&l);  /* the stolen touch is silent */
-    model_input(&m, EASEMPE_UP, 1, 0, 0, 0, 0);
+    model_input(&m, EASEMPE_UP, 1, 0, 0, 0, 0, -1, -1);
     LOG_EMPTY(&l);
     /* release_all: Note Offs in touch order, then the rest values that differ */
-    model_input(&m, EASEMPE_MOVE, 2, cx(src, 4, 0.5), cy(src, 0, 0.0), 0, 0);
+    model_input(&m, EASEMPE_MOVE, 2, cx(src, 4, 0.5), cy(src, 0, 0.0), 0, 0, -1, -1);
     LOG_IS(&l, 0xB2, 74, 32);
     model_release_all(&m);
     LOG_IS(&l, 0x82, 52, 64, 0x81, 55, 64, 0xB2, 74, 64);
     /* reset: CC123 on every member */
-    model_input(&m, EASEMPE_DOWN, 4, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_DOWN, 4, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     l.len = 0;
     model_reset(&m);
     LOG_IS(&l, 0x82, 48, 64, 0xB1, 123, 0, 0xB2, 123, 0);
     /* outside the grid: nothing */
-    model_input(&m, EASEMPE_DOWN, 5, 1.0, 0.5, 0, 0);
+    model_input(&m, EASEMPE_DOWN, 5, 1.0, 0.5, 0, 0, -1, -1);
     CHECK_EQ(m.ntouches, 0);
     LOG_EMPTY(&l);
     model_set_table(&m, NULL);
@@ -408,21 +441,21 @@ static void test_model_channel(void)
     model_start(&m);
     LOG_IS(&l, 0xB3, 101, 0, 0xB3, 100, 0, 0xB3, 6, 2, 0xB3, 38, 0, 0xB3, 101, 127, 0xB3, 100, 127);
     /* C3 in row 0, the same note in row 1 col 7 - 5 = ... row 1 col 0 is F3; C3 again at row 0 */
-    model_input(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     LOG_IS(&l, 0xE3, 0x00, 0x40, 0xB3, 74, 64, 0xD3, 0, 0x93, 48, 100);
-    model_input(&m, EASEMPE_DOWN, 2, cx(src, 5, 0.5), cy(src, 0, 0.5), 0, 0);  /* F3 */
+    model_input(&m, EASEMPE_DOWN, 2, cx(src, 5, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);  /* F3 */
     LOG_IS(&l, 0x93, 53, 100);
-    model_input(&m, EASEMPE_DOWN, 3, cx(src, 0, 0.5), cy(src, 1, 0.5), 0, 0);  /* F3 again */
+    model_input(&m, EASEMPE_DOWN, 3, cx(src, 0, 0.5), cy(src, 1, 0.5), 0, 0, -1, -1);  /* F3 again */
     LOG_EMPTY(&l);
     /* the older touch's move: nothing audible */
-    model_input(&m, EASEMPE_MOVE, 1, cx(src, 0, 0.5), cy(src, 0, 1.0), 0, 0);
+    model_input(&m, EASEMPE_MOVE, 1, cx(src, 0, 0.5), cy(src, 0, 1.0), 0, 0, -1, -1);
     LOG_EMPTY(&l);
     /* the latest's: channel-wide (bend clamped at ±2) */
-    model_input(&m, EASEMPE_MOVE, 3, cx(src, 3, 0.5), cy(src, 1, 0.5), 0, 0);
+    model_input(&m, EASEMPE_MOVE, 3, cx(src, 3, 0.5), cy(src, 1, 0.5), 0, 0, -1, -1);
     LOG_IS(&l, 0xE3, 0x7F, 0x7F);
-    model_input(&m, EASEMPE_UP, 3, 0, 0, 0, 0);  /* F3 still held by 2: no Note Off; 2's expression */
+    model_input(&m, EASEMPE_UP, 3, 0, 0, 0, 0, -1, -1);  /* F3 still held by 2: no Note Off; 2's expression */
     LOG_IS(&l, 0xE3, 0x00, 0x40);
-    model_input(&m, EASEMPE_UP, 2, 0, 0, 0, 0);  /* F3 off, back to touch 1 (CC74 96) */
+    model_input(&m, EASEMPE_UP, 2, 0, 0, 0, 0, -1, -1);  /* F3 off, back to touch 1 (CC74 96) */
     LOG_IS(&l, 0x83, 53, 64, 0xB3, 74, 96);
     model_release_all(&m);
     LOG_IS(&l, 0x83, 48, 64, 0xB3, 74, 64);
@@ -437,7 +470,7 @@ static void test_model_channel(void)
     t = model_table_copy(src, &err);
     model_set_table(&m, t);
     model_start(&m);
-    model_input(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0);
+    model_input(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 0, -1, -1);
     CHECK_EQ(m.ntouches, 1);
     CHECK_EQ(m.touches[0].channel, EASEMPE_NONE);
     CHECK(!model_playable(&m));
@@ -506,7 +539,10 @@ static void test_transform(void)
     CHECK_NEAR(x, 0.5);
     CHECK_NEAR(y, 0.5);
     CHECK(easempe_map_point(&t, &d, 0, 0, &x, &y) == 0 && y < 0);  /* above the grid */
+    t.size = 4;
+    CHECK(easempe_map_point(&t, &d, 0, 0, &x, &y) < 0);  /* the transform's size */
     d.x_max = 0;
+    easempe_transform_init(&t);
     CHECK(easempe_map_point(&t, &d, 0, 0, &x, &y) < 0);
 }
 
@@ -573,6 +609,8 @@ static void duet_info(easempe_device_info *d)
     d->slots = 10;
     d->pressure_max = 127;
     d->major_max = 255;
+    d->has_pressure = 1;
+    d->has_major = 1;
     d->minor_max = 255;
     snprintf(d->name, sizeof d->name, "Goodix replay");
 }
@@ -703,11 +741,11 @@ static void test_replay(void)
     CHECK_EQ(st.enabled, 0);
 
     /* touches through easempe_touch: ignored while disabled */
-    easempe_touch(e, EASEMPE_DOWN, 1, 0.5, 0.5);
+    easempe_touch(e, EASEMPE_DOWN, 1, 0.5, 0.5, -1, -1);
     easempe_sync(e);
     LOG_EMPTY(&l);
     easempe_enable(e, 1);
-    easempe_touch(e, EASEMPE_DOWN, 1, 0.5, 0.5);
+    easempe_touch(e, EASEMPE_DOWN, 1, 0.5, 0.5, -1, -1);
     easempe_sync(e);
     CHECK(l.count == 4);
     /* a table swap releases */
@@ -716,6 +754,29 @@ static void test_replay(void)
     easempe_set_table(e, chromatic(&b, 8, 4));
     easempe_sync(e);
     CHECK(l.count == 1 && l.data[0] == 0x84);
+    /* the velocity from the first frame's pressure (the slot's 51 from the first touch) */
+    l.len = 0;
+    l.count = 0;
+    easempe_table *vt = chromatic(&b, 12, 6);
+    vt->settings.velocity_source = EASEMPE_VELOCITY_PRESSURE;
+    vt->settings.velocity_in_max = 102;
+    easempe_set_table(e, vt);
+    r.n = 0;
+    ev(&r, EV_ABS, ABS_MT_SLOT, 5);
+    ev(&r, EV_ABS, ABS_MT_TRACKING_ID, 50);
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 300);
+    ev(&r, EV_ABS, ABS_MT_POSITION_Y, 10560);
+    ev(&r, EV_ABS, ABS_MT_PRESSURE, 51);
+    syn(&r);
+    ev(&r, EV_ABS, ABS_MT_PRESSURE, 102);  /* later frames don't change it */
+    syn(&r);
+    easempe_feed_events(e, r.ev, r.n);
+    easempe_touch(e, EASEMPE_DOWN, 2, 0.5, 0.5, -1, -1);  /* no pressure: the fixed velocity */
+    easempe_sync(e);
+    CHECK(l.len == 22 && (l.data[8] & 0xF0) == 0x90 && l.data[10] == 64 && l.data[21] == 100);
+    easempe_get_state(e, &st);
+    CHECK_EQ(st.touches[0].velocity, 64);
+    CHECK_EQ(st.touches[0].raw_pressure, 102);
     easempe_midi_message mon[64];
     CHECK(easempe_read_monitor(e, mon, 64) > 20);
     easempe_destroy(e);
@@ -744,6 +805,9 @@ static void test_replay_threaded(void)
     easempe_stats s;
     easempe_get_stats(e, &s);
     CHECK(s.running);
+    CHECK(s.sched_policy == (s.realtime ? 1 : 0));
+    CHECK(!s.realtime || s.sched_priority == 60);
+    CHECK(s.realtime || s.rt_error != 0);
     CHECK_EQ(s.events_read, r.n);
     easempe_state st;
     easempe_get_state(e, &st);
@@ -777,6 +841,23 @@ static void test_caps(void)
     CHECK(!evdev_caps_match(props, abs_bits, keys));  /* a touchpad */
 }
 
+static void test_list(void)
+{
+    char dir[] = "/tmp/easempe-test-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    easempe_device_entry entries[4];
+    CHECK_EQ(evdev_list(dir, entries, 4, 0), 0);  /* empty */
+    char path[64];
+    snprintf(path, sizeof path, "%s/event3", dir);
+    FILE *f = fopen(path, "w");  /* not a device: the ioctls fail, left out */
+    fputs("x", f);
+    fclose(f);
+    CHECK_EQ(evdev_list(dir, entries, 4, 0), 0);
+    unlink(path);
+    rmdir(dir);
+    CHECK(evdev_list("/nonexistent-easempe", entries, 4, 0) < 0);
+}
+
 int main(void)
 {
     test_ring();
@@ -784,11 +865,13 @@ int main(void)
     test_voices();
     test_encoding();
     test_in_tune();
+    test_velocity();
     test_model_mpe();
     test_model_channel();
     test_transform();
     test_jack_place();
     test_caps();
+    test_list();
     test_replay();
     test_replay_threaded();
     printf("%d checks, %d failed\n", checks, failures);

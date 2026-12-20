@@ -48,7 +48,7 @@ from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
 from .output import MidiOut, TapOut, as_output
-from .settings import IN_KEY, MODE_CHANNEL, Settings, Y_ABSOLUTE
+from .settings import IN_KEY, MODE_CHANNEL, Settings, VELOCITY_PRESSURE, VELOCITY_SIZE, Y_ABSOLUTE
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
 
 MIDI_LOG = 64
@@ -321,7 +321,7 @@ class Instrument:
     def touch(self, event: TouchEvent) -> None:
         with self.lock:
             if self.native is not None:
-                self.native.touch(event.kind, event.id, event.x, event.y)
+                self.native.touch(event.kind, event.id, event.x, event.y, event.pressure, event.size)
                 return
             if event.kind == DOWN:
                 self._down(event)
@@ -346,7 +346,7 @@ class Instrument:
         pitch = self._pitch(cell, u0, u0)
         timbre = self._timbre(cell, r0, r0)
         bend = bend_value(pitch - note, self.midi.bend_range)
-        velocity = s.velocity
+        velocity = self._velocity(event)
         if self.velocity_curve is not None:
             velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
         channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, 0)
@@ -355,6 +355,16 @@ class Instrument:
         self.touches[event.id] = ActiveTouch(event.id, cell, channel, note, u0, r0, event.x, event.y,
                                              event.x, event.y, pitch, bend, timbre, 0, velocity)
         self._changed("touches")
+
+    def _velocity(self, event: TouchEvent) -> int:
+        """The Note On velocity: fixed, or the event's raw pressure / size mapped to 1..127."""
+        s = self.settings
+        raw = event.pressure if s.velocity_source == VELOCITY_PRESSURE else \
+            event.size if s.velocity_source == VELOCITY_SIZE else None
+        if raw is None or raw < 0:
+            return s.velocity
+        f = (raw - s.velocity_in_min) / (s.velocity_in_max - s.velocity_in_min)
+        return 1 + round(max(0.0, min(1.0, f)) * 126)
 
     def _pitch(self, cell: Cell, u0: float, u: float) -> float:
         v = cell.col + (u - u0) if self.settings.snap else u

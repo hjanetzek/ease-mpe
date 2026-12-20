@@ -36,6 +36,10 @@ Y_MODES = (Y_DRAG, Y_ABSOLUTE)
 MODE_MPE = "mpe"
 MODE_CHANNEL = "channel"
 MODES = (MODE_MPE, MODE_CHANNEL)
+VELOCITY_FIXED = "fixed"
+VELOCITY_PRESSURE = "pressure"
+VELOCITY_SIZE = "size"
+VELOCITY_SOURCES = (VELOCITY_FIXED, VELOCITY_PRESSURE, VELOCITY_SIZE)
 STATE_FORMAT = "ease-mpe-settings"
 STATE_VERSION = 1
 
@@ -72,6 +76,12 @@ class Settings:
     finger inside it plays the cell's exact note (Erae's "In Tune Width")."""
     velocity: int = 100
     """The fixed Note On velocity (Instrument.velocity_curve can shape it)."""
+    velocity_source: str = VELOCITY_FIXED
+    """VELOCITY_FIXED, or the touch-down event's raw ``pressure`` (VELOCITY_PRESSURE, evdev
+    ABS_MT_PRESSURE) or ``size`` (VELOCITY_SIZE, ABS_MT_TOUCH_MAJOR) mapped from
+    [velocity_in_min, velocity_in_max] to 1..127; a touch without that value gets ``velocity``."""
+    velocity_in_min: float = 0.0
+    velocity_in_max: float = 127.0
     mode: str = MODE_MPE
     """MODE_MPE (a member channel per note) or MODE_CHANNEL (plain notes on ``channel``)."""
     master: int | None = 0
@@ -179,6 +189,10 @@ class Settings:
             raise SettingsError("in_tune: 0..0.9 (of the cell width)")
         if not 1 <= self.velocity <= 127:
             raise SettingsError("velocity: 1..127")
+        if self.velocity_source not in VELOCITY_SOURCES:
+            raise SettingsError(f"velocity_source: {', '.join(VELOCITY_SOURCES)}")
+        if not self.velocity_in_max > self.velocity_in_min:
+            raise SettingsError("velocity_in_max > velocity_in_min")
         if self.mode not in MODES:
             raise SettingsError(f"mode: {' or '.join(MODES)}")
         for name in ("master", "channel"):
@@ -268,7 +282,7 @@ def _convert(key: str, value):
             return int(value)
         if key in ("member_channels", "exclude_channels"):
             return parse_channels(value)
-        if key in ("row_offset", "y_drag_range", "in_tune"):
+        if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max"):
             return float(value)
         if key in ("show_outside", "snap", "send_config"):
             return _bool(value)

@@ -7,6 +7,7 @@
 #ifndef EASEMPE_EVDEV_H
 #define EASEMPE_EVDEV_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "easempe.h"
@@ -45,6 +46,9 @@ int mt_resync(mt_parser *p);
 /* Capabilities (bit arrays as EVIOCGPROP / EVIOCGBIT give them): a direct-touch multitouch
  * device with slots and positions, and not a pen. */
 int evdev_caps_match(const unsigned long *props, const unsigned long *abs_bits, const unsigned long *key_bits);
+/* The multitouch devices of a directory (easempe_list_devices on /dev/input), by event number;
+ * usable_only: only those "auto" may pick. The count, or -errno. */
+int evdev_list(const char *dir, easempe_device_entry *entries, size_t max, int usable_only);
 /* Open read-only, non-blocking, CLOCK_MONOTONIC timestamps, the device info: the fd or -errno. */
 int evdev_open(const char *path, easempe_device_info *info);
 

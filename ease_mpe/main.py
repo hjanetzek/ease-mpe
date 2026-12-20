@@ -48,7 +48,7 @@ class _Formatter(argparse.ArgumentDefaultsHelpFormatter):
 
 
 SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", "columns", "rows", "y_mode",
-                "y_drag_range", "in_tune", "velocity", "mode", "member_count", "bend_range", "master_bend_range",
+                "y_drag_range", "in_tune", "velocity", "velocity_source", "velocity_in_min", "velocity_in_max", "mode", "member_count", "bend_range", "master_bend_range",
                 "channel_bend_range")
 
 
@@ -108,6 +108,10 @@ def parse_args(argv=None):
     e.add_argument("--in-tune", type=float, default=d.in_tune,
                    help="the in-tune band around each cell centre (fraction of the cell width, 0..0.9)")
     e.add_argument("--velocity", type=int, default=d.velocity, help="the fixed Note On velocity")
+    e.add_argument("--velocity-source", default=d.velocity_source, choices=("fixed", "pressure", "size"),
+                   help="the velocity from the landing's raw pressure or contact size (evdev, --native-device)")
+    e.add_argument("--velocity-in-min", type=float, default=d.velocity_in_min, help="the raw value for velocity 1")
+    e.add_argument("--velocity-in-max", type=float, default=d.velocity_in_max, help="the raw value for velocity 127")
     m = p.add_argument_group("MIDI")
     m.add_argument("--mode", default=d.mode, choices=MODES,
                    help="mpe: a member channel per note; channel: plain notes on --channel, the latest touch's "
@@ -306,8 +310,9 @@ def main(argv=None) -> int:
         engine.start()
         instrument.attach_native(engine, send_config=False)
         stats = engine.stats()
-        status = (f"native: libeasempe {native.library_path()}, thread {'SCHED_FIFO' if stats['realtime'] else 'normal'}"
-                  f", device {args.native_device or 'none'}")
+        sched = f"{stats['sched']} {stats['sched_priority']}" if stats["realtime"] else \
+            f"{stats['sched']} (SCHED_FIFO refused: {stats['rt_error_text']})" if stats["rt_error"] else stats["sched"]
+        status = f"native: libeasempe {native.library_path()}, thread {sched}, device {args.native_device or 'none'}"
         if args.jack:
             status += f", JACK {stats['jack_client'] + ':mpe_out' if stats['jack_active'] else 'not available'}"
             for target in args.jack_connect:

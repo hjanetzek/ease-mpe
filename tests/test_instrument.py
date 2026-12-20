@@ -275,6 +275,29 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.hexes(), [])
 
 
+class VelocityTest(unittest.TestCase):
+    """The velocity from the landing's raw pressure or contact size (off by default)."""
+
+    def velocities(self, events, **changes):
+        from ease_mpe.output import RecordingOut
+        from ease_mpe.touch import TouchEvent
+        out = RecordingOut()
+        inst = Instrument(out, Settings().updated(**changes))
+        for i, (pressure, size) in enumerate(events):
+            inst.touch(TouchEvent("down", i, (i + 0.5) / 12, 0.5, pressure, size))
+        return [c[3] for c in out.calls if c[0] == "note_on"]
+
+    def test_sources(self):
+        events = [(0, 5), (35, None), (60, 22), (None, 40), (200, -1)]
+        self.assertEqual(self.velocities(events), [100] * 5)
+        self.assertEqual(self.velocities(events, velocity_source="pressure", velocity_in_min=10, velocity_in_max=60),
+                         [1, 64, 127, 100, 127])
+        self.assertEqual(self.velocities(events, velocity_source="size", velocity_in_min=10, velocity_in_max=60),
+                         [1, 100, 1 + round(12 / 50 * 126), 1 + round(30 / 50 * 126), 100])
+        with self.assertRaises(SettingsError):
+            Settings().updated(velocity_source="force")
+
+
 class TouchScriptTest(unittest.TestCase):
     def test_parse(self):
         a = parse_touch("down id=2 x=0.25 y=0.5")

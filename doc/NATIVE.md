@@ -86,12 +86,27 @@ coordinates normalised to the grid (x from the left, y from the top) and CLOCK_M
 microseconds. Functions return 0 or a negative errno. The structs carry no pointers the library
 keeps: `set_table` copies.
 
+**ABI growth.** Every struct a caller passes in starts with `size` (`easempe_config`,
+`easempe_table`, `easempe_settings` inside it, `easempe_transform`); the `*_init` functions set
+it, and a struct whose `size` differs from the library's is refused with `-EINVAL`. The
+structs the library fills (`easempe_state` and its touches, `easempe_stats`,
+`easempe_device_info`, `easempe_device_entry`) and the settings and transform carry reserved
+space for later fields. `easempe_sizeof("table")` (and every other struct name without the
+`easempe_` prefix) gives the library's sizes: `native.py` refuses a library whose layouts differ
+from its ctypes structs. The ABI version is 1 (`EASEMPE_ABI_VERSION`, soname
+`libeasempe.so.1`); it was not released before these additions, so it stays 1.
+
 ## Threads
 
 - **The engine thread** owns the playing model, the evdev reader and the outputs' producer side.
   `easempe_start` asks for SCHED_FIFO (priority 60 by default, `rt_priority`; 0: don't ask); if
-  that is refused (no RLIMIT_RTPRIO, no CAP_SYS_NICE) it runs as a normal thread, and
-  `easempe_stats.realtime` says which. It sleeps in `poll()` on the device and an eventfd.
+  that is refused it runs as a normal thread. `easempe_stats` says what it got: `realtime`,
+  `sched_policy` (0 SCHED_OTHER, 1 SCHED_FIFO; -1 not running), `sched_priority`, and
+  `rt_error`, the errno of the refusal (EPERM: the process may not use priority 60). It
+  needs **`RLIMIT_RTPRIO` of at least 60** (or CAP_SYS_NICE; root has it, unless a systemd
+  unit drops it): a limits entry such as `@audio - rtprio 95` in
+  `/etc/security/limits.d/`, or `LimitRTPRIO=60` (or more) in the service's systemd unit.
+  The app's status bar shows the result. It sleeps in `poll()` on the device and an eventfd.
 - **Control calls** (`set_table`, `set_transform`, `enable`, `touch`, `send_config`,
   `release_all`, `reset`, `feed_events`) may come from any thread. They post a command to a
   queue (a mutex with priority inheritance, held only to copy the command) and wake the engine
@@ -166,8 +181,23 @@ evdev timestamp.
   channel mode (or none: nothing playable), `send_config`, the three bend ranges, the velocity,
   snap, the in-tune band, the Y mode and drag range.
 
-Not in C: `Instrument.velocity_curve` (the native engine plays the fixed velocity), the role
-colours and the lit cells (Python computes those from the touches it polls).
+Not in C: `Instrument.velocity_curve` (a Python hook; the native engine doesn't call it), the
+role colours and the lit cells (Python computes those from the touches it polls).
+
+### Velocity from pressure or contact size (optional)
+
+Off by default (`velocity_source` fixed: every Note On has `velocity`). Where the device
+reports `ABS_MT_PRESSURE` or `ABS_MT_TOUCH_MAJOR` (`easempe_device_info.has_pressure`,
+`has_major`; also in `native.list_devices()`), the setting `velocity_source` "pressure" or
+"size" (C: `EASEMPE_VELOCITY_PRESSURE` / `_SIZE`) takes the touch's value **at its first
+frame** and maps it linearly from `[velocity_in_min, velocity_in_max]` to 1..127, clamped:
+`1 + round(clamp((raw - min) / (max - min), 0, 1) * 126)`. A touch without that value gets the
+fixed velocity. Later frames don't change the velocity (the raw values stay in the state).
+
+The Python path does the same with `TouchEvent.pressure` / `size` (raw device units), so the
+parity holds; the parity tests cover both sources (injected touches and evdev replays). On the
+Duet the pressure settles only about 0.3 s after landing (research addendum), so the first
+frame's value says little there; it is meant for panels with a real force or size signal.
 
 ## The coordinate transform
 
@@ -215,6 +245,12 @@ bytes in every case (the parity tests check it).
   `/dev/input/event*` (by number) with `INPUT_PROP_DIRECT`, `ABS_MT_SLOT` and
   `ABS_MT_POSITION_X/Y`, and without `BTN_TOOL_PEN` / `BTN_STYLUS` (not a pen, not a touchpad).
   `easempe_find_device` gives that path without an engine.
+- **A choice:** `easempe_list_devices(entries, max)` lists every device with multitouch
+  positions, by event number: path, name, ranges and resolution, slots, the axes present
+  (`has_pressure`, `has_major`, `has_minor` and their ranges), `direct` (a touchscreen, not a
+  touchpad), `pen`, `protocol_b` (has slots) and `usable` (what "auto" picks from). Python:
+  `native.list_devices()` (dicts). zynthian shows the usable ones and passes the chosen path as
+  `config.device`. Listing opens each `/dev/input/event*` read-only for its capabilities.
 - The device is opened **read-only, without EVIOCGRAB**: the compositor and Qt still get every
   touch (to draw, and for the rest of the UI). The QML touch area over the grid must be off
   while the engine reads the device (`KeyGrid.inputEnabled: false`; the standalone binds it to
@@ -241,18 +277,21 @@ bytes in every case (the parity tests check it).
 
   For packagers: this is a choice for the system, not something the package should install by
   default (it lets the logged-in user read the touchscreen, including what is typed on an
-  on-screen keyboard). Document it, or ship it disabled. SCHED_FIFO needs `RLIMIT_RTPRIO`
-  (e.g. the `realtime` / `audio` group's limits); without it the engine runs normally.
+  on-screen keyboard). Document it, or ship it disabled. SCHED_FIFO needs `RLIMIT_RTPRIO` >= 60
+  (see "Threads"); without it the engine runs as a normal thread.
 
 ## Python: the binding and the switch
 
 `ease_mpe.native.NativeEngine(jack=False, jack_suffix=None, device=None, sink=None,
 rt_priority=60)` wraps an engine: `start`, `stop`, `close`, `set_table(grid, settings)`,
 `set_transform(rotation=, flip_x=, flip_y=, matrix=, screen=(w, h), grid_rect=(x, y, w, h))`,
-`enable`, `send_config`, `release_all`, `reset`, `touch(kind, id, x, y)`, `sync`, `seq`,
+`enable`, `send_config`, `release_all`, `reset`, `touch(kind, id, x, y, pressure=None,
+size=None)`, `sync`, `seq`,
 `state()`, `read_monitor()`, `stats()`, `device_info()`, `connect(port)`; for the replay
 `set_device_info(native.device_info(...))` and `feed_events([(sec, usec, type, code, value),
-...])`; `native.map_point(transform, info, x, y)` is the C transform.
+...])`; `native.map_point(transform, info, x, y)` is the C transform; `native.list_devices()`,
+`native.find_device()` the devices; `stats()` adds `sched` ("SCHED_FIFO", "SCHED_OTHER",
+"none") and `rt_error_text`.
 
 **The instrument switches** with `Instrument.attach_native(engine, send_config=True)` and back
 with `detach_native()`:
@@ -342,5 +381,8 @@ def hide(self, chain):
   transform) is not checked yet; nor the feel of the timing on the device.
 - Only the keygrid element; drum pads, faders and other elements (phase 2) will extend the
   table.
-- Velocity is fixed; Z (pressure, contact size) is read and kept but not played.
+- Velocity from pressure or size is optional and only at the landing; aftertouch (Z during the
+  touch) is read and kept but not played.
+- A table swap releases every held note. Keeping the voices whose cells still map to the same
+  note and channel (e.g. a colour or Y-mode change) is a possible later improvement.
 - Protocol A (no slots) and single-touch devices aren't supported by the reader.

@@ -7,6 +7,7 @@ the native engine attached (its byte sink) must give identical MIDI bytes and th
 Also the evdev replay (the Duet's characteristics) against the Python model fed with the C
 transform's positions. Skipped without the library (build it: native/README or doc/NATIVE.md)."""
 
+import ctypes
 import random
 import unittest
 
@@ -44,6 +45,8 @@ VARIANTS = [
     {"mode": "channel", "channel": None},
     {"velocity": 1, "bend_range": 24, "master_bend_range": 12},
     {"octave": 9, "rows": 8},  # notes above 127: not playable
+    {"velocity_source": "pressure", "velocity_in_min": 20, "velocity_in_max": 90},
+    {"velocity_source": "size", "velocity_in_min": 3, "velocity_in_max": 40, "mode": "channel", "channel": 2},
 ]
 
 
@@ -68,8 +71,8 @@ class Pair:
         fn(self.py)
         fn(self.nat)
 
-    def touch(self, kind, touch_id, x, y):
-        event = TouchEvent(kind, touch_id, x, y)
+    def touch(self, kind, touch_id, x, y, pressure=None, size=None):
+        event = TouchEvent(kind, touch_id, x, y, pressure, size)
         self.py.touch(event)
         self.nat.touch(event)
 
@@ -184,7 +187,9 @@ class ParityTest(unittest.TestCase):
                 elif r < 0.25 or not held:
                     tid = rng.randrange(1, 14)
                     x, y = rng.uniform(-0.05, 1.05), rng.uniform(-0.05, 1.05)
-                    p.touch("down", tid, x, y)
+                    pressure = rng.choice((None, rng.randrange(0, 128)))
+                    size = rng.choice((None, rng.randrange(0, 60)))
+                    p.touch("down", tid, x, y, pressure, size)
                     held[tid] = (x, y)
                 elif r < 0.4:
                     tid = rng.choice(list(held))
@@ -210,7 +215,7 @@ class ParityTest(unittest.TestCase):
             p.both(lambda i: i.start())
             for k in range(8):
                 x, y = rng.random(), rng.random()
-                p.touch("down", k, x, y)
+                p.touch("down", k, x, y, rng.randrange(0, 128), rng.randrange(0, 60))
                 for _ in range(10):
                     x, y = x + rng.uniform(-0.05, 0.05), y + rng.uniform(-0.05, 0.05)
                     p.touch("move", k, x, y)
@@ -224,20 +229,22 @@ class ReplayTest(unittest.TestCase):
     reader against the Python model fed with the C transform's positions, frame by frame (the ups
     first, then the downs and moves in slot order, as the reader reports them)."""
 
-    def run_replay(self, transform, seed):
+    def run_replay(self, transform, seed, **changes):
         rng = random.Random(seed)
         info = native.device_info(7200, 11520, slots=10, resolution=53, pressure_max=127, major_max=255)
         rec = RecordingOut()
-        py = Instrument(rec, Settings())
+        settings = Settings().updated(**changes)
+        py = Instrument(rec, settings)
         got = []
         engine = native.NativeEngine(sink=lambda t, data: got.append(data))
         try:
-            nat = Instrument(None, Settings())
+            nat = Instrument(None, settings)
             nat.attach_native(engine, send_config=False)
             engine.set_device_info(info)
             engine.set_transform(transform)
             engine.enable(True)
             slots: dict[int, list] = {}  # slot -> [tid, x, y]
+            raw = {}  # slot -> [pressure, major]: kept across contacts, as the kernel does
             next_tid = 100
             t_us = 10_000_000
             events = []
@@ -262,8 +269,14 @@ class ReplayTest(unittest.TestCase):
                     elif what == "down":
                         x, y = rng.randrange(0, 7201), rng.randrange(0, 11521)
                         slots[slot] = [next_tid, x, y]
-                        evs += [(ABS_MT_TRACKING_ID, next_tid), (ABS_MT_POSITION_X, x), (ABS_MT_POSITION_Y, y),
-                                (ABS_MT_PRESSURE, rng.randrange(0, 128))]
+                        evs += [(ABS_MT_TRACKING_ID, next_tid), (ABS_MT_POSITION_X, x), (ABS_MT_POSITION_Y, y)]
+                        r = raw.setdefault(slot, [None, None])
+                        if rng.random() < 0.8:  # sometimes unchanged: the slot's last value counts
+                            r[0] = rng.randrange(0, 128)
+                            evs.append((ABS_MT_PRESSURE, r[0]))
+                        if rng.random() < 0.6:
+                            r[1] = rng.randrange(0, 60)
+                            evs.append((ABS_MT_TOUCH_MAJOR, r[1]))
                         next_tid += 1
                     else:
                         s = slots[slot]
@@ -283,7 +296,8 @@ class ReplayTest(unittest.TestCase):
                     if changed[slot] in ("down", "move"):
                         tid, x, y = slots[slot]
                         gx, gy = native.map_point(transform, info, x, y)
-                        py.touch(TouchEvent(changed[slot], tid, gx, gy))
+                        pressure, major = raw.get(slot, [None, None])
+                        py.touch(TouchEvent(changed[slot], tid, gx, gy, pressure, major))
             engine.feed_events(events)
             engine.sync()
             self.assertGreater(len(rec.messages), 100)
@@ -303,6 +317,12 @@ class ReplayTest(unittest.TestCase):
 
     def test_flipped_calibrated(self):
         self.run_replay(native.make_transform(rotation=270, flip_x=True, matrix=(1.02, 0, -0.01, 0, 0.98, 0.01)), 3)
+
+    def test_velocity_from_pressure(self):
+        self.run_replay(native.make_transform(), 4, velocity_source="pressure", velocity_in_min=10, velocity_in_max=110)
+
+    def test_velocity_from_size(self):
+        self.run_replay(native.make_transform(rotation=90), 5, velocity_source="size", velocity_in_max=50)
 
 
 @unittest.skipUnless(available(), "libeasempe not available")
@@ -412,6 +432,13 @@ class AppTest(unittest.TestCase):
 
 
 class LoaderTest(unittest.TestCase):
+    @unittest.skipUnless(available(), "libeasempe not available")
+    def test_struct_layouts(self):
+        lib = native.load()
+        for name, struct in native.STRUCTS.items():
+            self.assertEqual(lib.easempe_sizeof(name.encode()), ctypes.sizeof(struct), name)
+        self.assertEqual(lib.easempe_sizeof(b"nothing"), 0)
+
     def test_candidates(self):
         paths = native.candidates()
         self.assertTrue(any(p.endswith("native/build/libeasempe.so") for p in paths))

@@ -86,7 +86,12 @@ void model_init(model *m, model_emit_fn emit, void *user);
 /* Swap the table: release_all on the old one, then fresh voices and expression memory. */
 void model_set_table(model *m, const model_table *table);
 /* Returns 1 if the touches changed (for the drawing state). */
-int model_input(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us);
+/* pressure / size: the raw ABS_MT_PRESSURE / TOUCH_MAJOR at this event (-1 unknown), for the
+ * velocity of a landing. */
+int model_input(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us,
+                int32_t pressure, int32_t size);
+/* The Note On velocity of a landing (Instrument._velocity). */
+int32_t model_velocity(const easempe_settings *s, int32_t pressure, int32_t size);
 void model_touch_raw(model *m, int32_t id, int32_t pressure, int32_t major, int32_t minor);
 void model_release_all(model *m);
 void model_reset(model *m);

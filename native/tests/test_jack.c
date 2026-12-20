@@ -112,6 +112,7 @@ int main(void)
     t.cells = cells;
     t.row_notes = notes;
     easempe_settings *s = &t.settings;
+    s->size = sizeof *s;
     s->mode = EASEMPE_MODE_MPE;
     s->master = 0;
     s->members[0] = 1;
@@ -171,8 +172,8 @@ int main(void)
     d.x_max = 7200;
     d.y_max = 11520;
     d.slots = 10;
-    easempe_set_device_info(e, &d);
-    easempe_set_table(e, &t);
+    CHECK(easempe_set_device_info(e, &d) == 0);
+    CHECK(easempe_set_table(e, &t) == 0);
     easempe_enable(e, 1);
     easempe_send_config(e);
     easempe_sync(e);

@@ -88,6 +88,7 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `snap` | `True` | the note starts in tune; X relative to the touch-down point |
 | `in_tune` | `0.3` | the in-tune band around each cell centre (fraction of the cell width, 0..0.9) |
 | `velocity` | `100` | the fixed velocity (see `velocity_curve`) |
+| `velocity_source`, `velocity_in_min`, `velocity_in_max` | `"fixed"`, `0.0`, `127.0` | or `"pressure"` / `"size"`: the landing's raw `TouchEvent.pressure` / `size` mapped from [min, max] to 1..127 (NATIVE.md) |
 | `mode` | `"mpe"` | `"mpe"` or `"channel"` (below) |
 | `master` | `0` | MPE master channel: 0 (lower zone, members upwards), 15 (upper zone, members downwards), another (members upwards, no MCM), or **None: no master channel**, nothing is ever sent on one (members as for 0) |
 | `member_count` | `15` | members next to the master (as many as fit) |

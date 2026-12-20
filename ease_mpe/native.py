@@ -23,7 +23,7 @@ import glob
 import os
 import threading
 
-from .settings import MODE_CHANNEL, Y_ABSOLUTE
+from .settings import MODE_CHANNEL, VELOCITY_PRESSURE, VELOCITY_SIZE, Y_ABSOLUTE
 
 ABI_VERSION = 1
 NONE = -1
@@ -41,12 +41,15 @@ class NativeError(RuntimeError):
 # ---- The C structs (easempe.h) -----------------------------------------------------------
 
 class Settings(ctypes.Structure):
-    _fields_ = [("mode", ctypes.c_int32), ("master", ctypes.c_int32), ("members", ctypes.c_int32 * 16),
+    _fields_ = [("size", ctypes.c_uint32), ("mode", ctypes.c_int32), ("master", ctypes.c_int32),
+                ("members", ctypes.c_int32 * 16),
                 ("member_count", ctypes.c_int32), ("mcm_size", ctypes.c_int32), ("channel", ctypes.c_int32),
                 ("send_config", ctypes.c_int32), ("bend_range", ctypes.c_int32),
                 ("master_bend_range", ctypes.c_int32), ("channel_bend_range", ctypes.c_int32),
                 ("velocity", ctypes.c_int32), ("snap", ctypes.c_int32), ("in_tune", ctypes.c_double),
-                ("y_mode", ctypes.c_int32), ("reserved0", ctypes.c_int32), ("y_drag_range", ctypes.c_double)]
+                ("y_mode", ctypes.c_int32), ("velocity_source", ctypes.c_int32), ("y_drag_range", ctypes.c_double),
+                ("velocity_in_min", ctypes.c_double), ("velocity_in_max", ctypes.c_double),
+                ("reserved", ctypes.c_int32 * 8)]
 
 
 class Cell(ctypes.Structure):
@@ -61,19 +64,26 @@ class Table(ctypes.Structure):
 
 
 class Transform(ctypes.Structure):
-    _fields_ = [("rotation", ctypes.c_int32), ("flip_x", ctypes.c_int32), ("flip_y", ctypes.c_int32),
+    _fields_ = [("size", ctypes.c_uint32), ("rotation", ctypes.c_int32), ("flip_x", ctypes.c_int32),
+                ("flip_y", ctypes.c_int32),
                 ("use_matrix", ctypes.c_int32), ("matrix", ctypes.c_double * 6),
                 ("screen_width", ctypes.c_double), ("screen_height", ctypes.c_double),
                 ("grid_x", ctypes.c_double), ("grid_y", ctypes.c_double),
-                ("grid_width", ctypes.c_double), ("grid_height", ctypes.c_double)]
+                ("grid_width", ctypes.c_double), ("grid_height", ctypes.c_double), ("reserved", ctypes.c_int32 * 8)]
 
 
 class DeviceInfo(ctypes.Structure):
     _fields_ = [("x_min", ctypes.c_int32), ("x_max", ctypes.c_int32), ("y_min", ctypes.c_int32),
                 ("y_max", ctypes.c_int32), ("x_resolution", ctypes.c_int32), ("y_resolution", ctypes.c_int32),
                 ("slots", ctypes.c_int32), ("pressure_min", ctypes.c_int32), ("pressure_max", ctypes.c_int32),
-                ("major_max", ctypes.c_int32), ("minor_max", ctypes.c_int32), ("reserved", ctypes.c_int32),
+                ("major_max", ctypes.c_int32), ("minor_max", ctypes.c_int32), ("has_pressure", ctypes.c_int32),
+                ("has_major", ctypes.c_int32), ("has_minor", ctypes.c_int32), ("reserved", ctypes.c_int32 * 8),
                 ("path", ctypes.c_char * 256), ("name", ctypes.c_char * 128)]
+
+
+class DeviceEntry(ctypes.Structure):
+    _fields_ = [("info", DeviceInfo), ("direct", ctypes.c_int32), ("pen", ctypes.c_int32),
+                ("protocol_b", ctypes.c_int32), ("usable", ctypes.c_int32), ("reserved", ctypes.c_int32 * 8)]
 
 
 class InputEvent(ctypes.Structure):
@@ -93,7 +103,7 @@ class Config(ctypes.Structure):
 class TouchState(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int32) for name in (
         "id", "col", "row", "channel", "note", "velocity", "bend", "timbre", "pressure", "stolen", "from_device",
-        "raw_pressure", "raw_major", "raw_minor")] + \
+        "raw_pressure", "raw_major", "raw_minor")] + [("reserved", ctypes.c_int32 * 4)] + \
         [(name, ctypes.c_double) for name in ("pitch", "x", "y", "x0", "y0")] + [("down_time_us", ctypes.c_uint64)]
 
 
@@ -107,11 +117,17 @@ class Stats(ctypes.Structure):
     _fields_ = [("running", ctypes.c_int32), ("realtime", ctypes.c_int32), ("jack_active", ctypes.c_int32),
                 ("device_open", ctypes.c_int32), ("events_read", ctypes.c_uint64), ("syn_dropped", ctypes.c_uint64),
                 ("midi_sent", ctypes.c_uint64), ("jack_dropped", ctypes.c_uint64), ("jack_late", ctypes.c_uint64),
-                ("jack_clock", ctypes.c_uint64), ("jack_client", ctypes.c_char * 64)]
+                ("jack_clock", ctypes.c_uint64), ("sched_policy", ctypes.c_int32), ("sched_priority", ctypes.c_int32),
+                ("rt_error", ctypes.c_int32), ("reserved", ctypes.c_int32 * 9), ("jack_client", ctypes.c_char * 64)]
 
 
 class MidiMessage(ctypes.Structure):
     _fields_ = [("time_us", ctypes.c_uint64), ("len", ctypes.c_uint32), ("data", ctypes.c_uint8 * 4)]
+
+
+STRUCTS = {"settings": Settings, "cell": Cell, "table": Table, "transform": Transform,
+           "device_info": DeviceInfo, "device_entry": DeviceEntry, "input_event": InputEvent, "config": Config,
+           "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage}
 
 
 # ---- Loading -------------------------------------------------------------------------------
@@ -143,6 +159,7 @@ def _bind(lib) -> None:
     sigs = {
         "easempe_abi_version": (c.c_uint32, []),
         "easempe_version": (c.c_char_p, []),
+        "easempe_sizeof": (c.c_size_t, [c.c_char_p]),
         "easempe_config_init": (None, [c.POINTER(Config)]),
         "easempe_transform_init": (None, [c.POINTER(Transform)]),
         "easempe_create": (eng, [c.POINTER(Config)]),
@@ -155,7 +172,7 @@ def _bind(lib) -> None:
         "easempe_send_config": (c.c_int, [eng]),
         "easempe_release_all": (c.c_int, [eng]),
         "easempe_reset": (c.c_int, [eng]),
-        "easempe_touch": (c.c_int, [eng, c.c_int, c.c_int32, c.c_double, c.c_double]),
+        "easempe_touch": (c.c_int, [eng, c.c_int, c.c_int32, c.c_double, c.c_double, c.c_int32, c.c_int32]),
         "easempe_set_device_info": (c.c_int, [eng, c.POINTER(DeviceInfo)]),
         "easempe_feed_events": (c.c_int, [eng, c.POINTER(InputEvent), c.c_size_t]),
         "easempe_sync": (c.c_int, [eng]),
@@ -168,6 +185,7 @@ def _bind(lib) -> None:
         "easempe_map_point": (c.c_int, [c.POINTER(Transform), c.POINTER(DeviceInfo), c.c_double, c.c_double,
                                         c.POINTER(c.c_double), c.POINTER(c.c_double)]),
         "easempe_find_device": (c.c_int, [c.c_char_p, c.c_size_t]),
+        "easempe_list_devices": (c.c_int, [c.POINTER(DeviceEntry), c.c_size_t]),
     }
     for name, (restype, argtypes) in sigs.items():
         fn = getattr(lib, name)
@@ -194,6 +212,11 @@ def load():
             abi = lib.easempe_abi_version()
             if abi != ABI_VERSION:
                 errors.append(f"{path}: ABI {abi}, this module needs {ABI_VERSION}")
+                continue
+            wrong = [name for name, struct in STRUCTS.items()
+                     if lib.easempe_sizeof(name.encode()) != ctypes.sizeof(struct)]
+            if wrong:
+                errors.append(f"{path}: struct layouts differ ({', '.join(wrong)})")
                 continue
             _lib = lib
             _lib.path = path
@@ -251,6 +274,10 @@ def build_table(grid, settings) -> tuple[Table, tuple]:
     t.cells = cells
     t.row_notes = notes
     s = t.settings
+    s.size = ctypes.sizeof(Settings)
+    s.velocity_source = {VELOCITY_PRESSURE: 1, VELOCITY_SIZE: 2}.get(settings.velocity_source, 0)
+    s.velocity_in_min = settings.velocity_in_min
+    s.velocity_in_max = settings.velocity_in_max
     s.mode = 1 if settings.mode == MODE_CHANNEL else 0
     s.master = NONE if settings.master is None else settings.master
     members = settings.members()
@@ -281,6 +308,7 @@ def make_transform(rotation: int = 0, flip_x: bool = False, flip_y: bool = False
     lib = load()
     if lib is not None:
         lib.easempe_transform_init(ctypes.byref(t))
+    t.size = ctypes.sizeof(Transform)
     t.rotation = int(rotation)
     t.flip_x = int(bool(flip_x))
     t.flip_y = int(bool(flip_y))
@@ -306,6 +334,8 @@ def device_info(x_max: int, y_max: int, x_min: int = 0, y_min: int = 0, slots: i
     d.slots = slots
     d.pressure_max = pressure_max
     d.major_max, d.minor_max = major_max, minor_max
+    d.has_pressure = int(pressure_max > 0)
+    d.has_major, d.has_minor = int(major_max > 0), int(minor_max > 0)
     d.name = name.encode()[:127]
     return d
 
@@ -317,6 +347,30 @@ def map_point(transform: Transform, info: DeviceInfo, raw_x: float, raw_y: float
     _check(lib.easempe_map_point(ctypes.byref(transform), ctypes.byref(info), raw_x, raw_y, ctypes.byref(x),
                                  ctypes.byref(y)), "map_point")
     return x.value, y.value
+
+
+def _info_dict(d: DeviceInfo) -> dict:
+    result = {name: getattr(d, name) for name, _ in DeviceInfo._fields_ if name != "reserved"}
+    result["path"] = d.path.decode()
+    result["name"] = d.name.decode(errors="replace")
+    for key in ("has_pressure", "has_major", "has_minor"):
+        result[key] = bool(result[key])
+    return result
+
+
+def list_devices() -> list[dict]:
+    """The multitouch devices for a choice (path, name, ranges, slots, has_pressure, has_major,
+    direct, pen, protocol_b, usable), by event number. Opens each /dev/input/event* read-only."""
+    lib = load()
+    entries = (DeviceEntry * 64)()
+    n = _check(lib.easempe_list_devices(entries, 64), "list_devices")
+    result = []
+    for i in range(min(n, 64)):
+        e = entries[i]
+        item = _info_dict(e.info)
+        item.update(direct=bool(e.direct), pen=bool(e.pen), protocol_b=bool(e.protocol_b), usable=bool(e.usable))
+        result.append(item)
+    return result
 
 
 def find_device() -> str | None:
@@ -407,9 +461,12 @@ class NativeEngine:
     def reset(self) -> None:
         self._lib.easempe_reset(self.handle)
 
-    def touch(self, kind, touch_id: int, x: float, y: float) -> None:
+    def touch(self, kind, touch_id: int, x: float, y: float, pressure=None, size=None) -> None:
+        """A touch in grid coordinates; pressure / size: raw device values for the velocity."""
         kind = KINDS.get(kind, kind)
-        _check(self._lib.easempe_touch(self.handle, kind, int(touch_id), float(x), float(y)), "touch")
+        _check(self._lib.easempe_touch(self.handle, kind, int(touch_id), float(x), float(y),
+                                       -1 if pressure is None else int(pressure), -1 if size is None else int(size)),
+               "touch")
 
     def set_device_info(self, info: DeviceInfo) -> None:
         _check(self._lib.easempe_set_device_info(self.handle, ctypes.byref(info)), "set_device_info")
@@ -437,7 +494,7 @@ class NativeEngine:
             touches = []
             for i in range(st.touch_count):
                 t = st.touches[i]
-                touches.append({name: getattr(t, name) for name, _ in TouchState._fields_})
+                touches.append({name: getattr(t, name) for name, _ in TouchState._fields_ if name != "reserved"})
             return {"seq": st.seq, "enabled": bool(st.enabled), "playable": bool(st.playable),
                     "device_open": bool(st.device_open), "touches": touches}
 
@@ -449,18 +506,17 @@ class NativeEngine:
     def stats(self) -> dict:
         s = Stats()
         self._lib.easempe_get_stats(self.handle, ctypes.byref(s))
-        result = {name: getattr(s, name) for name, _ in Stats._fields_}
+        result = {name: getattr(s, name) for name, _ in Stats._fields_ if name != "reserved"}
         result["jack_client"] = s.jack_client.decode()
+        result["sched"] = {1: "SCHED_FIFO", 2: "SCHED_RR", 0: "SCHED_OTHER"}.get(s.sched_policy, "none")
+        result["rt_error_text"] = os.strerror(s.rt_error) if s.rt_error else ""
         return result
 
     def device_info(self) -> dict | None:
         d = DeviceInfo()
         if self._lib.easempe_get_device_info(self.handle, ctypes.byref(d)) != 0:
             return None
-        result = {name: getattr(d, name) for name, _ in DeviceInfo._fields_ if name != "reserved"}
-        result["path"] = d.path.decode()
-        result["name"] = d.name.decode(errors="replace")
-        return result
+        return _info_dict(d)
 
     def connect(self, port: str) -> None:
         _check(self._lib.easempe_connect(self.handle, port.encode()), f"connect to {port}")

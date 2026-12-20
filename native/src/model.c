@@ -453,7 +453,19 @@ static int touch_up(model *m, int32_t id)
     return 1;
 }
 
-static int touch_down(model *m, int32_t id, double x, double y, int from_device, uint64_t time_us)
+int32_t model_velocity(const easempe_settings *s, int32_t pressure, int32_t size)
+{
+    int32_t raw = s->velocity_source == EASEMPE_VELOCITY_PRESSURE ? pressure
+                : s->velocity_source == EASEMPE_VELOCITY_SIZE ? size : -1;
+    if (raw < 0)
+        return s->velocity;
+    double f = (raw - s->velocity_in_min) / (s->velocity_in_max - s->velocity_in_min);
+    f = f < 0 ? 0 : f > 1 ? 1 : f;
+    return (int32_t)(1 + model_round(f * 126));
+}
+
+static int touch_down(model *m, int32_t id, double x, double y, int from_device, uint64_t time_us,
+                      int32_t pressure, int32_t size)
 {
     int changed = touch_up(m, id);  /* a down for a held id (a lost up) */
     const model_table *tab = m->table;
@@ -485,7 +497,7 @@ static int touch_down(model *m, int32_t id, double x, double y, int from_device,
     t.pitch = pitch_at(m, &t, t.u0);
     t.timbre = timbre_at(m, &t, t.r0);
     t.bend = model_bend_value(t.pitch - t.note, m->bend_range);
-    t.velocity = tab->s.velocity;
+    t.velocity = model_velocity(&tab->s, pressure, size);
     t.from_device = from_device;
     t.raw_pressure = t.raw_major = t.raw_minor = -1;
     t.down_time_us = time_us;
@@ -518,11 +530,12 @@ static int touch_move(model *m, int32_t id, double x, double y)
     return 1;
 }
 
-int model_input(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us)
+int model_input(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us,
+                int32_t pressure, int32_t size)
 {
     switch (kind) {
     case EASEMPE_DOWN:
-        return touch_down(m, id, x, y, from_device, time_us);
+        return touch_down(m, id, x, y, from_device, time_us, pressure, size);
     case EASEMPE_MOVE:
         return touch_move(m, id, x, y);
     case EASEMPE_UP:
@@ -586,7 +599,7 @@ static int chan_ok(int32_t c, int none_ok)
 model_table *model_table_copy(const easempe_table *src, int *err)
 {
     *err = -EINVAL;
-    if (src == NULL || src->size != sizeof(easempe_table))
+    if (src == NULL || src->size != sizeof(easempe_table) || src->settings.size != sizeof(easempe_settings))
         return NULL;
     const easempe_settings *s = &src->settings;
     if (src->columns < 1 || src->columns > EASEMPE_MAX_COLUMNS || src->rows < 1 || src->rows > EASEMPE_MAX_ROWS)
@@ -617,6 +630,9 @@ model_table *model_table_copy(const easempe_table *src, int *err)
         return NULL;
     if (s->velocity < 1 || s->velocity > 127 || !(s->in_tune >= 0 && s->in_tune <= 0.9) ||
         !(s->y_drag_range > 0) || (s->y_mode != EASEMPE_Y_DRAG && s->y_mode != EASEMPE_Y_ABSOLUTE))
+        return NULL;
+    if (s->velocity_source < EASEMPE_VELOCITY_FIXED || s->velocity_source > EASEMPE_VELOCITY_SIZE ||
+        (s->velocity_source != EASEMPE_VELOCITY_FIXED && !(s->velocity_in_max > s->velocity_in_min)))
         return NULL;
     size_t ncells = (size_t)src->columns * (size_t)src->rows;
     size_t nnotes = (size_t)src->rows * (size_t)src->key_count;

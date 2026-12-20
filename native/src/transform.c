@@ -11,6 +11,7 @@
 void easempe_transform_init(easempe_transform *t)
 {
     memset(t, 0, sizeof *t);
+    t->size = sizeof *t;
     t->matrix[0] = 1;
     t->matrix[4] = 1;
     t->screen_width = 1;
@@ -21,7 +22,7 @@ int easempe_map_point(const easempe_transform *t, const easempe_device_info *inf
                       double *x, double *y)
 {
     double xr = (double)info->x_max - info->x_min, yr = (double)info->y_max - info->y_min;
-    if (!(xr > 0) || !(yr > 0))
+    if (t->size != sizeof *t || !(xr > 0) || !(yr > 0))
         return -EINVAL;
     double u = (raw_x - info->x_min) / xr;
     double v = (raw_y - info->y_min) / yr;
