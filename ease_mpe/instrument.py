@@ -23,10 +23,19 @@ Expression (doc/ARCHITECTURE.md "Expression"):
 - **Y -> CC74:** "drag" starts at 64 and moves 64 steps per ``y_drag_range`` cell heights from the
   touch-down point; "absolute" is the position inside the landing cell's row (0 at the bottom,
   127 at the top, clamped).
-- Velocity is fixed (``velocity``); there is no pressure in phase 1 (channel pressure stays 0).
+- Velocity is fixed (``velocity``); ``Instrument.velocity_curve`` is the hook for a curve (later
+  from Z or the strike); there is no pressure in phase 1 (channel pressure stays 0).
+
+The host's API (doc/EMBEDDING.md): ``Instrument(output, settings)``; ``touch(event)`` (or a
+``TouchSource`` connected to it); ``apply_settings(**changes)``, ``apply_channel_mode(dict)``;
+``output`` (swappable at runtime); ``to_dict()`` / ``from_dict()``; ``add_listener(fn)`` for
+change notifications ("cells", "touches", "settings", "midi", "output"). Every public method takes
+the instrument's lock, so the instrument may be driven from the UI thread or another one; the
+listeners and the output are called on the thread that made the change, with the lock held.
 """
 
 import math
+import threading
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable
@@ -34,14 +43,20 @@ from typing import Callable
 from . import scaler as sc
 from .mapper import Cell, Keygrid
 from .midi import describe
-from .mpe_out import MpeOut, bend_semitones, bend_value
+from .mpe_out import bend_semitones, bend_value, make_out
+from .output import MidiOut, TapOut, as_output
 from .settings import IN_KEY, Settings, Y_ABSOLUTE
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
-from .voices import VoiceAllocator
 
 MIDI_LOG = 64
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
+# The settings of the MIDI channels: a change sends the configuration again
+CHANNEL_KEYS = ("mode", "zone", "master", "member_count", "member_channels", "exclude_channels", "channel",
+                "send_config", "bend_range", "master_bend_range", "channel_bend_range")
+
+Listener = Callable[[str], None]
+VelocityCurve = Callable[[TouchEvent, int], int]
 
 
 def glide_curve(v: float, note_of: Callable[[int], float], in_tune: float) -> float:
@@ -64,6 +79,7 @@ class ActiveTouch:
     id: int
     cell: Cell
     channel: int
+    """The MIDI channel of the note, 0-based."""
     note: int
     """The MIDI note of the Note On."""
     u0: float
@@ -77,19 +93,29 @@ class ActiveTouch:
     pitch: float
     bend: int
     timbre: int
+    pressure: int = 0
+    velocity: int = 0
     stolen: bool = False
 
 
 class Instrument:
-    def __init__(self, send: Callable[[bytes], None], settings: Settings | None = None):
+    def __init__(self, output: "MidiOut | Callable[[bytes], None] | None" = None,
+                 settings: Settings | None = None):
+        """``output``: a MidiOut (output.py), a function of the bytes, or None (nothing is sent
+        until ``output`` is set)."""
+        self.lock = threading.RLock()
         self.settings = settings or Settings()
-        self._send_raw = send
-        self.listeners: list[Callable[[str], None]] = []
-        """Called with what changed: "cells" (the layout), "touches", "settings", "midi"."""
+        self.listeners: list[Listener] = []
+        """Called with what changed: "cells" (the layout), "touches", "settings", "midi",
+        "output"."""
         self.monitor: Callable[[bytes, str], None] | None = None
         """Called with every message sent and its description (the MIDI monitor)."""
+        self.velocity_curve: VelocityCurve | None = None
+        """A hook: (the touch-down event, the fixed velocity) -> the Note On velocity."""
         self.midi_log: deque[tuple[str, str]] = deque(maxlen=MIDI_LOG)
         self.touches: dict[int, ActiveTouch] = {}
+        self._output = as_output(output)
+        self._tap = TapOut(self._output, self._sent)
         self._build()
 
     # Setup
@@ -100,54 +126,116 @@ class Instrument:
         scaler = sc.Scaler(sc.SCALES[s.scale], s.tonic, s.octave, s.row_offset, s.row_unit,
                            sc.STEPS if in_key else sc.SEMITONES)
         self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside)
-        self.voices = VoiceAllocator(s.members)
-        self.mpe = MpeOut(self._send, s.members, bend_range=s.bend_range)
+        self.midi = make_out(self._tap, s)
 
     def start(self) -> None:
-        """The MPE zone configuration (at the start and after the zone changed)."""
-        self.mpe.start()
+        """The MPE zone configuration (at the start, after the zone changed, and for a synth
+        connected later); nothing if ``send_config`` is off."""
+        with self.lock:
+            self.midi.start()
 
     def stop(self) -> None:
         """Note Offs for everything that sounds."""
         self.release_all()
 
-    def apply_settings(self, **changes) -> Settings:
-        """Change settings (SettingsError on a bad one). Held notes are released first; a new zone
-        size or bend range sends the configuration again."""
-        new = self.settings.updated(**changes)
-        if new == self.settings:
-            return new
-        old = self.settings
-        self.release_all()
-        self.settings = new
-        self._build()
-        if (old.members, old.bend_range) != (new.members, new.bend_range):
-            self.start()
-        self._changed("cells")
-        self._changed("settings")
-        return new
+    @property
+    def output(self) -> MidiOut:
+        return self._output
 
-    def _send(self, data: bytes) -> None:
+    @output.setter
+    def output(self, output) -> None:
+        """Swap the output: the held notes end on the old one, the new one gets the configuration
+        (if send_config)."""
+        with self.lock:
+            self.release_all()
+            old = self._output
+            self._output = as_output(output)
+            self._tap = TapOut(self._output, self._sent)
+            self._build()
+            if old is not self._output:
+                old.close()
+            self.midi.start()
+            self._changed("output")
+
+    def add_listener(self, listener: Listener) -> None:
+        with self.lock:
+            self.listeners.append(listener)
+
+    def remove_listener(self, listener: Listener) -> None:
+        with self.lock:
+            if listener in self.listeners:
+                self.listeners.remove(listener)
+
+    def apply_settings(self, **changes) -> Settings:
+        """Change settings, several at once (SettingsError on a bad one: then nothing changes).
+        Held notes are released first; a change of the MIDI channels or bend ranges sends the
+        configuration again (if send_config)."""
+        with self.lock:
+            new = self.settings.updated(**changes)
+            if new == self.settings:
+                return new
+            old = self.settings
+            self.release_all()
+            self.settings = new
+            self._build()
+            if any(getattr(old, k) != getattr(new, k) for k in CHANNEL_KEYS):
+                self.midi.start()
+            self._changed("cells")
+            self._changed("settings")
+            return new
+
+    def apply_channel_mode(self, info: dict, **more) -> Settings:
+        """The MIDI channels as zynthian's ``chain_manager.mpe_input_mode(chain)`` gives them,
+        0-based: ``{"mode": "mpe" | "channel", "master": ch, "members": [ch, ...],
+        "channel": ch}``. Missing keys stay as they are; an explicit member list replaces the
+        zone's; ``more``: other settings at the same time (e.g. send_config=False)."""
+        changes: dict = {}
+        for key in ("mode", "master", "channel"):
+            if key in info:
+                changes[key] = info[key]
+        if "members" in info:
+            members = info["members"]
+            if isinstance(members, int):
+                changes["member_count"] = members
+                changes["member_channels"] = ()
+            else:
+                changes["member_channels"] = tuple(members or ())
+        changes.update(more)
+        return self.apply_settings(**changes)
+
+    def to_dict(self) -> dict:
+        """The whole state, versioned (Settings.state), JSON-safe: for snapshots."""
+        with self.lock:
+            return self.settings.state()
+
+    def from_dict(self, state: dict) -> Settings:
+        """A state of to_dict (also of another version: unknown keys are left out, missing ones
+        get the defaults)."""
+        with self.lock:
+            new = Settings.from_state(state)
+            return self.apply_settings(**new.as_dict())
+
+    def _sent(self, data: bytes) -> None:
         text = describe(data)
         self.midi_log.append((data.hex(" ").upper(), text))
-        self._send_raw(data)
         if self.monitor:
             self.monitor(data, text)
         self._changed("midi")
 
     def _changed(self, what: str) -> None:
-        for listener in self.listeners:
+        for listener in list(self.listeners):
             listener(what)
 
     # Touches
 
     def touch(self, event: TouchEvent) -> None:
-        if event.kind == DOWN:
-            self._down(event)
-        elif event.kind == MOVE:
-            self._move(event)
-        elif event.kind in (UP, CANCEL):
-            self._up(event)
+        with self.lock:
+            if event.kind == DOWN:
+                self._down(event)
+            elif event.kind == MOVE:
+                self._move(event)
+            elif event.kind in (UP, CANCEL):
+                self._up(event)
 
     def _down(self, event: TouchEvent) -> None:
         if event.id in self.touches:
@@ -163,17 +251,16 @@ class Instrument:
         note = round(cell.note)
         # Snap: the cell centre's note; else the pitch at the absolute X
         pitch = self._pitch(cell, u0, u0)
-        voice, stolen = self.voices.allocate(event.id)
-        if stolen is not None:
-            old = self.touches.get(stolen.key)
-            if old is not None:
-                old.stolen = True
-                self.mpe.note_off(old.channel, old.note)
         timbre = self._timbre(cell, r0, r0)
-        bend = bend_value(pitch - note, s.bend_range)
-        self.touches[event.id] = ActiveTouch(event.id, cell, voice.channel, note, u0, r0, event.x, event.y,
-                                             event.x, event.y, pitch, bend, timbre)
-        self.mpe.note_on(voice.channel, note, s.velocity, bend, timbre)
+        bend = bend_value(pitch - note, self.midi.bend_range)
+        velocity = s.velocity
+        if self.velocity_curve is not None:
+            velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
+        channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, 0)
+        if stolen is not None and stolen in self.touches:
+            self.touches[stolen].stolen = True
+        self.touches[event.id] = ActiveTouch(event.id, cell, channel, note, u0, r0, event.x, event.y,
+                                             event.x, event.y, pitch, bend, timbre, 0, velocity)
         self._changed("touches")
 
     def _pitch(self, cell: Cell, u0: float, u: float) -> float:
@@ -196,12 +283,10 @@ class Instrument:
         if t.stolen:
             self._changed("touches")
             return
-        s = self.settings
         t.pitch = self._pitch(t.cell, t.u0, self.grid.column_position(event.x))
-        t.bend = bend_value(t.pitch - t.note, s.bend_range)
+        t.bend = bend_value(t.pitch - t.note, self.midi.bend_range)
         t.timbre = self._timbre(t.cell, t.r0, self.grid.row_position(event.y))
-        self.mpe.bend(t.channel, t.bend)
-        self.mpe.timbre(t.channel, t.timbre)
+        self.midi.update(t.id, t.bend, t.timbre)
         self._changed("touches")
 
     def _up(self, event: TouchEvent) -> None:
@@ -209,55 +294,68 @@ class Instrument:
         if t is None:
             return
         if not t.stolen:
-            self.mpe.note_off(t.channel, t.note)
-        self.voices.release(event.id)
+            self.midi.note_off(t.id)
         self._changed("touches")
 
     def release_all(self) -> None:
-        for touch_id in list(self.touches):
-            t = self.touches[touch_id]
-            self._up(TouchEvent(UP, touch_id, t.x, t.y))
+        with self.lock:
+            for touch_id in list(self.touches):
+                t = self.touches[touch_id]
+                self._up(TouchEvent(UP, touch_id, t.x, t.y))
+            self.midi.all_off()
 
     # State
 
     def lit(self) -> dict[tuple[int, int], str]:
         """The cells lit by the touches: "held" (a touch landed there), "sounding" (a touch's
         pitch is on the cell's note, in any row)."""
-        result: dict[tuple[int, int], str] = {}
-        pitches = [t.pitch for t in self.touches.values() if not t.stolen]
-        if pitches:
-            for cell in self.grid.cells:
-                if cell.visible and any(abs(cell.note - p) <= LIT_TOLERANCE for p in pitches):
-                    result[(cell.col, cell.row)] = "sounding"
-        for t in self.touches.values():
-            if not t.stolen:
-                result[(t.cell.col, t.cell.row)] = "held"
-        return result
+        with self.lock:
+            result: dict[tuple[int, int], str] = {}
+            pitches = [t.pitch for t in self.touches.values() if not t.stolen]
+            if pitches:
+                for cell in self.grid.cells:
+                    if cell.visible and any(abs(cell.note - p) <= LIT_TOLERANCE for p in pitches):
+                        result[(cell.col, cell.row)] = "sounding"
+            for t in self.touches.values():
+                if not t.stolen:
+                    result[(t.cell.col, t.cell.row)] = "held"
+            return result
 
     def touch_info(self, t: ActiveTouch) -> dict:
         return {"id": t.id, "cell": [t.cell.col, t.cell.row], "channel": t.channel, "note": t.note,
                 "pitch": round(t.pitch, 3), "bend": t.bend,
-                "bend_semitones": round(bend_semitones(t.bend, self.settings.bend_range), 3),
-                "timbre": t.timbre, "x": round(t.x, 4), "y": round(t.y, 4), "x0": round(t.x0, 4),
+                "bend_semitones": round(bend_semitones(t.bend, self.midi.bend_range), 3),
+                "timbre": t.timbre, "pressure": t.pressure, "velocity": t.velocity,
+                "x": round(t.x, 4), "y": round(t.y, 4), "x0": round(t.x0, 4),
                 "y0": round(t.y0, 4), "stolen": t.stolen}
 
+    def touches_info(self) -> list[dict]:
+        with self.lock:
+            return [self.touch_info(t) for t in self.touches.values()]
+
+    def zone(self) -> dict:
+        """The MIDI channels in use (0-based): mode "mpe" with master and members, or "channel"
+        with the channel."""
+        with self.lock:
+            return self.midi.zone()
+
     def dump_state(self) -> dict:
-        """The state for --dump and the control socket: the settings, the cells (rows top first,
-        "NAME:role" with "*" for held and "+" for sounding, "" for a hidden cell), the touches
-        and the last MIDI messages."""
-        lit = self.lit()
-        marks = {"held": "*", "sounding": "+"}
-        rows = []
-        for row in reversed(range(self.grid.rows)):
-            line = []
-            for col in range(self.grid.columns):
-                cell = self.grid.cell(col, row)
-                text = f"{cell.name}:{cell.role}" if cell.visible else ""
-                line.append(text + marks.get(lit.get((col, row), ""), ""))
-            rows.append(line)
-        return {"settings": self.settings.as_dict(),
-                "zone": {"master": self.voices.master, "members": self.voices.channels,
-                         "bend_range": self.settings.bend_range},
-                "cells": rows,
-                "touches": [self.touch_info(t) for t in self.touches.values()],
-                "midi": [f"{h}  {d}" for h, d in self.midi_log]}
+        """The state for --dump and the control socket: the settings, the zone, the cells (rows
+        top first, "NAME:role" with "*" for held and "+" for sounding, "" for a hidden cell), the
+        touches and the last MIDI messages."""
+        with self.lock:
+            lit = self.lit()
+            marks = {"held": "*", "sounding": "+"}
+            rows = []
+            for row in reversed(range(self.grid.rows)):
+                line = []
+                for col in range(self.grid.columns):
+                    cell = self.grid.cell(col, row)
+                    text = f"{cell.name}:{cell.role}" if cell.visible else ""
+                    line.append(text + marks.get(lit.get((col, row), ""), ""))
+                rows.append(line)
+            return {"settings": self.settings.as_dict(),
+                    "zone": self.midi.zone(),
+                    "cells": rows,
+                    "touches": self.touches_info(),
+                    "midi": [f"{h}  {d}" for h, d in self.midi_log]}

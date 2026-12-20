@@ -172,7 +172,7 @@ class InstrumentTest(unittest.TestCase):
         self.assertEqual(notes_on, [(1, 48), (2, 52), (3, 55)])
 
     def test_stealing(self):
-        rig = Rig(members=2)
+        rig = Rig(member_count=2)
         rig.take()
         rig.run("down id=1 cell=0,0", "down id=2 cell=2,0")
         rig.take()
@@ -190,7 +190,7 @@ class InstrumentTest(unittest.TestCase):
         rig.run("down id=1 cell=0,0")
         rig.take()
         responses = []
-        rig.controller.handle({"cmd": "set", "members": 4, "tonic": "D"}, responses.append)
+        rig.controller.handle({"cmd": "set", "member_count": 4, "tonic": "D"}, responses.append)
         self.assertTrue(responses[0]["ok"], responses)
         sent = rig.take()
         self.assertEqual(sent[0], bytes.fromhex("81 30 40"))
@@ -200,7 +200,7 @@ class InstrumentTest(unittest.TestCase):
         self.assertFalse(responses[-1]["ok"])
 
     def test_config_again(self):
-        rig = Rig(members=2)
+        rig = Rig(member_count=2)
         responses = []
         rig.controller.handle({"cmd": "config"}, responses.append)
         self.assertTrue(responses[0]["ok"])
@@ -214,7 +214,7 @@ class InstrumentTest(unittest.TestCase):
         self.assertEqual(state["cells"], [["F3:scale", "F#3:outside", "G3:scale"],
                                           ["C3:tonic", "C#3:outside*", "D3:scale"]])
         self.assertEqual(state["touches"][0]["id"], 7)
-        self.assertEqual(state["touches"][0]["channel"], 2)
+        self.assertEqual(state["touches"][0]["channel"], 1)
         self.assertTrue(state["midi"][-1].startswith("91 31 64"))
         json.dumps(state)
 

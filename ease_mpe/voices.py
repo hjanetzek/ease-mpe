@@ -3,8 +3,9 @@
 
 """MPE voice allocation: one member channel per sounding note.
 
-The lower zone: the master channel is 1, the member channels are 2 .. 1 + members (MIDI channel
-numbers 1..16 here; the MIDI bytes use 0..15). A new note gets a free member channel, preferring
+The member channels are given as a list (0-based, as everywhere in ease-mpe; Settings.members()
+derives them from the zone, its size and the excluded channels). A new note gets a free member
+channel, preferring
 the one released longest ago (the MPE spec's recommendation: a release tail on a recently freed
 channel is left alone), and channels never used before in round-robin order. If all channels
 sound, the oldest note is stolen: its channel is taken over and the caller sends its Note Off.
@@ -20,23 +21,18 @@ class Voice:
     key: object
     """Who holds the voice (a touch id)."""
     channel: int
-    """The member channel, 1..16."""
+    """The member channel, 0..15."""
     started: int
     """The allocation's sequence number (for stealing the oldest)."""
 
 
 class VoiceAllocator:
-    def __init__(self, members: int = 15, master: int = 1):
-        if not 1 <= members <= 15:
-            raise ValueError("an MPE zone has 1..15 member channels")
-        if master not in (1, 16):
-            raise ValueError("the master channel is 1 (lower zone) or 16 (upper zone)")
-        self.master = master
-        self.members = members
-        if master == 1:
-            self.channels = list(range(2, 2 + members))
-        else:
-            self.channels = list(range(15, 15 - members, -1))
+    def __init__(self, channels: list[int]):
+        if not channels:
+            raise ValueError("at least one member channel")
+        if len(set(channels)) != len(channels) or any(not 0 <= ch <= 15 for ch in channels):
+            raise ValueError(f"member channels: distinct, 0..15: {channels}")
+        self.channels = list(channels)
         self._seq = 0
         # Per channel: the sequence number of its last release (-1: never used, the channel's
         # rank keeps the round robin order), the voice on it

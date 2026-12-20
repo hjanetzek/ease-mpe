@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hannes Janetzek
 // Licensed under GPLv3 or later - see COPYING
 
+// The standalone window, built from the EaseMpe module's pieces as a host would use them.
 // The play mode: the keygrid fills the window under a small settings bar (key S folds it), the
 // status line at the bottom, the MIDI monitor (F2) under the grid when shown. Ctrl+M sends the MPE
 // configuration again, F11 toggles fullscreen. The window is
@@ -16,20 +17,26 @@ ApplicationWindow {
     width: 1280
     height: 800
     visible: true
-    color: colors.background
+    color: easeTheme.background
     title: "ease-mpe"
 
-    Palette { id: colors }
+    EaseTheme { id: easeTheme }
 
     Shortcut { sequence: "F2"; onActivated: ease.monitorVisible = !ease.monitorVisible }
     Shortcut { sequence: "S"; onActivated: ease.settingsVisible = !ease.settingsVisible }
     Shortcut { sequence: "Ctrl+M"; onActivated: ease.sendConfig() }
     Shortcut { sequence: "F11"; onActivated: window.visibility = window.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
 
+    // The settings bar lies over the grid while open when pushing the grid down would leave its
+    // rows lower than a touch target (small windows, e.g. 480 x 320)
+    readonly property bool overlaySettings: (height - topBar.openHeight - statusBar.height) / Math.max(1, ease.rows)
+                                            < easeTheme.touchTarget
+
     TopBar {
         id: topBar
+        z: 1
         engine: ease
-        colors: colors
+        theme: easeTheme
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
@@ -39,26 +46,28 @@ ApplicationWindow {
         id: keyGrid
         objectName: "keyGrid"
         engine: ease
-        colors: colors
+        theme: easeTheme
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: topBar.bottom
+        anchors.top: parent.top
+        anchors.topMargin: window.overlaySettings ? topBar.foldedHeight : topBar.height
         anchors.bottom: monitor.visible ? monitor.top : statusBar.top
     }
 
     MidiMonitor {
         id: monitor
         engine: ease
+        theme: easeTheme
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: statusBar.top
-        height: 200
+        height: Math.min(200, window.height / 3)
     }
 
     StatusBar {
         id: statusBar
         engine: ease
-        colors: colors
+        theme: easeTheme
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom

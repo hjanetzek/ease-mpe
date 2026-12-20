@@ -10,8 +10,9 @@ import QtQuick.Controls
 Rectangle {
     id: monitor
     required property QtObject engine
+    property QtObject theme: EaseTheme {}
     visible: engine.monitorVisible
-    color: "#101113"
+    color: Qt.darker(theme.background, 1.1)
     ListView {
         anchors.fill: parent
         anchors.margins: 4
@@ -21,7 +22,7 @@ Rectangle {
         delegate: Text {
             required property string modelData
             text: modelData
-            color: modelData.indexOf("->") >= 0 ? "#d1c08f" : "#a0a0a8"
+            color: modelData.indexOf("->") >= 0 ? Qt.lighter(monitor.theme.sounding, 1.5) : monitor.theme.textDim
             font.family: "monospace"
             font.pixelSize: 11
         }
@@ -32,6 +33,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.margins: 4
         width: 80
+        height: monitor.theme.touchTarget
         text: "Clear"
         onClicked: monitor.engine.clearLog()
     }

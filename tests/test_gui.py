@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_QT = False
 
-from ease_mpe import QML_DIR
+from ease_mpe import qml_import_path
 from ease_mpe.instrument import Instrument
 from ease_mpe.settings import Settings
 
@@ -42,9 +42,9 @@ class SurfaceTest(unittest.TestCase):
         self.instrument = Instrument(self.sent.append, Settings().updated(columns=8, rows=4))
         self.bridge = EaseBridge(self.instrument)
         self.engine = QQmlApplicationEngine()
-        self.engine.addImportPath(QML_DIR)
+        self.engine.addImportPath(qml_import_path())
         self.engine.rootContext().setContextProperty("ease", self.bridge)
-        self.engine.load(QUrl.fromLocalFile(os.path.join(QML_DIR, "Main.qml")))
+        self.engine.load(QUrl.fromLocalFile(os.path.join(qml_import_path(), "Main.qml")))
         self.assertTrue(self.engine.rootObjects(), "the QML did not load")
         self.window = self.engine.rootObjects()[0]
         self.window.setWidth(1000)

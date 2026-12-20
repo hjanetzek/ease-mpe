@@ -1,8 +1,13 @@
 # Copyright (c) 2026 Hannes Janetzek
 # Licensed under GPLv3 or later - see COPYING
 
-"""The Qt object QML sees as ``ease``: the grid's cells, the lit cells and touches, the settings,
-the status and the MIDI monitor, and the touch slots of the surface.
+"""The Qt object the QML module drives (the standalone window's ``ease``; a host creates one per
+Instrument and hands it to ``KeyGrid.engine``): the grid's cells, the lit cells and touches, the
+settings, the status and the MIDI monitor, and the touch slots of the surface.
+
+Threads: the bridge lives on the Qt (UI) thread. The instrument may change on another thread; its
+notifications only mark what changed (under a lock), and a 16 ms timer on the UI thread reads the
+instrument (through its lock) and emits the signals.
 
 The interface the QML pieces of ``EaseMpe`` use (so another engine, e.g. a touch controller of
 phase 3, can drive the same KeyGrid): ``columns``, ``rows``, ``cells`` (dicts: col, row, name,
@@ -16,18 +21,35 @@ status text and the MIDI monitor's lines) is drivenbymoss-rust's
 support/controller_simulator/sim_common/qt_base.py, reduced to what ease-mpe needs.
 """
 
+import threading
 import time
 from collections import deque
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from .scaler import NOTE_NAMES, SCALES
-from .settings import LAYOUTS, SettingsError, Y_MODES
+from .settings import LAYOUTS, MODE_CHANNEL, MODES, SettingsError, Y_MODES, ZONES
 from .touch import TouchSource
 
 LOG_LINES = 400
 # The display refresh of lit cells and touch markers (the MIDI goes out at once)
 TICK_MS = 16
+
+
+def _ranges(channels: list[int]) -> list[str]:
+    """[2, 3, 4, 6] as ["2-4", "6"] (in the given order's runs)."""
+    out: list[str] = []
+    run: list[int] = []
+    for ch in channels:
+        if run and abs(ch - run[-1]) == 1 and (len(run) == 1 or ch - run[-1] == run[-1] - run[-2]):
+            run.append(ch)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [ch]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return out
 
 
 class EaseBridge(QObject):
@@ -47,6 +69,7 @@ class EaseBridge(QObject):
         self._revision = 0
         self._layout_revision = 0
         self._dirty: set[str] = set()
+        self._dirty_lock = threading.Lock()
         self._cells: list[dict] = []
         self._lit: list[str] = []
         self._touches: list[dict] = []
@@ -57,14 +80,28 @@ class EaseBridge(QObject):
         self._settings_visible = True
         self._midi_status = "MIDI: off"
         self._message = ""
-        instrument.listeners.append(lambda what: self._dirty.add(what))
-        instrument.monitor = lambda data, text: self.log(f"-> {data.hex(' ').upper():24s} {text}")
+        instrument.add_listener(self._on_change)
+        instrument.monitor = self._on_midi
         self._rebuild_cells()
         self._update_lit()
         self._timer = QTimer(self)
         self._timer.setInterval(TICK_MS)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+
+    def _on_change(self, what: str) -> None:
+        with self._dirty_lock:
+            self._dirty.add(what)
+
+    def _on_midi(self, data: bytes, text: str) -> None:
+        self.log(f"-> {data.hex(' ').upper():24s} {text}")
+
+    def detach(self) -> None:
+        """Stop following the instrument (a host dropping the bridge before the instrument)."""
+        self._timer.stop()
+        self.instrument.remove_listener(self._on_change)
+        if self.instrument.monitor == self._on_midi:
+            self.instrument.monitor = None
 
     # Model
 
@@ -76,10 +113,11 @@ class EaseBridge(QObject):
     def _update_lit(self) -> None:
         lit = self.instrument.lit()
         self._lit = [lit.get((c["col"], c["row"]), "") for c in self._cells]
-        self._touches = [self.instrument.touch_info(t) for t in self.instrument.touches.values()]
+        self._touches = self.instrument.touches_info()
 
     def _tick(self) -> None:
-        dirty, self._dirty = self._dirty, set()
+        with self._dirty_lock:
+            dirty, self._dirty = self._dirty, set()
         if "cells" in dirty:
             self._rebuild_cells()
             self.layoutChanged.emit()
@@ -95,8 +133,9 @@ class EaseBridge(QObject):
             self.logChanged.emit()
 
     def log(self, line: str) -> None:
-        self._log.append(f"{time.monotonic() - self._start:8.3f}  {line}")
-        self._log_dirty = True
+        with self._dirty_lock:
+            self._log.append(f"{time.monotonic() - self._start:8.3f}  {line}")
+            self._log_dirty = True
 
     def post_status(self, text: str) -> None:
         self._midi_status = text
@@ -165,21 +204,40 @@ class EaseBridge(QObject):
     def yModeNames(self):
         return list(Y_MODES)
 
+    @Property("QStringList", constant=True)
+    def modeNames(self):
+        return list(MODES)
+
+    @Property("QStringList", constant=True)
+    def zoneNames(self):
+        return list(ZONES)
+
     @Property("QVariantMap", notify=settingsChanged)
     def settings(self):
+        """The settings (Settings fields; MIDI channels 0-based)."""
         return self.instrument.settings.as_dict()
 
-    @Slot(str, "QVariant", result=bool)
-    def set(self, key, value):
-        """Change a setting; False (and the reason in the status bar) if it's refused."""
+    @Property("QVariantMap", notify=settingsChanged)
+    def zone(self):
+        """The channels in use (Instrument.zone(), 0-based)."""
+        return self.instrument.zone()
+
+    @Slot("QVariantMap", result=bool)
+    def apply(self, changes):
+        """Change several settings at once; False (and the reason in statusText) if refused."""
         try:
-            self.instrument.apply_settings(**{key: value})
+            self.instrument.apply_settings(**dict(changes))
         except SettingsError as ex:
             self._message = str(ex)
             self.statusChanged.emit()
             return False
         self._message = ""
         return True
+
+    @Slot(str, "QVariant", result=bool)
+    def set(self, key, value):
+        """Change a setting; False (and the reason in statusText) if it's refused."""
+        return self.apply({key: value})
 
     def _get_settings_visible(self):
         return self._settings_visible
@@ -195,16 +253,27 @@ class EaseBridge(QObject):
 
     @Property(str, notify=statusChanged)
     def statusText(self):
-        s = self.instrument.settings
-        zone = f"MPE lower zone, {s.members} members, bend ±{s.bend_range}"
-        parts = [self._midi_status, zone]
+        parts = [self._midi_status, self.zoneText]
         if self._message:
             parts.append(self._message)
         return "   |   ".join(parts)
 
+    @Property(str, notify=settingsChanged)
+    def zoneText(self):
+        """The channels for people (1-based): "MPE lower zone: master 1, members 2-16, bend ±48"."""
+        z = self.instrument.zone()
+        if z["mode"] == MODE_CHANNEL:
+            return f"Channel {z['channel'] + 1}, bend ±{z['bend_range']}"
+        members = z["members"]
+        span = ", ".join(_ranges([ch + 1 for ch in members]))
+        kind = {0: "lower zone", 15: "upper zone"}.get(z["master"], "zone")
+        config = "" if z["send_config"] else ", no config sent"
+        return f"MPE {kind}: master {z['master'] + 1}, members {span}, bend ±{z['bend_range']}{config}"
+
     @Property("QStringList", notify=logChanged)
     def logLines(self):
-        return list(self._log)
+        with self._dirty_lock:
+            return list(self._log)
 
     def _get_monitor_visible(self):
         return self._monitor_visible
@@ -225,5 +294,6 @@ class EaseBridge(QObject):
 
     @Slot()
     def clearLog(self):
-        self._log.clear()
+        with self._dirty_lock:
+            self._log.clear()
         self.logChanged.emit()

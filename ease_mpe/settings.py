@@ -1,9 +1,24 @@
 # Copyright (c) 2026 Hannes Janetzek
 # Licensed under GPLv3 or later - see COPYING
 
-"""The instrument's settings: one dataclass, set from the command line, the control socket and
-the QML top bar through ``Settings.updated`` (checked values, names accepted where a person types
-them: tonic "D#", layout "in-key")."""
+"""The instrument's settings: one dataclass, set from the command line, the control socket, the
+QML top bar and a host (``Instrument.apply_settings``) through ``Settings.updated`` (checked
+values, names accepted where a person types them: tonic "D#", layout "in-key").
+
+**MIDI channels are 0-based** (0..15, as in the status byte and in zynthian's lib_zyncore); the
+command line and the QML show them 1-based and convert at that edge.
+
+The MIDI output modes (doc/EMBEDDING.md "Output modes"):
+
+- ``mpe``: a member channel per note. The zone: ``zone`` lower (master 0, members upwards) or
+  upper (master 15, members downwards), ``master`` (None: the zone's), ``member_count`` member
+  channels next to the master, skipping ``exclude_channels``; or ``member_channels`` given
+  explicitly (then zone/count are not used for the members).
+- ``channel``: plain notes on ``channel``; the most recently touched note's expression goes out
+  channel-wide (for engines without MPE).
+
+``send_config``: the MPE Configuration Message and the pitch bend ranges (RPN 6, RPN 0) at the
+start and after a zone change; off when the host configures the synth itself."""
 
 import dataclasses
 from dataclasses import dataclass
@@ -16,6 +31,14 @@ LAYOUTS = (CHROMATIC, IN_KEY)
 Y_DRAG = "drag"
 Y_ABSOLUTE = "absolute"
 Y_MODES = (Y_DRAG, Y_ABSOLUTE)
+MODE_MPE = "mpe"
+MODE_CHANNEL = "channel"
+MODES = (MODE_MPE, MODE_CHANNEL)
+ZONE_LOWER = "lower"
+ZONE_UPPER = "upper"
+ZONES = (ZONE_LOWER, ZONE_UPPER)
+STATE_FORMAT = "ease-mpe-settings"
+STATE_VERSION = 1
 
 
 class SettingsError(ValueError):
@@ -49,8 +72,85 @@ class Settings:
     """The in-tune band around each cell centre, as a fraction of the cell width (0..0.9): a
     finger inside it plays the cell's exact note (Erae's "In Tune Width")."""
     velocity: int = 100
-    members: int = 15
+    """The fixed Note On velocity (Instrument.velocity_curve can shape it)."""
+    mode: str = MODE_MPE
+    """MODE_MPE (a member channel per note) or MODE_CHANNEL (plain notes on ``channel``)."""
+    zone: str = ZONE_LOWER
+    """MPE: ZONE_LOWER (master 0, members above it) or ZONE_UPPER (master 15, members below)."""
+    master: int | None = None
+    """MPE: the master channel, 0-based; None: the zone's (0 lower, 15 upper)."""
+    member_count: int = 15
+    """MPE: member channels next to the master (as many as there are, without the excluded)."""
+    member_channels: tuple[int, ...] = ()
+    """MPE: explicit member channels, 0-based, in allocation order; empty: from the zone."""
+    exclude_channels: tuple[int, ...] = ()
+    """Channels never used as members (e.g. zynthian's global MIDI master channel)."""
+    channel: int = 0
+    """MODE_CHANNEL: the channel of the notes, 0-based."""
+    send_config: bool = True
+    """Send the MPE configuration (RPN 6) and the bend ranges (RPN 0) at the start and after a
+    zone change; in channel mode the channel's bend range."""
     bend_range: int = 48
+    """MPE: the member channels' pitch bend range in semitones."""
+    master_bend_range: int = 2
+    """MPE: the master channel's pitch bend range."""
+    channel_bend_range: int = 2
+    """MODE_CHANNEL: the channel's pitch bend range (a glide further than this is clamped)."""
+
+    # The channels
+
+    @property
+    def master_channel(self) -> int:
+        """The MPE master channel (0-based)."""
+        if self.master is not None:
+            return self.master
+        return 15 if self.zone == ZONE_UPPER else 0
+
+    def members(self) -> list[int]:
+        """The MPE member channels (0-based) in allocation order."""
+        master = self.master_channel
+        excluded = set(self.exclude_channels) | {master}
+        if self.member_channels:
+            return [ch for ch in self.member_channels if ch not in excluded]
+        step = -1 if self.zone == ZONE_UPPER else 1
+        result = []
+        ch = master + step
+        while 0 <= ch <= 15 and len(result) < self.member_count:
+            if ch not in excluded:
+                result.append(ch)
+            ch += step
+        return result
+
+    def mcm_size(self) -> int | None:
+        """The member count of the MPE Configuration Message: the zone's span from the master to
+        the farthest member (excluded channels inside it count); None if the zone isn't a
+        standard one (master 0 with members above, or 15 with members below)."""
+        master = self.master_channel
+        members = self.members()
+        if master == 0 and all(ch > 0 for ch in members):
+            return max(members)
+        if master == 15 and all(ch < 15 for ch in members):
+            return 15 - min(members)
+        return None
+
+    def state(self) -> dict:
+        """The versioned state (Instrument.to_dict)."""
+        return {"format": STATE_FORMAT, "version": STATE_VERSION, "settings": self.as_dict()}
+
+    @classmethod
+    def from_state(cls, state: dict, base: "Settings | None" = None) -> "Settings":
+        """Settings of a state from ``state()``; keys this version doesn't know are left out (a
+        state saved by a newer ease-mpe), missing ones keep ``base``'s (default: the defaults)."""
+        if not isinstance(state, dict):
+            raise SettingsError("a state is a dict")
+        if state.get("format") != STATE_FORMAT:
+            raise SettingsError(f"not an ease-mpe state (format {state.get('format')!r})")
+        version = state.get("version")
+        if not isinstance(version, int) or version < 1:
+            raise SettingsError(f"bad state version {version!r}")
+        values = state.get("settings") or {}
+        known = {f.name for f in dataclasses.fields(cls)}
+        return (base or cls()).updated(**{k: v for k, v in values.items() if k in known})
 
     def updated(self, **changes) -> "Settings":
         """A copy with checked changes (SettingsError for an unknown key or a bad value)."""
@@ -80,17 +180,34 @@ class Settings:
             raise SettingsError("in_tune: 0..0.9 (of the cell width)")
         if not 1 <= self.velocity <= 127:
             raise SettingsError("velocity: 1..127")
-        if not 1 <= self.members <= 15:
-            raise SettingsError("members: 1..15")
-        if not 1 <= self.bend_range <= 96:
-            raise SettingsError("bend_range: 1..96")
+        if self.mode not in MODES:
+            raise SettingsError(f"mode: {' or '.join(MODES)}")
+        if self.zone not in ZONES:
+            raise SettingsError(f"zone: {' or '.join(ZONES)}")
+        for name in ("master", "channel"):
+            value = getattr(self, name)
+            if value is not None and not 0 <= value <= 15:
+                raise SettingsError(f"{name}: 0..15 (0-based)")
+        for name in ("member_channels", "exclude_channels"):
+            if any(not 0 <= ch <= 15 for ch in getattr(self, name)):
+                raise SettingsError(f"{name}: channels 0..15 (0-based)")
+        if len(set(self.member_channels)) != len(self.member_channels):
+            raise SettingsError("member_channels: each channel once")
+        if not 1 <= self.member_count <= 15:
+            raise SettingsError("member_count: 1..15")
+        if self.mode == MODE_MPE and not self.members():
+            raise SettingsError("no MPE member channel left (master, exclude_channels)")
+        for name in ("bend_range", "master_bend_range", "channel_bend_range"):
+            if not 1 <= getattr(self, name) <= 96:
+                raise SettingsError(f"{name}: 1..96")
         if not -1 <= self.octave <= 9:
             raise SettingsError("octave: -1..9")
         if self.y_drag_range <= 0:
             raise SettingsError("y_drag_range: > 0")
 
     def as_dict(self) -> dict:
-        return dataclasses.asdict(self)
+        """The settings as plain values (JSON: channel tuples as lists)."""
+        return {k: list(v) if isinstance(v, tuple) else v for k, v in dataclasses.asdict(self).items()}
 
 
 def parse_tonic(value) -> float:
@@ -110,6 +227,26 @@ def parse_tonic(value) -> float:
     return float(NOTE_NAMES.index(name))
 
 
+def parse_channels(value) -> tuple[int, ...]:
+    """0-based channels: a list or tuple of numbers, or a text "1,2,5-9" (also 0-based)."""
+    if value is None or value == "":
+        return ()
+    if isinstance(value, str):
+        result: list[int] = []
+        for part in value.replace(" ", "").split(","):
+            if not part:
+                continue
+            low, sep, high = part.partition("-")
+            if sep:
+                result.extend(range(int(low), int(high) + 1))
+            else:
+                result.append(int(part))
+        return tuple(result)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (int(value),)
+    return tuple(int(v) for v in value)
+
+
 def _bool(value) -> bool:
     if isinstance(value, bool):
         return value
@@ -125,11 +262,16 @@ def _convert(key: str, value):
     try:
         if key == "tonic":
             return parse_tonic(value)
-        if key in ("octave", "columns", "rows", "velocity", "members", "bend_range"):
+        if key in ("octave", "columns", "rows", "velocity", "member_count", "bend_range", "master_bend_range",
+                   "channel_bend_range", "channel"):
             return int(value)
+        if key == "master":
+            return None if value is None or value == "" else int(value)
+        if key in ("member_channels", "exclude_channels"):
+            return parse_channels(value)
         if key in ("row_offset", "y_drag_range", "in_tune"):
             return float(value)
-        if key in ("show_outside", "snap"):
+        if key in ("show_outside", "snap", "send_config"):
             return _bool(value)
         if key == "layout":
             text = str(value).replace("_", "-").lower()

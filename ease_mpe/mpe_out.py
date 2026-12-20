@@ -1,34 +1,41 @@
 # Copyright (c) 2026 Hannes Janetzek
 # Licensed under GPLv3 or later - see COPYING
 
-"""MPE (v1.0) messages: the zone configuration, notes with their initial expression, the per-note
-pitch bend and CC74 updates.
+"""The two MIDI output modes (doc/EMBEDDING.md "Output modes") on a ``MidiOut`` (output.py).
+Channels are 0-based. Both take notes by a key (the touch id) with their expression (pitch bend,
+CC74 "timbre", channel pressure) and decide the channels and messages:
 
-Bytes go to a sink, ``send(data: bytes)`` with one complete message per call: the ALSA sequencer
-port (main.py) or a list in the tests. Channels are 1..16 here, 0..15 in the bytes.
+``MpeOut`` (MPE v1.0, mode "mpe"):
 
-- ``start()``: the MPE Configuration Message (RPN 6 on the master channel, the number of member
-  channels as data MSB), then the pitch bend range (RPN 0) on every member (±48 semitones by
-  default) and on the master (±2), each closed with the null RPN (127/127). The MCM comes first:
-  receivers reset the bend ranges to the MPE defaults when they get it.
-- ``note_on``: pitch bend, CC74 and channel pressure 0 on the note's channel, then the Note On
-  (the spec: the initial expression before the note).
-- ``bend`` / ``timbre``: updates, only sent when the value changes.
-- ``note_off``: the Note Off. Pressure is never sent other than 0 in phase 1, so no reset is
-  needed around it; the channel's bend stays (the release tail keeps its pitch).
+- ``start()`` (if ``send_config``): the MPE Configuration Message (RPN 6 on the master channel,
+  the zone size as data MSB), then the pitch bend range (RPN 0) on every member (±48 semitones
+  by default) and on the master (±2), each closed with the null RPN (127/127). The MCM comes
+  first: receivers reset the bend ranges to the MPE defaults when they get it. A zone that isn't
+  standard (another master than 0 / 15) gets no MCM, only the bend ranges.
+- ``note_on``: a member channel (voices.py: least recently released; the oldest note stolen when
+  all are busy), then pitch bend, CC74 and channel pressure on it, then the Note On (the spec: the
+  initial expression before the note; zynthian's MPE expander relies on it).
+- ``update``: bend / CC74 / pressure, only sent when a value changes.
+- ``note_off``: the Note Off; the channel's bend stays (the release tail keeps its pitch).
+
+``ChannelOut`` (mode "channel", for engines without MPE): every note on one channel. The
+expression of the most recently touched held note goes out channel-wide; when that note ends,
+the next most recent held note's expression is sent, and with none left the rest values (bend
+centre, CC74 64, pressure 0). The same note from two touches sounds once (one Note On, the Note
+Off with the last release). If ``send_config``, ``start()`` sends the channel's bend range.
 """
 
-from typing import Callable
-
-NOTE_OFF = 0x80
-NOTE_ON = 0x90
-CC = 0xB0
-CHANNEL_PRESSURE = 0xD0
-PITCH_BEND = 0xE0
+from .output import MidiOut
+from .settings import MODE_CHANNEL, Settings
+from .voices import VoiceAllocator
 
 CC_TIMBRE = 74
 BEND_CENTRE = 8192
 BEND_MAX = 16383
+TIMBRE_REST = 64
+REST = (BEND_CENTRE, TIMBRE_REST, 0)
+RPN_BEND_RANGE = 0
+RPN_MCM = 6
 
 
 def bend_value(semitones: float, bend_range: float) -> int:
@@ -42,83 +49,169 @@ def bend_semitones(value: int, bend_range: float) -> float:
     return (value - BEND_CENTRE) / BEND_CENTRE * bend_range
 
 
-def rpn(channel: int, number: int, msb: int, lsb: int | None = None) -> list[bytes]:
-    """An RPN write: CC101/CC100 select, CC6 (and CC38) data, then the null RPN."""
-    status = CC | (channel - 1)
-    out = [bytes([status, 101, number >> 7]), bytes([status, 100, number & 0x7F]), bytes([status, 6, msb])]
-    if lsb is not None:
-        out.append(bytes([status, 38, lsb]))
-    out += [bytes([status, 101, 127]), bytes([status, 100, 127])]
-    return out
-
-
 def split_note(note: float) -> tuple[int, float]:
     """A float note as the MIDI note and the rest in semitones (for the bend)."""
     midi = round(note)
     return midi, note - midi
 
 
-class MpeOut:
-    def __init__(self, send: Callable[[bytes], None], members: int = 15, master: int = 1,
-                 bend_range: int = 48, master_bend_range: int = 2):
-        self.send_bytes = send
-        self.master = master
-        self.members = members
-        self.member_channels = (list(range(2, 2 + members)) if master == 1 else list(range(15, 15 - members, -1)))
-        self.bend_range = bend_range
-        self.master_bend_range = master_bend_range
-        # The last values sent per channel (for leaving out repeats)
-        self._bend: dict[int, int] = {}
-        self._timbre: dict[int, int] = {}
-        self.sounding: dict[tuple[int, int], int] = {}
-        """(channel, note) -> velocity of the notes on."""
+def make_out(out: MidiOut, settings: Settings) -> "MpeOut | ChannelOut":
+    """The output mode of the settings."""
+    return ChannelOut(out, settings) if settings.mode == MODE_CHANNEL else MpeOut(out, settings)
 
-    def _send(self, data: bytes) -> None:
-        self.send_bytes(bytes(data))
+
+class _Expression:
+    """The last bend / CC74 / pressure sent per channel (repeats left out)."""
+
+    def __init__(self, out: MidiOut):
+        self.out = out
+        self.sent: dict[int, list] = {}
+
+    def send(self, chan: int, bend: int | None, timbre: int | None, pressure: int | None,
+             force: bool = False) -> None:
+        last = self.sent.setdefault(chan, [None, None, None])
+        if bend is not None and (force or last[0] != bend):
+            last[0] = bend
+            self.out.pitch_bend(chan, bend)
+        if timbre is not None and (force or last[1] != timbre):
+            last[1] = timbre
+            self.out.cc(chan, CC_TIMBRE, timbre)
+        if pressure is not None and (force or last[2] != pressure):
+            last[2] = pressure
+            self.out.channel_pressure(chan, pressure)
+
+    def clear(self) -> None:
+        self.sent.clear()
+
+
+class MpeOut:
+    mode = "mpe"
+
+    def __init__(self, out: MidiOut, settings: Settings):
+        self.out = out
+        self.settings = settings
+        self.master = settings.master_channel
+        self.member_channels = settings.members()
+        self.bend_range = settings.bend_range
+        self.voices = VoiceAllocator(self.member_channels)
+        self._expr = _Expression(out)
+        self.sounding: dict[object, tuple[int, int]] = {}
+        """key -> (chan, note) of the notes on."""
 
     def start(self) -> None:
-        """The zone configuration and the bend ranges."""
-        for msg in rpn(self.master, 6, self.members):
-            self._send(msg)
+        """The zone configuration and the bend ranges (if send_config)."""
+        self._expr.clear()
+        s = self.settings
+        if not s.send_config:
+            return
+        size = s.mcm_size()
+        if size is not None:
+            self.out.rpn(self.master, RPN_MCM, size)
         for ch in self.member_channels:
-            for msg in rpn(ch, 0, self.bend_range, 0):
-                self._send(msg)
-        for msg in rpn(self.master, 0, self.master_bend_range, 0):
-            self._send(msg)
-        self._bend.clear()
-        self._timbre.clear()
+            self.out.rpn(ch, RPN_BEND_RANGE, s.bend_range, 0)
+        self.out.rpn(self.master, RPN_BEND_RANGE, s.master_bend_range, 0)
 
-    def note_on(self, channel: int, note: int, velocity: int, bend: int = BEND_CENTRE, timbre: int = 64) -> None:
-        c = channel - 1
-        self._send(bytes([PITCH_BEND | c, bend & 0x7F, bend >> 7]))
-        self._send(bytes([CC | c, CC_TIMBRE, timbre]))
-        self._send(bytes([CHANNEL_PRESSURE | c, 0]))
-        self._send(bytes([NOTE_ON | c, note, max(1, min(127, velocity))]))
-        self._bend[channel] = bend
-        self._timbre[channel] = timbre
-        self.sounding[(channel, note)] = velocity
+    def note_on(self, key, note: int, velocity: int, bend: int = BEND_CENTRE, timbre: int = TIMBRE_REST,
+                pressure: int = 0):
+        """Start a note: (its channel, the key of the stolen note or None)."""
+        voice, stolen = self.voices.allocate(key)
+        stolen_key = None
+        if stolen is not None:
+            stolen_key = stolen.key
+            chan, old = self.sounding.pop(stolen_key)
+            self.out.note_off(chan, old)
+        chan = voice.channel
+        self._expr.send(chan, bend, timbre, pressure, force=True)
+        self.out.note_on(chan, note, velocity)
+        self.sounding[key] = (chan, note)
+        return chan, stolen_key
 
-    def bend(self, channel: int, value: int) -> bool:
-        """A pitch bend update; False if it equals the last one (not sent)."""
-        if self._bend.get(channel) == value:
-            return False
-        self._bend[channel] = value
-        self._send(bytes([PITCH_BEND | (channel - 1), value & 0x7F, value >> 7]))
-        return True
+    def update(self, key, bend: int | None = None, timbre: int | None = None, pressure: int | None = None) -> None:
+        if key in self.sounding:
+            self._expr.send(self.sounding[key][0], bend, timbre, pressure)
 
-    def timbre(self, channel: int, value: int) -> bool:
-        """A CC74 update; False if it equals the last one."""
-        if self._timbre.get(channel) == value:
-            return False
-        self._timbre[channel] = value
-        self._send(bytes([CC | (channel - 1), CC_TIMBRE, value]))
-        return True
-
-    def note_off(self, channel: int, note: int, velocity: int = 64) -> None:
-        self._send(bytes([NOTE_OFF | (channel - 1), note, velocity]))
-        self.sounding.pop((channel, note), None)
+    def note_off(self, key, velocity: int = 64) -> None:
+        if key in self.sounding:
+            chan, note = self.sounding.pop(key)
+            self.out.note_off(chan, note, velocity)
+        self.voices.release(key)
 
     def all_off(self) -> None:
-        """Note Offs for every sounding note (at the end of a run)."""
-        for channel, note in list(self.sounding):
-            self.note_off(channel, note)
+        for key in list(self.sounding):
+            self.note_off(key)
+
+    def zone(self) -> dict:
+        return {"mode": self.mode, "master": self.master, "members": list(self.member_channels),
+                "bend_range": self.bend_range, "send_config": self.settings.send_config}
+
+
+class ChannelOut:
+    mode = "channel"
+
+    def __init__(self, out: MidiOut, settings: Settings):
+        self.out = out
+        self.settings = settings
+        self.chan = settings.channel
+        self.bend_range = settings.channel_bend_range
+        self._expr = _Expression(out)
+        self.held: dict[object, list] = {}
+        """key -> [note, bend, timbre, pressure], in touch order (the latest last)."""
+        self._count: dict[int, int] = {}
+
+    @property
+    def sounding(self) -> dict[object, tuple[int, int]]:
+        return {key: (self.chan, h[0]) for key, h in self.held.items()}
+
+    def start(self) -> None:
+        self._expr.clear()
+        if self.settings.send_config:
+            self.out.rpn(self.chan, RPN_BEND_RANGE, self.bend_range, 0)
+
+    def _latest(self):
+        return next(reversed(self.held)) if self.held else None
+
+    def note_on(self, key, note: int, velocity: int, bend: int = BEND_CENTRE, timbre: int = TIMBRE_REST,
+                pressure: int = 0):
+        self.held.pop(key, None)
+        self.held[key] = [note, bend, timbre, pressure]
+        self._expr.send(self.chan, bend, timbre, pressure)
+        count = self._count.get(note, 0)
+        if count == 0:
+            self.out.note_on(self.chan, note, velocity)
+        self._count[note] = count + 1
+        return self.chan, None
+
+    def update(self, key, bend: int | None = None, timbre: int | None = None, pressure: int | None = None) -> None:
+        h = self.held.get(key)
+        if h is None:
+            return
+        for i, value in ((1, bend), (2, timbre), (3, pressure)):
+            if value is not None:
+                h[i] = value
+        if key == self._latest():
+            self._expr.send(self.chan, bend, timbre, pressure)
+
+    def note_off(self, key, velocity: int = 64) -> None:
+        h = self.held.get(key)
+        if h is None:
+            return
+        latest = key == self._latest()
+        del self.held[key]
+        note = h[0]
+        count = self._count.get(note, 1) - 1
+        if count <= 0:
+            self._count.pop(note, None)
+            self.out.note_off(self.chan, note, velocity)
+        else:
+            self._count[note] = count
+        if latest:
+            nxt = self._latest()
+            self._expr.send(self.chan, *(self.held[nxt][1:] if nxt is not None else REST))
+
+    def all_off(self) -> None:
+        for key in list(self.held):
+            self.note_off(key)
+
+    def zone(self) -> dict:
+        return {"mode": self.mode, "channel": self.chan, "bend_range": self.bend_range,
+                "send_config": self.settings.send_config}

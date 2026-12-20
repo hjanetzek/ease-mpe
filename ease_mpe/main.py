@@ -15,11 +15,11 @@ import signal
 import sys
 import time
 
-from . import QML_DIR
+from . import qml_import_path
 from .control import Controller, Session
 from .instrument import Instrument
 from .scaler import SCALES
-from .settings import LAYOUTS, Settings, SettingsError, Y_MODES
+from .settings import LAYOUTS, MODES, Settings, SettingsError, Y_MODES, ZONES, parse_channels
 from .touch import ScriptError, parse_touch
 
 DEFAULT_CLIENT = "ease-mpe"
@@ -48,14 +48,34 @@ class _Formatter(argparse.ArgumentDefaultsHelpFormatter):
 
 
 SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", "columns", "rows", "y_mode",
-                "y_drag_range", "in_tune", "velocity", "members", "bend_range")
+                "y_drag_range", "in_tune", "velocity", "mode", "zone", "member_count", "bend_range", "master_bend_range",
+                "channel_bend_range")
+
+
+def channel_arg(text: str) -> int:
+    """A channel on the command line: 1..16 (the settings' are 0-based)."""
+    value = int(text)
+    if not 1 <= value <= 16:
+        raise argparse.ArgumentTypeError("a MIDI channel 1..16")
+    return value - 1
+
+
+def channels_arg(text: str) -> tuple[int, ...]:
+    """Channels on the command line, 1-based: "2-9,11"."""
+    try:
+        channels = parse_channels(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("channels 1..16 as a list: 2-9,11") from None
+    if any(not 1 <= ch <= 16 for ch in channels):
+        raise argparse.ArgumentTypeError("channels 1..16")
+    return tuple(ch - 1 for ch in channels)
 
 
 def parse_args(argv=None):
     d = Settings()
     p = argparse.ArgumentParser(
         prog="ease-mpe", description="A touchscreen MPE instrument: an isomorphic keygrid that sends MPE "
-        "(lower zone) through the ALSA sequencer. X bends (glide), Y sends CC74.",
+        "(or plain notes on one channel) through the ALSA sequencer. X bends (glide), Y sends CC74.",
         formatter_class=_Formatter)
     g = p.add_argument_group("the grid")
     g.add_argument("--scale", default=d.scale, choices=tuple(SCALES), metavar="NAME",
@@ -81,8 +101,27 @@ def parse_args(argv=None):
                    help="the in-tune band around each cell centre (fraction of the cell width, 0..0.9)")
     e.add_argument("--velocity", type=int, default=d.velocity, help="the fixed Note On velocity")
     m = p.add_argument_group("MIDI")
-    m.add_argument("--members", type=int, default=d.members, help="member channels of the lower zone (2 .. 1+N)")
+    m.add_argument("--mode", default=d.mode, choices=MODES,
+                   help="mpe: a member channel per note; channel: plain notes on --channel, the latest touch's "
+                        "expression channel-wide (synths without MPE)")
+    m.add_argument("--zone", default=d.zone, choices=ZONES, help="the MPE zone: lower (master 1) or upper (master 16)")
+    m.add_argument("--master", type=channel_arg, default=None, metavar="CH",
+                   help="the MPE master channel, 1..16 (default: the zone's)")
+    m.add_argument("--members", dest="member_count", type=int, default=d.member_count,
+                   help="member channels next to the master")
+    m.add_argument("--member-channels", type=channels_arg, default=(), metavar="LIST",
+                   help="explicit member channels, 1-based (e.g. 2-9,11), instead of the zone's")
+    m.add_argument("--exclude-channels", type=channels_arg, default=(), metavar="LIST",
+                   help="channels never used as members, 1-based (e.g. 16)")
+    m.add_argument("--channel", type=channel_arg, default=None, metavar="CH",
+                   help="the channel of --mode channel, 1..16 (default 1)")
+    m.add_argument("--no-config", action="store_true",
+                   help="don't send the MPE configuration and bend ranges (the synth is set up otherwise)")
     m.add_argument("--bend-range", type=int, default=d.bend_range, help="member pitch bend range in semitones")
+    m.add_argument("--master-bend-range", type=int, default=d.master_bend_range,
+                   help="the master channel's pitch bend range")
+    m.add_argument("--channel-bend-range", type=int, default=d.channel_bend_range,
+                   help="the pitch bend range of --mode channel")
     m.add_argument("--client-name", default=DEFAULT_CLIENT, help="the ALSA client name")
     m.add_argument("--port-name", default=DEFAULT_PORT, help="the ALSA output port's name")
     m.add_argument("--connect", action="append", default=[], metavar="PORT",
@@ -117,6 +156,12 @@ def settings_from_args(args) -> Settings:
     values = {key: getattr(args, key) for key in SETTING_ARGS}
     values["show_outside"] = not args.hide_outside
     values["snap"] = not args.no_snap
+    values["send_config"] = not args.no_config
+    values["master"] = args.master
+    values["member_channels"] = args.member_channels
+    values["exclude_channels"] = args.exclude_channels
+    if args.channel is not None:
+        values["channel"] = args.channel
     return Settings().updated(**values)
 
 
@@ -243,9 +288,9 @@ def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
     from PySide6 import QtQuick  # noqa: F401
 
     engine = QQmlApplicationEngine()
-    engine.addImportPath(QML_DIR)
+    engine.addImportPath(qml_import_path())
     engine.rootContext().setContextProperty("ease", bridge)
-    engine.load(QUrl.fromLocalFile(os.path.join(QML_DIR, "Main.qml")))
+    engine.load(QUrl.fromLocalFile(os.path.join(qml_import_path(), "Main.qml")))
     if not engine.rootObjects():
         print("ease-mpe: can't load the QML", file=sys.stderr)
         cleanup()

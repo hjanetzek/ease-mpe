@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (c) 2026 Hannes Janetzek
 # Licensed under GPLv3 or later - see COPYING
 
@@ -16,8 +15,8 @@ slots (protocol B) and writes every frame as CSV, then a summary per touch:
 
 Only the standard library is used (struct, fcntl), so it runs on any Linux with python3.
 
-    touch_probe.py --list                       # the touch devices and their axes
-    touch_probe.py [--device /dev/input/event3] [--seconds 20] [--csv out.csv] [--label press]
+    ease-mpe-touch-probe --list                       # the touch devices and their axes
+    ease-mpe-touch-probe [--device /dev/input/event3] [--seconds 20] [--csv out.csv] [--label press]
 
 Without --device it takes the first device with ABS_MT_SLOT that is not a pen. Reading needs
 access to /dev/input/eventN (root, the input group, or a uaccess rule).
@@ -364,7 +363,7 @@ def run(path, seconds, csv_path, label):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="ease-mpe-touch-probe", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--list", action="store_true", help="list the touch and pen devices with their axes")
     parser.add_argument("--device", help="/dev/input/eventN (default: the first multitouch device that is not a pen)")
     parser.add_argument("--seconds", type=float, default=20.0)

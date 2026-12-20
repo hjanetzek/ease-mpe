@@ -2,30 +2,52 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The keygrid surface: the cells of engine.cells in engine.columns x engine.rows (row 0 at the
-// bottom), the touch markers of engine.touches, and one MultiPointTouchArea over everything.
+// bottom), the touch markers of engine.touches, and one MultiPointTouchArea over everything. It
+// fills whatever size it is given (doc/EMBEDDING.md "QML").
+//
+// Properties:
+//   engine            required: the bridge (ease_mpe.qt_bridge.EaseBridge, or an object with the
+//                     same members: columns, rows, cells, revision, cellLit(index), touches,
+//                     touchDown/touchMove/touchUp(id, x, y))
+//   theme             an EaseTheme (colours, type, sizes); bind its properties to the host's theme
+//   multitouch        false: one finger at a time (a single-touch screen; zynthian's
+//                     Theme.multitouch); true: up to maximumTouchPoints
+//   maximumTouchPoints  10
+//   mouseEnabled      the mouse plays as one finger (true)
+//   inputEnabled      false: the grid only shows (e.g. while an evdev reader plays it)
+//   showNames         note names on the cells (true)
+//   showMarkers       the touch markers (true)
+//   activeTouches     (read only) the fingers down on the grid
+// Signals (after the engine got the touch; x/y normalised to the grid, y from the top):
+//   touchPressed(int id, real x, real y), touchReleased(int id, real x, real y)
 //
 // Touch input: MultiPointTouchArea gives every finger its own pointId with x/y for the whole
 // time it is down (Wayland and X11 touch events), and with mouseEnabled the mouse acts as one
-// more touch point (desktop testing). The positions go to engine.touchDown/touchMove/touchUp
-// normalised (x from the left, y from the top). The cells take no input of their own.
-//
-// The engine interface (qt_bridge.EaseBridge): columns, rows, cells, revision, cellLit(index),
-// touches, touchDown/touchMove/touchUp(id, x, y). A touch controller (phase 3) can give its own
-// object with the same members.
+// more touch point (desktop testing). The cells take no input of their own.
 
 import QtQuick
 
 Item {
     id: grid
     required property QtObject engine
-    property QtObject colors: Palette {}
-    property real gap: Math.max(1, Math.min(cellWidth, cellHeight) * 0.03)
+    property QtObject theme: EaseTheme {}
+    property bool multitouch: true
+    property int maximumTouchPoints: 10
+    property bool mouseEnabled: true
+    property bool inputEnabled: true
+    property bool showNames: true
+    property bool showMarkers: true
+    readonly property int activeTouches: touchArea.down
     readonly property real cellWidth: width / Math.max(1, engine.columns)
     readonly property real cellHeight: height / Math.max(1, engine.rows)
+    readonly property real gap: Math.max(theme.cellGapMin, Math.min(cellWidth, cellHeight) * theme.cellGapScale)
+
+    signal touchPressed(int id, real x, real y)
+    signal touchReleased(int id, real x, real y)
 
     Rectangle {
         anchors.fill: parent
-        color: grid.colors.background
+        color: grid.theme.background
     }
 
     Repeater {
@@ -35,8 +57,9 @@ Item {
             required property int index
             info: modelData
             lit: { grid.engine.revision; return grid.engine.cellLit(index) }
-            colors: grid.colors
+            theme: grid.theme
             gap: grid.gap
+            showName: grid.showNames
             x: modelData.col * grid.cellWidth
             y: (grid.engine.rows - 1 - modelData.row) * grid.cellHeight
             width: grid.cellWidth
@@ -45,11 +68,11 @@ Item {
     }
 
     Repeater {
-        model: grid.engine.touches
+        model: grid.showMarkers ? grid.engine.touches : []
         delegate: TouchMarker {
             required property var modelData
             info: modelData
-            colors: grid.colors
+            theme: grid.theme
             gridWidth: grid.width
             gridHeight: grid.height
             cellWidth: grid.cellWidth
@@ -58,9 +81,11 @@ Item {
 
     MultiPointTouchArea {
         id: touchArea
+        property int down: 0
         anchors.fill: parent
-        mouseEnabled: true
-        maximumTouchPoints: 10
+        enabled: grid.inputEnabled
+        mouseEnabled: grid.mouseEnabled
+        maximumTouchPoints: grid.multitouch ? grid.maximumTouchPoints : 1
 
         function each(points, fn) {
             for (var i = 0; i < points.length; i++) {
@@ -68,9 +93,9 @@ Item {
                 fn(p.pointId, p.x / grid.width, p.y / grid.height)
             }
         }
-        onPressed: (points) => each(points, (id, x, y) => grid.engine.touchDown(id, x, y))
+        onPressed: (points) => { down += points.length; each(points, (id, x, y) => { grid.engine.touchDown(id, x, y); grid.touchPressed(id, x, y) }) }
         onUpdated: (points) => each(points, (id, x, y) => grid.engine.touchMove(id, x, y))
-        onReleased: (points) => each(points, (id, x, y) => grid.engine.touchUp(id, x, y))
-        onCanceled: (points) => each(points, (id, x, y) => grid.engine.touchUp(id, x, y))
+        onReleased: (points) => { down = Math.max(0, down - points.length); each(points, (id, x, y) => { grid.engine.touchUp(id, x, y); grid.touchReleased(id, x, y) }) }
+        onCanceled: (points) => { down = Math.max(0, down - points.length); each(points, (id, x, y) => { grid.engine.touchUp(id, x, y); grid.touchReleased(id, x, y) }) }
     }
 }

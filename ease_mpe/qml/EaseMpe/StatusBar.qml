@@ -9,17 +9,18 @@ import QtQuick
 Rectangle {
     id: bar
     required property QtObject engine
-    property QtObject colors: Palette {}
-    height: 22
-    color: colors.bar
+    property QtObject theme: EaseTheme {}
+    height: Math.round(theme.fontSize * 1.6)
+    color: theme.bar
     Text {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         anchors.leftMargin: 8
         text: bar.engine.statusText
-        color: bar.colors.textDim
-        font.pixelSize: 11
+        color: bar.theme.textDim
+        font.family: bar.theme.fontFamily
+        font.pixelSize: Math.max(10, bar.theme.fontSize - 2)
         elide: Text.ElideRight
     }
 }

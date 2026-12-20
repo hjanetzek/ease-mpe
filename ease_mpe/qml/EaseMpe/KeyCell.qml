@@ -7,33 +7,34 @@
 
 import QtQuick
 
-Rectangle {
+Item {
     id: cell
     required property var info
     required property string lit
-    property QtObject colors
+    required property QtObject theme
     property real gap: 2
+    property bool showName: true
     readonly property bool shown: info.visible
-
-    color: "transparent"
 
     Rectangle {
         anchors.fill: parent
         anchors.margins: cell.gap
-        radius: Math.min(width, height) * 0.08
+        radius: Math.min(width, height) * cell.theme.cellRadius
         visible: cell.shown
-        color: cell.colors.cellColor(cell.info.role, cell.lit)
+        color: cell.theme.cellColor(cell.info.role, cell.lit)
         border.width: cell.lit === "held" ? 2 : 0
-        border.color: "#ffffff"
+        border.color: cell.theme.marker
         Behavior on color { ColorAnimation { duration: 60 } }
 
         Text {
+            visible: cell.showName
             anchors.left: parent.left
             anchors.bottom: parent.bottom
             anchors.margins: Math.max(3, parent.height * 0.06)
             text: cell.info.name
-            color: cell.lit !== "" ? "#1a1a1a" : (cell.info.role === "outside" ? cell.colors.textDim : cell.colors.text)
-            font.pixelSize: Math.max(9, Math.min(parent.width, parent.height) * 0.2)
+            color: cell.lit !== "" ? cell.theme.textOnLit : (cell.info.role === "outside" ? cell.theme.textDim : cell.theme.text)
+            font.family: cell.theme.fontFamily
+            font.pixelSize: Math.max(cell.theme.cellLabelMin, Math.min(parent.width, parent.height) * cell.theme.cellLabelScale)
             font.bold: cell.info.role === "tonic"
         }
     }

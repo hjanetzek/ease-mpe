@@ -8,13 +8,12 @@ from ease_mpe.voices import VoiceAllocator
 
 class VoiceAllocatorTest(unittest.TestCase):
     def test_round_robin(self):
-        v = VoiceAllocator(15)
-        self.assertEqual(v.channels, list(range(2, 17)))
+        v = VoiceAllocator(list(range(1, 16)))
         channels = [v.allocate(i)[0].channel for i in range(15)]
-        self.assertEqual(channels, list(range(2, 17)))
+        self.assertEqual(channels, list(range(1, 16)))
 
     def test_never_used_before_released(self):
-        v = VoiceAllocator(4)
+        v = VoiceAllocator([2, 3, 4, 5])
         v.allocate("a")
         v.allocate("b")
         v.release("a")
@@ -24,7 +23,7 @@ class VoiceAllocatorTest(unittest.TestCase):
         self.assertEqual(v.allocate("e")[0].channel, 2)
 
     def test_least_recently_released(self):
-        v = VoiceAllocator(3)
+        v = VoiceAllocator([2, 3, 4])
         for key in "abc":
             v.allocate(key)
         v.release("b")  # channel 3 first
@@ -35,7 +34,7 @@ class VoiceAllocatorTest(unittest.TestCase):
         self.assertEqual(v.allocate("f")[0].channel, 4)
 
     def test_stealing_the_oldest(self):
-        v = VoiceAllocator(2)
+        v = VoiceAllocator([2, 3])
         v.allocate("a")
         v.allocate("b")
         voice, stolen = v.allocate("c")
@@ -48,18 +47,20 @@ class VoiceAllocatorTest(unittest.TestCase):
         self.assertEqual((voice.channel, stolen.key), (3, "b"))
 
     def test_errors(self):
-        v = VoiceAllocator(2)
+        v = VoiceAllocator([2, 3])
         v.allocate("a")
         with self.assertRaises(ValueError):
             v.allocate("a")
         with self.assertRaises(ValueError):
-            VoiceAllocator(0)
+            VoiceAllocator([])
         with self.assertRaises(ValueError):
-            VoiceAllocator(16)
+            VoiceAllocator([1, 1])
+        with self.assertRaises(ValueError):
+            VoiceAllocator([16])
 
-    def test_upper_zone(self):
-        v = VoiceAllocator(3, master=16)
-        self.assertEqual(v.channels, [15, 14, 13])
+    def test_given_order_and_gaps(self):
+        v = VoiceAllocator([14, 13, 11])
+        self.assertEqual([v.allocate(k)[0].channel for k in "abc"], [14, 13, 11])
 
 
 if __name__ == "__main__":

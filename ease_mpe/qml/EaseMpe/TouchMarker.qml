@@ -9,7 +9,7 @@ import QtQuick
 Item {
     id: marker
     required property var info
-    property QtObject colors
+    required property QtObject theme
     property real gridWidth: 1
     property real gridHeight: 1
     property real cellWidth: 1
@@ -17,7 +17,7 @@ Item {
     readonly property real py: info.y * gridHeight
     readonly property real px0: info.x0 * gridWidth
     readonly property real py0: info.y0 * gridHeight
-    readonly property real ring: Math.max(28, cellWidth * 0.45)
+    readonly property real ring: Math.max(theme.markerMin, cellWidth * 0.45)
 
     // The trail from the touch-down point
     Rectangle {
@@ -28,7 +28,7 @@ Item {
         width: Math.sqrt(dx * dx + dy * dy)
         height: 3
         radius: 1.5
-        color: marker.colors.touch
+        color: marker.theme.marker
         opacity: 0.5
         transformOrigin: Item.Left
         rotation: Math.atan2(dy, dx) * 180 / Math.PI
@@ -39,7 +39,7 @@ Item {
         width: 8
         height: 8
         radius: 4
-        color: marker.colors.touch
+        color: marker.theme.marker
         opacity: 0.6
     }
     // The ring at the finger
@@ -51,7 +51,7 @@ Item {
         radius: width / 2
         color: "transparent"
         border.width: 3
-        border.color: marker.info.stolen ? "#808080" : marker.colors.touch
+        border.color: marker.info.stolen ? marker.theme.markerStolen : marker.theme.marker
     }
     // The bend bar under the ring: one cell width per semitone, clamped to ±1.5 cells
     Rectangle {
@@ -61,14 +61,15 @@ Item {
         width: Math.max(2, Math.abs(len))
         height: 6
         radius: 3
-        color: marker.info.bend_semitones >= 0 ? marker.colors.bendUp : marker.colors.bendDown
+        color: marker.info.bend_semitones >= 0 ? marker.theme.bendUp : marker.theme.bendDown
     }
     Text {
         x: marker.px + marker.ring / 2 + 4
         y: marker.py - marker.ring / 2 - height
         text: (marker.info.bend_semitones >= 0 ? "+" : "") + marker.info.bend_semitones.toFixed(2) + " st  CC74 " + marker.info.timbre
-        color: marker.colors.text
-        font.pixelSize: 12
+        color: marker.theme.text
+        font.family: marker.theme.fontFamily
+        font.pixelSize: marker.theme.markerTextSize
         style: Text.Outline
         styleColor: "#000000"
     }

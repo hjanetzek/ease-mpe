@@ -15,6 +15,8 @@ import errno
 import os
 import threading
 
+from .output import MidiOut
+
 SND_SEQ_OPEN_OUTPUT = 1
 SND_SEQ_OPEN_DUPLEX = 3
 SND_SEQ_NONBLOCK = 1
@@ -161,3 +163,20 @@ class AlsaSeq:
             self._closed = True
             self.lib.snd_midi_event_free(self.encoder)
             self.lib.snd_seq_close(self.seq)
+
+
+class AlsaSeqOut(MidiOut):
+    """The standalone output: the bytes to the subscribers of a port of an AlsaSeq (send errors
+    go to ``on_error``, the instrument goes on)."""
+
+    def __init__(self, seq: AlsaSeq, port: int, on_error=None):
+        self.seq = seq
+        self.port = port
+        self.on_error = on_error
+
+    def raw(self, data: bytes) -> None:
+        try:
+            self.seq.send(data, self.port)
+        except AlsaError as ex:
+            if self.on_error is not None:
+                self.on_error(f"MIDI send failed: {ex}")
