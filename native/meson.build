@@ -1,0 +1,57 @@
+# libeasempe: the native realtime path of ease-mpe (doc/NATIVE.md)
+# Copyright (c) 2026 Hannes Janetzek
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+project('easempe', 'c',
+  version: '0.3.0',
+  license: 'GPL-3.0-or-later',
+  meson_version: '>= 0.60',
+  default_options: ['c_std=gnu11', 'warning_level=2', 'buildtype=debugoptimized'])
+
+cc = meson.get_compiler('c')
+threads = dependency('threads')
+libm = cc.find_library('m', required: false)
+jack = dependency('jack', required: get_option('jack'))
+
+cargs = ['-DEASEMPE_VERSION_STRING="@0@"'.format(meson.project_version())]
+if jack.found()
+  cargs += '-DEASEMPE_HAVE_JACK=1'
+endif
+
+inc = include_directories('include', 'src')
+sources = files('src/engine.c', 'src/evdev.c', 'src/jack_out.c', 'src/model.c', 'src/transform.c')
+deps = [threads, libm, jack]
+
+lib = library('easempe', sources,
+  include_directories: inc,
+  c_args: cargs,
+  dependencies: deps,
+  gnu_symbol_visibility: 'hidden',
+  version: '1.0.0',
+  soversion: '1',
+  install: true)
+
+install_headers('include/easempe.h')
+
+pkg = import('pkgconfig')
+pkg.generate(lib,
+  name: 'easempe',
+  description: 'ease-mpe native realtime path: evdev touches to MPE over JACK MIDI',
+  filebase: 'easempe')
+
+if get_option('install_data')
+  install_data('../data/ease-mpe.desktop', install_dir: get_option('datadir') / 'applications')
+  install_data('../data/ease-mpe.svg', install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps')
+endif
+
+if get_option('tests')
+  # The unit tests link the sources directly (the internal functions are hidden in the library)
+  unit = executable('test_unit', ['tests/test_unit.c', sources],
+    include_directories: inc, c_args: cargs, dependencies: deps)
+  test('unit', unit)
+  if jack.found()
+    jtest = executable('test_jack', 'tests/test_jack.c',
+      include_directories: inc, link_with: lib, dependencies: [threads, jack])
+    test('jack', jtest, timeout: 60)
+  endif
+endif

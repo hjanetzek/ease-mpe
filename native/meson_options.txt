@@ -1,0 +1,4 @@
+option('jack', type: 'feature', value: 'auto', description: 'the JACK MIDI output (pkg-config jack)')
+option('tests', type: 'boolean', value: true, description: 'build the C tests')
+option('install_data', type: 'boolean', value: false,
+  description: 'also install data/ease-mpe.desktop and data/ease-mpe.svg')

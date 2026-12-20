@@ -1,0 +1,248 @@
+/* The evdev side (evdev.h).
+ *
+ * Copyright (c) 2026 Hannes Janetzek
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#define _GNU_SOURCE
+#include "evdev.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BITS_PER_LONG (sizeof(unsigned long) * 8)
+#define NLONGS(n) (((n) + BITS_PER_LONG - 1) / BITS_PER_LONG)
+#define TEST_BIT(bits, n) (((bits)[(n) / BITS_PER_LONG] >> ((n) % BITS_PER_LONG)) & 1UL)
+
+/* ---- The protocol B parser --------------------------------------------------------------- */
+
+void mt_init(mt_parser *p, int32_t nslots, int fd, mt_touch_fn fn, void *user)
+{
+    memset(p, 0, sizeof *p);
+    p->nslots = nslots < 1 ? 1 : nslots > MT_MAX_SLOTS ? MT_MAX_SLOTS : nslots;
+    p->fd = fd;
+    p->fn = fn;
+    p->user = user;
+    for (int i = 0; i < MT_MAX_SLOTS; i++) {
+        mt_slot *s = &p->slots[i];
+        s->tid = s->reported = -1;
+        s->x = s->y = 0;
+        s->pressure = s->major = s->minor = -1;
+    }
+}
+
+static void frame(mt_parser *p, uint64_t time_us)
+{
+    for (int i = 0; i < p->nslots; i++) {
+        mt_slot *s = &p->slots[i];
+        if (s->reported != -1 && s->tid != s->reported) {
+            int32_t id = s->reported;
+            s->reported = -1;
+            p->fn(p->user, EASEMPE_UP, id, s, time_us);
+        }
+    }
+    for (int i = 0; i < p->nslots; i++) {
+        mt_slot *s = &p->slots[i];
+        if (s->tid == -1) {
+            s->dirty = 0;
+            continue;
+        }
+        if (s->reported == -1) {
+            s->reported = s->tid;
+            p->fn(p->user, EASEMPE_DOWN, s->tid, s, time_us);
+        } else if (s->dirty) {
+            p->fn(p->user, EASEMPE_MOVE, s->tid, s, time_us);
+        }
+        s->dirty = 0;
+    }
+}
+
+void mt_feed(mt_parser *p, const easempe_input_event *ev)
+{
+    if (ev->type == EV_SYN) {
+        if (ev->code == SYN_DROPPED) {
+            p->dropped = 1;
+            p->syn_dropped++;
+        } else if (ev->code == SYN_REPORT) {
+            if (p->dropped) {
+                p->dropped = 0;
+                if (p->fd >= 0)
+                    mt_resync(p);
+            }
+            frame(p, (uint64_t)ev->sec * 1000000u + (uint64_t)ev->usec);
+        }
+        return;
+    }
+    if (p->dropped || ev->type != EV_ABS)
+        return;
+    if (ev->code == ABS_MT_SLOT) {
+        p->cur = ev->value;
+        return;
+    }
+    if (p->cur < 0 || p->cur >= p->nslots)
+        return;
+    mt_slot *s = &p->slots[p->cur];
+    switch (ev->code) {
+    case ABS_MT_TRACKING_ID: s->tid = ev->value < 0 ? -1 : ev->value; break;
+    case ABS_MT_POSITION_X: s->x = ev->value; break;
+    case ABS_MT_POSITION_Y: s->y = ev->value; break;
+    case ABS_MT_PRESSURE: s->pressure = ev->value; break;
+    case ABS_MT_TOUCH_MAJOR: s->major = ev->value; break;
+    case ABS_MT_TOUCH_MINOR: s->minor = ev->value; break;
+    default: return;
+    }
+    s->dirty = 1;
+}
+
+int mt_resync(mt_parser *p)
+{
+    static const unsigned codes[] = {ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y,
+                                     ABS_MT_PRESSURE, ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR};
+    struct { uint32_t code; int32_t values[MT_MAX_SLOTS]; } req;
+    for (size_t c = 0; c < sizeof codes / sizeof codes[0]; c++) {
+        if ((codes[c] == ABS_MT_PRESSURE && !p->has_pressure) || (codes[c] == ABS_MT_TOUCH_MAJOR && !p->has_major) ||
+            (codes[c] == ABS_MT_TOUCH_MINOR && !p->has_minor))
+            continue;
+        memset(&req, 0, sizeof req);
+        req.code = codes[c];
+        if (ioctl(p->fd, EVIOCGMTSLOTS(sizeof req), &req) < 0) {
+            if (codes[c] == ABS_MT_TRACKING_ID)
+                return -errno;
+            continue;  /* an axis the device lacks */
+        }
+        for (int i = 0; i < p->nslots; i++) {
+            mt_slot *s = &p->slots[i];
+            int32_t v = req.values[i];
+            switch (codes[c]) {
+            case ABS_MT_TRACKING_ID: s->tid = v < 0 ? -1 : v; break;
+            case ABS_MT_POSITION_X: s->x = v; break;
+            case ABS_MT_POSITION_Y: s->y = v; break;
+            case ABS_MT_PRESSURE: s->pressure = v; break;
+            case ABS_MT_TOUCH_MAJOR: s->major = v; break;
+            case ABS_MT_TOUCH_MINOR: s->minor = v; break;
+            }
+            s->dirty = 1;
+        }
+    }
+    struct input_absinfo slot;
+    if (ioctl(p->fd, EVIOCGABS(ABS_MT_SLOT), &slot) == 0)
+        p->cur = slot.value;
+    return 0;
+}
+
+/* ---- The device ------------------------------------------------------------------------- */
+
+int evdev_caps_match(const unsigned long *props, const unsigned long *abs_bits, const unsigned long *key_bits)
+{
+    if (!TEST_BIT(props, INPUT_PROP_DIRECT))
+        return 0;
+    if (!TEST_BIT(abs_bits, ABS_MT_SLOT) || !TEST_BIT(abs_bits, ABS_MT_POSITION_X) ||
+        !TEST_BIT(abs_bits, ABS_MT_POSITION_Y))
+        return 0;
+    if (TEST_BIT(key_bits, BTN_TOOL_PEN) || TEST_BIT(key_bits, BTN_STYLUS))
+        return 0;
+    return 1;
+}
+
+static int read_caps(int fd, unsigned long *props, unsigned long *abs_bits, unsigned long *key_bits)
+{
+    memset(props, 0, NLONGS(INPUT_PROP_CNT) * sizeof(long));
+    memset(abs_bits, 0, NLONGS(ABS_CNT) * sizeof(long));
+    memset(key_bits, 0, NLONGS(KEY_CNT) * sizeof(long));
+    if (ioctl(fd, EVIOCGPROP(NLONGS(INPUT_PROP_CNT) * sizeof(long)), props) < 0)
+        return -errno;
+    if (ioctl(fd, EVIOCGBIT(EV_ABS, NLONGS(ABS_CNT) * sizeof(long)), abs_bits) < 0)
+        return -errno;
+    ioctl(fd, EVIOCGBIT(EV_KEY, NLONGS(KEY_CNT) * sizeof(long)), key_bits);
+    return 0;
+}
+
+int evdev_open(const char *path, easempe_device_info *info)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    unsigned long props[NLONGS(INPUT_PROP_CNT)], abs_bits[NLONGS(ABS_CNT)], key_bits[NLONGS(KEY_CNT)];
+    int err = read_caps(fd, props, abs_bits, key_bits);
+    if (err == 0 && !(TEST_BIT(abs_bits, ABS_MT_SLOT) && TEST_BIT(abs_bits, ABS_MT_POSITION_X) &&
+                      TEST_BIT(abs_bits, ABS_MT_POSITION_Y)))
+        err = -ENOTSUP;  /* not a protocol B multitouch device */
+    int clock = CLOCK_MONOTONIC;
+    if (err == 0 && ioctl(fd, EVIOCSCLOCKID, &clock) < 0)
+        err = -errno;
+    if (err != 0) {
+        close(fd);
+        return err;
+    }
+    memset(info, 0, sizeof *info);
+    snprintf(info->path, sizeof info->path, "%s", path);
+    if (ioctl(fd, EVIOCGNAME(sizeof info->name - 1), info->name) < 0)
+        info->name[0] = 0;
+    struct input_absinfo a;
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &a) == 0) {
+        info->x_min = a.minimum;
+        info->x_max = a.maximum;
+        info->x_resolution = a.resolution;
+    }
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &a) == 0) {
+        info->y_min = a.minimum;
+        info->y_max = a.maximum;
+        info->y_resolution = a.resolution;
+    }
+    if (ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) == 0)
+        info->slots = a.maximum + 1;
+    if (TEST_BIT(abs_bits, ABS_MT_PRESSURE) && ioctl(fd, EVIOCGABS(ABS_MT_PRESSURE), &a) == 0) {
+        info->pressure_min = a.minimum;
+        info->pressure_max = a.maximum;
+    }
+    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MAJOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &a) == 0)
+        info->major_max = a.maximum;
+    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MINOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MINOR), &a) == 0)
+        info->minor_max = a.maximum;
+    return fd;
+}
+
+static int event_number(const char *name)
+{
+    if (strncmp(name, "event", 5) != 0)
+        return -1;
+    char *end;
+    long n = strtol(name + 5, &end, 10);
+    return *end == 0 && end != name + 5 ? (int)n : -1;
+}
+
+int easempe_find_device(char *path, size_t size)
+{
+    DIR *dir = opendir("/dev/input");
+    if (dir == NULL)
+        return -errno;
+    int best = -1;
+    struct dirent *d;
+    while ((d = readdir(dir)) != NULL) {
+        int n = event_number(d->d_name);
+        if (n < 0 || (best >= 0 && n >= best))
+            continue;
+        char p[300];
+        snprintf(p, sizeof p, "/dev/input/%s", d->d_name);
+        int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        unsigned long props[NLONGS(INPUT_PROP_CNT)], abs_bits[NLONGS(ABS_CNT)], key_bits[NLONGS(KEY_CNT)];
+        if (read_caps(fd, props, abs_bits, key_bits) == 0 && evdev_caps_match(props, abs_bits, key_bits))
+            best = n;
+        close(fd);
+    }
+    closedir(dir);
+    if (best < 0)
+        return -ENODEV;
+    if ((size_t)snprintf(path, size, "/dev/input/event%d", best) >= size)
+        return -ENAMETOOLONG;
+    return 0;
+}

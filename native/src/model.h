@@ -1,0 +1,112 @@
+/* The playing model: ease_mpe.instrument.Instrument with MpeOut / ChannelOut / MuteOut and the
+ * VoiceAllocator, on a cell table. Single-threaded and deterministic: the engine thread (or the
+ * test) owns it. Messages go to an emit callback.
+ *
+ * Copyright (c) 2026 Hannes Janetzek
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#ifndef EASEMPE_MODEL_H
+#define EASEMPE_MODEL_H
+
+#include <stdint.h>
+
+#include "easempe.h"
+
+#define BEND_CENTRE 8192
+#define BEND_MAX 16383
+#define TIMBRE_REST 64
+#define CC_TIMBRE 74
+#define CC_ALL_NOTES_OFF 123
+#define RPN_BEND_RANGE 0
+#define RPN_MCM 6
+
+typedef void (*model_emit_fn)(void *user, const uint8_t *data, uint32_t len);
+
+/* The table, owned (one allocation: the struct, then the cells, then the row notes). */
+typedef struct model_table {
+    int32_t columns, rows, key_min, key_count, period_keys;
+    double period;
+    easempe_settings s;
+    easempe_cell *cells;
+    double *row_notes;
+} model_table;
+
+typedef struct model_voice {
+    int32_t key;
+    int32_t channel;
+    uint64_t started;
+} model_voice;
+
+typedef struct model_voices {
+    int32_t channels[16];
+    int32_t n;
+    int64_t released[16];       /* per index in channels: the release's sequence, -1 never */
+    model_voice active[16];
+    int32_t nactive;
+    uint64_t seq;
+} model_voices;
+
+typedef struct model_sounding {
+    int32_t key, chan, note;
+    int32_t bend, timbre, pressure;  /* channel mode: the held note's expression */
+} model_sounding;
+
+typedef struct model_touch {
+    int32_t id, col, row, channel, note, velocity, bend, timbre, pressure, stolen, from_device;
+    int32_t raw_pressure, raw_major, raw_minor;
+    double u0, r0, x0, y0, x, y, pitch;
+    uint64_t down_time_us;
+} model_touch;
+
+enum { OUT_MUTE = 0, OUT_MPE = 1, OUT_CHANNEL = 2 };
+
+typedef struct model {
+    const model_table *table;   /* NULL: nothing playable, touches ignored */
+    int out_kind;
+    int32_t bend_range;
+    model_voices voices;
+    int32_t last[16][3];        /* the expression sent per channel, -1 none */
+    /* MPE: the notes on, in Note On order; channel mode: the held notes, latest last */
+    model_sounding sounding[EASEMPE_MAX_TOUCHES];
+    int32_t nsounding;
+    int32_t note_count[128];    /* channel mode */
+    model_touch touches[EASEMPE_MAX_TOUCHES];  /* in touch-down order */
+    int32_t ntouches;
+    model_emit_fn emit;
+    void *emit_user;
+} model;
+
+/* Python's round(): ties to even. */
+long model_round(double v);
+int32_t model_bend_value(double semitones, int32_t bend_range);
+double model_glide(const model_table *t, int32_t row, double v);
+double model_note_at(const model_table *t, int32_t row, int32_t key);
+
+void model_init(model *m, model_emit_fn emit, void *user);
+/* Swap the table: release_all on the old one, then fresh voices and expression memory. */
+void model_set_table(model *m, const model_table *table);
+/* Returns 1 if the touches changed (for the drawing state). */
+int model_input(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us);
+void model_touch_raw(model *m, int32_t id, int32_t pressure, int32_t major, int32_t minor);
+void model_release_all(model *m);
+void model_reset(model *m);
+void model_start(model *m);
+int model_playable(const model *m);
+
+/* Voices (voices.py) */
+void voices_init(model_voices *v, const int32_t *channels, int32_t n);
+/* The channel for key; *stolen_key the stolen voice's key, *stolen 1 if one was stolen. */
+int32_t voices_allocate(model_voices *v, int32_t key, int *stolen, int32_t *stolen_key);
+void voices_release(model_voices *v, int32_t key);
+
+/* Table checks and copies: NULL and *err (negative errno) on a bad table. */
+model_table *model_table_copy(const easempe_table *src, int *err);
+
+/* Encoders (output.py's MidiOut defaults); return the length. */
+uint32_t midi_note_on(uint8_t *b, int chan, int note, int velocity);
+uint32_t midi_note_off(uint8_t *b, int chan, int note, int velocity);
+uint32_t midi_pitch_bend(uint8_t *b, int chan, int value);
+uint32_t midi_cc(uint8_t *b, int chan, int controller, int value);
+uint32_t midi_channel_pressure(uint8_t *b, int chan, int value);
+
+#endif

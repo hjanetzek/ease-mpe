@@ -1,0 +1,760 @@
+/* The engine: the public API (easempe.h), the command queue, the engine thread (evdev and the
+ * commands), the outputs (sink, monitor ring, JACK ring) and the drawing state (a seqlock).
+ *
+ * Copyright (c) 2026 Hannes Janetzek
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "easempe.h"
+#include "evdev.h"
+#include "jack_out.h"
+#include "model.h"
+#include "ring.h"
+
+#ifndef EASEMPE_VERSION_STRING
+#define EASEMPE_VERSION_STRING "0.0.0"
+#endif
+
+#define QUEUE_SIZE 1024
+#define MONITOR_SIZE 1024
+#define RETRY_US 1000000u
+#define DEFAULT_RT_PRIORITY 60
+#define MAX_IGNORED 64
+
+enum {
+    CMD_TOUCH, CMD_EVENT, CMD_DEVINFO, CMD_TABLE, CMD_TRANSFORM, CMD_ENABLE, CMD_CONFIG, CMD_RELEASE,
+    CMD_RESET,
+};
+
+typedef struct command {
+    int type;
+    uint64_t time_us;
+    union {
+        struct { int kind; int32_t id; double x, y; } touch;
+        easempe_input_event event;
+        easempe_device_info *devinfo;
+        model_table *table;
+        easempe_transform transform;
+        int enabled;
+    } u;
+} command;
+
+struct easempe {
+    easempe_config cfg;
+    char device[256];
+    char suffix[64];
+
+    /* The command queue: posters and the processor take qlock briefly */
+    pthread_mutex_t qlock;
+    pthread_cond_t qcond;
+    command *queue;
+    uint32_t qhead, qtail;      /* free running, masked by QUEUE_SIZE */
+    uint64_t posted, done;
+    int wakefd;
+
+    /* One processor at a time: the engine thread, or easempe_sync's caller without it */
+    pthread_mutex_t proc_lock;
+    pthread_t thread;
+    _Atomic int running;
+    _Atomic int stopping;
+    int realtime;
+
+    /* Engine-thread state (under proc_lock) */
+    model m;
+    model_table *table;
+    easempe_transform tf;
+    easempe_device_info dev;
+    int have_dev;
+    mt_parser parser;
+    int fd;
+    uint64_t retry_at;
+    int enabled;
+    int32_t ignored[MAX_IGNORED];
+    int nignored;
+    uint64_t now_us;
+
+    /* Outputs */
+    spsc_ring monitor;
+    jack_out *jack;
+    jack_out_stats jstats;
+
+    /* Stats */
+    _Atomic uint64_t events_read, midi_sent;
+    _Atomic int device_open;
+
+    /* The drawing state: a seqlock, written only by the processor */
+    _Atomic uint64_t seqlock;
+    easempe_state state;
+};
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+uint32_t easempe_abi_version(void) { return EASEMPE_ABI_VERSION; }
+const char *easempe_version(void) { return EASEMPE_VERSION_STRING; }
+
+void easempe_config_init(easempe_config *c)
+{
+    memset(c, 0, sizeof *c);
+    c->size = sizeof *c;
+    c->rt_priority = DEFAULT_RT_PRIORITY;
+}
+
+/* ---- The drawing state ------------------------------------------------------------------- */
+
+static void publish(easempe *e)
+{
+    uint64_t s = atomic_load_explicit(&e->seqlock, memory_order_relaxed);
+    atomic_store_explicit(&e->seqlock, s + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    easempe_state *st = &e->state;
+    st->seq = (s + 2) / 2;
+    st->enabled = e->enabled;
+    st->playable = model_playable(&e->m);
+    st->device_open = e->fd >= 0;
+    st->touch_count = e->m.ntouches;
+    for (int i = 0; i < e->m.ntouches; i++) {
+        const model_touch *t = &e->m.touches[i];
+        easempe_touch_state *o = &st->touches[i];
+        o->id = t->id;
+        o->col = t->col;
+        o->row = t->row;
+        o->channel = t->channel;
+        o->note = t->note;
+        o->velocity = t->velocity;
+        o->bend = t->bend;
+        o->timbre = t->timbre;
+        o->pressure = t->pressure;
+        o->stolen = t->stolen;
+        o->from_device = t->from_device;
+        o->raw_pressure = t->raw_pressure;
+        o->raw_major = t->raw_major;
+        o->raw_minor = t->raw_minor;
+        o->pitch = t->pitch;
+        o->x = t->x;
+        o->y = t->y;
+        o->x0 = t->x0;
+        o->y0 = t->y0;
+        o->down_time_us = t->down_time_us;
+    }
+    atomic_store_explicit(&e->seqlock, s + 2, memory_order_release);
+}
+
+uint64_t easempe_state_seq(easempe *e)
+{
+    return atomic_load_explicit(&e->seqlock, memory_order_acquire) / 2;
+}
+
+int easempe_get_state(easempe *e, easempe_state *out)
+{
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&e->seqlock, memory_order_acquire);
+        if (s1 & 1) {
+            sched_yield();
+            continue;
+        }
+        memcpy(out, &e->state, sizeof *out);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&e->seqlock, memory_order_relaxed) == s1)
+            return 0;
+    }
+}
+
+/* ---- Output -------------------------------------------------------------------------------- */
+
+static void emit(void *user, const uint8_t *data, uint32_t len)
+{
+    easempe *e = user;
+    easempe_midi_message msg;
+    memset(&msg, 0, sizeof msg);
+    msg.time_us = e->now_us;
+    msg.len = len;
+    memcpy(msg.data, data, len);
+    atomic_fetch_add_explicit(&e->midi_sent, 1, memory_order_relaxed);
+    if (e->cfg.sink != NULL)
+        e->cfg.sink(e->cfg.sink_user, msg.time_us, msg.data, len);
+    spsc_push(&e->monitor, &msg);  /* full: the monitor misses it */
+#ifdef EASEMPE_HAVE_JACK
+    if (e->jack != NULL && !jack_out_push(e->jack, &msg))
+        atomic_fetch_add_explicit(&e->jstats.dropped, 1, memory_order_relaxed);
+#endif
+}
+
+/* ---- Device touches ------------------------------------------------------------------------ */
+
+static int ignored_index(easempe *e, int32_t id)
+{
+    for (int i = 0; i < e->nignored; i++)
+        if (e->ignored[i] == id)
+            return i;
+    return -1;
+}
+
+static void ignore(easempe *e, int32_t id)
+{
+    if (ignored_index(e, id) < 0 && e->nignored < MAX_IGNORED)
+        e->ignored[e->nignored++] = id;
+}
+
+static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_t time_us)
+{
+    easempe *e = user;
+    e->now_us = time_us;
+    int i = ignored_index(e, id);
+    if (kind == EASEMPE_UP) {
+        if (i >= 0)
+            e->ignored[i] = e->ignored[--e->nignored];
+        else if (model_input(&e->m, EASEMPE_UP, id, 0, 0, 1, time_us))
+            publish(e);
+        return;
+    }
+    if (i >= 0)
+        return;
+    if (!e->enabled) {
+        if (kind == EASEMPE_DOWN)
+            ignore(e, id);  /* down while disabled: ignored until it lifts */
+        return;
+    }
+    double x, y;
+    if (easempe_map_point(&e->tf, &e->dev, slot->x, slot->y, &x, &y) != 0)
+        return;
+    int changed = model_input(&e->m, kind, id, x, y, 1, time_us);
+    model_touch_raw(&e->m, id, slot->pressure, slot->major, slot->minor);
+    if (changed)
+        publish(e);
+}
+
+static void set_device(easempe *e, const easempe_device_info *info, int fd)
+{
+    e->dev = *info;
+    e->have_dev = 1;
+    mt_init(&e->parser, info->slots > 0 ? info->slots : MT_MAX_SLOTS, fd, on_mt, e);
+    e->parser.has_pressure = info->pressure_max > info->pressure_min;
+    e->parser.has_major = info->major_max > 0;
+    e->parser.has_minor = info->minor_max > 0;
+    e->nignored = 0;
+}
+
+/* The device's touches end (unplugged, replaced): UPs for them. */
+static void drop_device_touches(easempe *e)
+{
+    int changed = 0;
+    for (int i = e->m.ntouches - 1; i >= 0; i--)
+        if (e->m.touches[i].from_device)
+            changed |= model_input(&e->m, EASEMPE_UP, e->m.touches[i].id, 0, 0, 1, e->now_us);
+    e->nignored = 0;
+    if (changed)
+        publish(e);
+}
+
+static void close_device(easempe *e)
+{
+    if (e->fd >= 0) {
+        close(e->fd);
+        e->fd = -1;
+    }
+    e->now_us = now_us();
+    drop_device_touches(e);
+    mt_init(&e->parser, MT_MAX_SLOTS, -1, on_mt, e);
+    atomic_store(&e->device_open, 0);
+    e->retry_at = now_us() + RETRY_US;
+    publish(e);
+}
+
+static void try_open_device(easempe *e)
+{
+    char path[256];
+    if (strcmp(e->device, "auto") == 0) {
+        if (easempe_find_device(path, sizeof path) != 0) {
+            e->retry_at = now_us() + RETRY_US;
+            return;
+        }
+    } else {
+        snprintf(path, sizeof path, "%s", e->device);
+    }
+    easempe_device_info info;
+    int fd = evdev_open(path, &info);
+    if (fd < 0) {
+        e->retry_at = now_us() + RETRY_US;
+        return;
+    }
+    e->fd = fd;
+    set_device(e, &info, fd);
+    /* Fingers already down: take their state now, and ignore them until they lift */
+    if (mt_resync(&e->parser) == 0)
+        for (int i = 0; i < e->parser.nslots; i++)
+            if (e->parser.slots[i].tid != -1) {
+                e->parser.slots[i].reported = e->parser.slots[i].tid;
+                ignore(e, e->parser.slots[i].tid);
+            }
+    atomic_store(&e->device_open, 1);
+    publish(e);
+}
+
+static void read_device(easempe *e)
+{
+    struct input_event evs[64];
+    for (;;) {
+        ssize_t n = read(e->fd, evs, sizeof evs);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN)
+                close_device(e);  /* ENODEV: unplugged; retried */
+            return;
+        }
+        if (n == 0) {
+            close_device(e);
+            return;
+        }
+        size_t count = (size_t)n / sizeof evs[0];
+        atomic_fetch_add_explicit(&e->events_read, count, memory_order_relaxed);
+        for (size_t i = 0; i < count; i++) {
+            easempe_input_event ev = {evs[i].input_event_sec, evs[i].input_event_usec, evs[i].type,
+                                      evs[i].code, evs[i].value};
+            mt_feed(&e->parser, &ev);
+        }
+        if (count < sizeof evs / sizeof evs[0])
+            return;
+    }
+}
+
+/* ---- Commands ------------------------------------------------------------------------------ */
+
+static void execute(easempe *e, command *c)
+{
+    e->now_us = c->time_us;
+    switch (c->type) {
+    case CMD_TOUCH:
+        if (e->enabled && model_input(&e->m, c->u.touch.kind, c->u.touch.id, c->u.touch.x, c->u.touch.y, 0,
+                                      c->time_us))
+            publish(e);
+        break;
+    case CMD_EVENT:
+        if (e->have_dev && e->fd < 0) {
+            atomic_fetch_add_explicit(&e->events_read, 1, memory_order_relaxed);
+            mt_feed(&e->parser, &c->u.event);
+        }
+        break;
+    case CMD_DEVINFO:
+        if (e->fd < 0) {
+            drop_device_touches(e);
+            set_device(e, c->u.devinfo, -1);
+        }
+        free(c->u.devinfo);
+        break;
+    case CMD_TABLE: {
+        model_table *old = e->table;
+        model_set_table(&e->m, c->u.table);
+        e->table = c->u.table;
+        free(old);
+        publish(e);
+        break;
+    }
+    case CMD_TRANSFORM:
+        e->tf = c->u.transform;
+        break;
+    case CMD_ENABLE:
+        if (c->u.enabled && !e->enabled) {
+            /* Fingers down now were meant for another screen: ignored until they lift */
+            for (int i = 0; i < e->parser.nslots; i++)
+                if (e->parser.slots[i].reported != -1)
+                    ignore(e, e->parser.slots[i].reported);
+        } else if (!c->u.enabled && e->enabled) {
+            model_release_all(&e->m);
+        }
+        e->enabled = c->u.enabled != 0;
+        publish(e);
+        break;
+    case CMD_CONFIG:
+        model_start(&e->m);
+        break;
+    case CMD_RELEASE:
+        model_release_all(&e->m);
+        publish(e);
+        break;
+    case CMD_RESET:
+        model_reset(&e->m);
+        publish(e);
+        break;
+    }
+}
+
+static void drain(easempe *e)
+{
+    pthread_mutex_lock(&e->qlock);
+    while (e->qtail != e->qhead) {
+        command c = e->queue[e->qtail % QUEUE_SIZE];
+        e->qtail++;
+        pthread_mutex_unlock(&e->qlock);
+        execute(e, &c);
+        pthread_mutex_lock(&e->qlock);
+        e->done++;
+        pthread_cond_broadcast(&e->qcond);
+    }
+    pthread_mutex_unlock(&e->qlock);
+}
+
+static void drain_here(easempe *e)
+{
+    pthread_mutex_lock(&e->proc_lock);
+    drain(e);
+    pthread_mutex_unlock(&e->proc_lock);
+}
+
+static int post(easempe *e, command *c)
+{
+    c->time_us = now_us();
+    pthread_mutex_lock(&e->qlock);
+    while (e->qhead - e->qtail >= QUEUE_SIZE) {
+        if (!atomic_load(&e->running)) {
+            pthread_mutex_unlock(&e->qlock);
+            drain_here(e);  /* no engine thread: make room ourselves */
+            pthread_mutex_lock(&e->qlock);
+        } else {
+            pthread_cond_wait(&e->qcond, &e->qlock);
+        }
+    }
+    e->queue[e->qhead % QUEUE_SIZE] = *c;
+    e->qhead++;
+    e->posted++;
+    pthread_mutex_unlock(&e->qlock);
+    if (atomic_load(&e->running)) {
+        uint64_t one = 1;
+        ssize_t r = write(e->wakefd, &one, sizeof one);
+        (void)r;
+    }
+    return 0;
+}
+
+int easempe_sync(easempe *e)
+{
+    if (!atomic_load(&e->running)) {
+        drain_here(e);
+        return 0;
+    }
+    pthread_mutex_lock(&e->qlock);
+    uint64_t ticket = e->posted;
+    while (e->done < ticket && atomic_load(&e->running))
+        pthread_cond_wait(&e->qcond, &e->qlock);
+    pthread_mutex_unlock(&e->qlock);
+    if (!atomic_load(&e->running))
+        drain_here(e);  /* stopped meanwhile */
+    return 0;
+}
+
+/* ---- The engine thread --------------------------------------------------------------------- */
+
+static void *engine_thread(void *arg)
+{
+    easempe *e = arg;
+    while (!atomic_load(&e->stopping)) {
+        if (e->device[0] && e->fd < 0 && now_us() >= e->retry_at) {
+            pthread_mutex_lock(&e->proc_lock);
+            try_open_device(e);
+            pthread_mutex_unlock(&e->proc_lock);
+        }
+        struct pollfd fds[2] = {{e->wakefd, POLLIN, 0}, {e->fd, POLLIN, 0}};
+        int nfds = e->fd >= 0 ? 2 : 1;
+        int timeout = e->device[0] && e->fd < 0 ? (int)(RETRY_US / 1000) : -1;
+        int r = poll(fds, (nfds_t)nfds, timeout);
+        if (r < 0 && errno != EINTR)
+            break;
+        if (r <= 0)
+            continue;
+        pthread_mutex_lock(&e->proc_lock);
+        if (fds[0].revents & POLLIN) {
+            uint64_t v;
+            ssize_t n = read(e->wakefd, &v, sizeof v);
+            (void)n;
+        }
+        drain(e);
+        if (nfds == 2 && fds[1].revents) {
+            if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))
+                close_device(e);
+            else
+                read_device(e);
+        }
+        pthread_mutex_unlock(&e->proc_lock);
+    }
+    return NULL;
+}
+
+/* ---- Lifecycle ---------------------------------------------------------------------------- */
+
+static void init_mutex(pthread_mutex_t *m)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(m, &a);
+    pthread_mutexattr_destroy(&a);
+}
+
+easempe *easempe_create(const easempe_config *config)
+{
+    if (config == NULL || config->size != sizeof(easempe_config))
+        return NULL;
+    easempe *e = calloc(1, sizeof *e);
+    if (e == NULL)
+        return NULL;
+    e->cfg = *config;
+    if (config->device != NULL)
+        snprintf(e->device, sizeof e->device, "%s", config->device);
+    if (config->jack_suffix != NULL)
+        snprintf(e->suffix, sizeof e->suffix, "%s", config->jack_suffix);
+    e->cfg.device = NULL;
+    e->cfg.jack_suffix = NULL;
+    e->queue = calloc(QUEUE_SIZE, sizeof(command));
+    e->wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (e->queue == NULL || e->wakefd < 0 || spsc_init(&e->monitor, MONITOR_SIZE, sizeof(easempe_midi_message)) != 0) {
+        if (e->wakefd >= 0)
+            close(e->wakefd);
+        free(e->queue);
+        free(e);
+        return NULL;
+    }
+    init_mutex(&e->qlock);
+    init_mutex(&e->proc_lock);
+    pthread_cond_init(&e->qcond, NULL);
+    e->fd = -1;
+    model_init(&e->m, emit, e);
+    easempe_transform_init(&e->tf);
+    mt_init(&e->parser, MT_MAX_SLOTS, -1, on_mt, e);
+    publish(e);
+    return e;
+}
+
+int easempe_start(easempe *e)
+{
+    if (atomic_load(&e->running))
+        return 0;
+    drain_here(e);  /* what was posted before runs first, in order */
+#ifdef EASEMPE_HAVE_JACK
+    if (e->cfg.jack && e->jack == NULL)
+        jack_out_open(&e->jack, e->suffix, &e->jstats);  /* no server: the engine runs without JACK */
+#endif
+    atomic_store(&e->stopping, 0);
+    e->retry_at = 0;
+    atomic_store(&e->running, 1);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    int err = -1;
+    if (e->cfg.rt_priority > 0) {
+        struct sched_param sp = {.sched_priority = e->cfg.rt_priority};
+        pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+        pthread_attr_setschedparam(&attr, &sp);
+        err = pthread_create(&e->thread, &attr, engine_thread, e);
+        e->realtime = err == 0;
+    }
+    if (err != 0)  /* no SCHED_FIFO allowed (or asked): a normal thread */
+        err = pthread_create(&e->thread, NULL, engine_thread, e);
+    pthread_attr_destroy(&attr);
+    if (err != 0) {
+        atomic_store(&e->running, 0);
+        e->realtime = 0;
+        return -err;
+    }
+    pthread_setname_np(e->thread, "easempe");
+    return 0;
+}
+
+void easempe_stop(easempe *e)
+{
+    if (!atomic_load(&e->running))
+        return;
+    /* The held notes end while the outputs still run */
+    easempe_release_all(e);
+    easempe_sync(e);
+#ifdef EASEMPE_HAVE_JACK
+    if (e->jack != NULL)
+        jack_out_drain(e->jack, 200);
+#endif
+    atomic_store(&e->stopping, 1);
+    uint64_t one = 1;
+    ssize_t r = write(e->wakefd, &one, sizeof one);
+    (void)r;
+    pthread_join(e->thread, NULL);
+    pthread_mutex_lock(&e->qlock);
+    atomic_store(&e->running, 0);
+    pthread_cond_broadcast(&e->qcond);
+    pthread_mutex_unlock(&e->qlock);
+    e->realtime = 0;
+    pthread_mutex_lock(&e->proc_lock);
+    if (e->fd >= 0)
+        close_device(e);
+    pthread_mutex_unlock(&e->proc_lock);
+#ifdef EASEMPE_HAVE_JACK
+    jack_out_close(e->jack);
+    e->jack = NULL;
+#endif
+}
+
+void easempe_destroy(easempe *e)
+{
+    if (e == NULL)
+        return;
+    easempe_stop(e);
+    easempe_release_all(e);
+    easempe_sync(e);
+    model_set_table(&e->m, NULL);
+    free(e->table);
+    /* Commands nobody ran (none after the sync) */
+    close(e->wakefd);
+    spsc_free(&e->monitor);
+    pthread_cond_destroy(&e->qcond);
+    pthread_mutex_destroy(&e->qlock);
+    pthread_mutex_destroy(&e->proc_lock);
+    free(e->queue);
+    free(e);
+}
+
+/* ---- Control ----------------------------------------------------------------------------- */
+
+int easempe_set_table(easempe *e, const easempe_table *table)
+{
+    int err;
+    command c = {.type = CMD_TABLE};
+    c.u.table = model_table_copy(table, &err);
+    if (c.u.table == NULL)
+        return err;
+    return post(e, &c);
+}
+
+int easempe_set_transform(easempe *e, const easempe_transform *t)
+{
+    if (t == NULL || (t->rotation != 0 && t->rotation != 90 && t->rotation != 180 && t->rotation != 270))
+        return -EINVAL;
+    command c = {.type = CMD_TRANSFORM};
+    c.u.transform = *t;
+    return post(e, &c);
+}
+
+int easempe_enable(easempe *e, int enabled)
+{
+    command c = {.type = CMD_ENABLE};
+    c.u.enabled = enabled != 0;
+    return post(e, &c);
+}
+
+int easempe_send_config(easempe *e)
+{
+    command c = {.type = CMD_CONFIG};
+    return post(e, &c);
+}
+
+int easempe_release_all(easempe *e)
+{
+    command c = {.type = CMD_RELEASE};
+    return post(e, &c);
+}
+
+int easempe_reset(easempe *e)
+{
+    command c = {.type = CMD_RESET};
+    return post(e, &c);
+}
+
+int easempe_touch(easempe *e, int kind, int32_t id, double x, double y)
+{
+    if (kind < EASEMPE_DOWN || kind > EASEMPE_CANCEL)
+        return -EINVAL;
+    command c = {.type = CMD_TOUCH};
+    c.u.touch.kind = kind;
+    c.u.touch.id = id;
+    c.u.touch.x = x;
+    c.u.touch.y = y;
+    return post(e, &c);
+}
+
+int easempe_set_device_info(easempe *e, const easempe_device_info *info)
+{
+    if (info == NULL || info->x_max <= info->x_min || info->y_max <= info->y_min)
+        return -EINVAL;
+    command c = {.type = CMD_DEVINFO};
+    c.u.devinfo = malloc(sizeof *info);
+    if (c.u.devinfo == NULL)
+        return -ENOMEM;
+    *c.u.devinfo = *info;
+    return post(e, &c);
+}
+
+int easempe_feed_events(easempe *e, const easempe_input_event *events, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        command c = {.type = CMD_EVENT};
+        c.u.event = events[i];
+        post(e, &c);
+    }
+    return 0;
+}
+
+size_t easempe_read_monitor(easempe *e, easempe_midi_message *out, size_t max)
+{
+    size_t n = 0;
+    while (n < max && spsc_pop(&e->monitor, &out[n]))
+        n++;
+    return n;
+}
+
+int easempe_get_stats(easempe *e, easempe_stats *s)
+{
+    memset(s, 0, sizeof *s);
+    s->running = atomic_load(&e->running);
+    s->realtime = e->realtime;
+    s->device_open = atomic_load(&e->device_open);
+    s->events_read = atomic_load(&e->events_read);
+    s->syn_dropped = e->parser.syn_dropped;
+    s->midi_sent = atomic_load(&e->midi_sent);
+    s->jack_dropped = atomic_load(&e->jstats.dropped);
+    s->jack_late = atomic_load(&e->jstats.late);
+    s->jack_clock = atomic_load(&e->jstats.clock);
+#ifdef EASEMPE_HAVE_JACK
+    s->jack_active = jack_out_active(e->jack);
+    if (e->jack != NULL)
+        snprintf(s->jack_client, sizeof s->jack_client, "%s", jack_out_name(e->jack));
+#endif
+    return 0;
+}
+
+int easempe_get_device_info(easempe *e, easempe_device_info *info)
+{
+    int err = -ENODEV;
+    pthread_mutex_lock(&e->proc_lock);
+    if (e->fd >= 0) {
+        *info = e->dev;
+        err = 0;
+    }
+    pthread_mutex_unlock(&e->proc_lock);
+    return err;
+}
+
+int easempe_connect(easempe *e, const char *destination)
+{
+#ifdef EASEMPE_HAVE_JACK
+    if (jack_out_active(e->jack))
+        return jack_out_connect(e->jack, destination);
+#else
+    (void)e;
+    (void)destination;
+#endif
+    return -ENOTCONN;
+}

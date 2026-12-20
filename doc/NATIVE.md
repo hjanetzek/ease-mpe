@@ -1,0 +1,346 @@
+# The native realtime path: libeasempe
+
+On zynthian (and standalone), touches normally travel compositor → Qt event loop → Python → MIDI,
+with milliseconds of jitter and garbage-collector pauses. `libeasempe` moves the playing loop out
+of Python:
+
+```
+touchscreen (evdev, read-only, no grab)                       Python (Instrument, the UI)
+   │ input_event, kernel CLOCK_MONOTONIC stamps                  │ the cell table + settings (set_table)
+   ▼                                                             │ enable / transform / release / reset
+engine thread (SCHED_FIFO if allowed) ◀── command queue ◀───────┘ touches from scripts or QML (touch)
+   │ protocol B slots → transform → hit test, glide, voices, MPE / channel mode
+   ├─▶ byte sink (callback, with the event's time)
+   ├─▶ monitor ring ─────────────────────────────────────────▶ the MIDI monitor (poll)
+   ├─▶ seqlock state (touches, seq) ─────────────────────────▶ the UI at its frame rate (poll)
+   └─▶ SPSC ring ─▶ JACK process callback ─▶ "ease-mpe:mpe_out", frame-stamped
+```
+
+The playing model in C is a line-by-line port of `instrument.py`, `mpe_out.py` and `voices.py`.
+No musical logic is duplicated: Python computes a flat table (each cell's float note and whether
+it plays, each row's notes for the glide, the resolved channels) and pushes it. The parity tests
+(`tests/test_native.py`) play the same touches through both and compare the MIDI bytes.
+
+The header [`native/include/easempe.h`](../native/include/easempe.h) is the contract; this page
+explains it.
+
+## Building and installing
+
+Dependencies: libc, pthreads, and libjack (pkg-config `jack`) for the JACK output. Without JACK
+(`-Djack=disabled`) the library still builds, with the byte sink only.
+
+| Distribution | JACK development package |
+|---|---|
+| Arch | `jack2` or `pipewire-jack` (both provide `jack.pc` and the headers) |
+| Alpine / Nura | `jack-dev`, or `pipewire-jack` (with `pipewire-dev`) |
+| Debian / Raspberry Pi OS (zynthian) | `libjack-jackd2-dev` |
+
+```sh
+meson setup native/build native        # from the repository root
+ninja -C native/build                  # libeasempe.so.1.0.0, test_unit, test_jack
+meson test -C native/build             # the C tests (test_jack skips without a JACK server)
+meson install -C native/build          # libdir/libeasempe.so.1 (soname), includedir/easempe.h,
+                                       # libdir/pkgconfig/easempe.pc
+```
+
+Options (`native/meson_options.txt`): `jack` (feature, default auto), `tests` (default true),
+`install_data` (default false: also install `data/ease-mpe.desktop` to `share/applications` and
+`data/ease-mpe.svg` to `share/icons/hicolor/scalable/apps`, for packages that build only with
+meson). The library is warning-free with `-Wall -Wextra` (meson `warning_level=2`, also at 3).
+The ABI version is `EASEMPE_ABI_VERSION` (1); the soname follows it (`libeasempe.so.1`).
+
+### Loading from Python
+
+`ease_mpe/native.py` loads the library through ctypes, in this order:
+
+1. `EASE_MPE_LIBRARY` (a path);
+2. next to the package: `ease_mpe/libeasempe.so*` (a packager may copy it there; it is package
+   data in `pyproject.toml` if present);
+3. the development build of the source tree: `native/build/libeasempe.so`;
+4. the system's: `ctypes.util.find_library("easempe")`, then `libeasempe.so.1`.
+
+A library with another ABI version is skipped. `native.available()`, `native.load_error()`,
+`native.library_path()` tell what happened. Without the library everything runs in Python as
+before (the fallback); the native tests are skipped.
+
+## The C API in short
+
+```c
+easempe_config c;
+easempe_config_init(&c);
+c.jack = 1;                       /* client "ease-mpe", port "mpe_out" */
+c.device = "auto";                /* or "/dev/input/event5", or NULL (touches via easempe_touch) */
+easempe *e = easempe_create(&c);
+easempe_set_table(e, &table);     /* from Python: native.build_table(grid, settings) */
+easempe_set_transform(e, &transform);
+easempe_start(e);                 /* the engine thread, the device, JACK */
+easempe_send_config(e);           /* Instrument.start(): MCM and bend ranges if send_config */
+easempe_enable(e, 1);             /* the grid screen is shown and on top */
+...                               /* the UI: easempe_state_seq / easempe_get_state per frame */
+easempe_enable(e, 0);             /* hidden: every held note released */
+easempe_destroy(e);               /* releases, stops, frees */
+```
+
+Everything takes and gives 0-based MIDI channels, `EASEMPE_NONE` (-1) for "no channel", grid
+coordinates normalised to the grid (x from the left, y from the top) and CLOCK_MONOTONIC
+microseconds. Functions return 0 or a negative errno. The structs carry no pointers the library
+keeps: `set_table` copies.
+
+## Threads
+
+- **The engine thread** owns the playing model, the evdev reader and the outputs' producer side.
+  `easempe_start` asks for SCHED_FIFO (priority 60 by default, `rt_priority`; 0: don't ask); if
+  that is refused (no RLIMIT_RTPRIO, no CAP_SYS_NICE) it runs as a normal thread, and
+  `easempe_stats.realtime` says which. It sleeps in `poll()` on the device and an eventfd.
+- **Control calls** (`set_table`, `set_transform`, `enable`, `touch`, `send_config`,
+  `release_all`, `reset`, `feed_events`) may come from any thread. They post a command to a
+  queue (a mutex with priority inheritance, held only to copy the command) and wake the engine
+  thread. Commands run in posting order, between two device frames, so a table swap is atomic
+  for the playing model. `easempe_sync` waits until everything posted before it has run.
+- **Without the engine thread** (before `easempe_start`, after `easempe_stop`) the commands wait
+  until `easempe_sync` runs them on the caller's thread. The tests and the parity runs use this:
+  no threads, fully deterministic.
+- **The JACK process callback** never takes a lock and never allocates: it reads a lock-free
+  single-producer single-consumer ring (`src/ring.h`) the engine thread fills.
+- **The drawing state** is a sequence lock: the engine thread writes it without waiting, readers
+  copy it and retry if it changed meanwhile. `easempe_state_seq` is one atomic load: the UI polls
+  it at its frame rate and copies the state only when it moved.
+- **The MIDI monitor** is another SPSC ring (1024 messages, one reader thread). When it is full,
+  the monitor misses messages; the MIDI itself is not affected.
+- The byte sink runs on the engine thread (or the `sync` caller's): keep it short. A Python sink
+  through ctypes takes the GIL there, which is fine for tests and for a host's fallback, but not
+  the realtime path; that is the JACK port.
+
+## Timestamps and the JACK output
+
+Each message carries the time of what caused it: the kernel's timestamp of the evdev frame
+(`EVIOCSCLOCKID` sets CLOCK_MONOTONIC for our file handle only), or the time a command was
+posted. `jack_get_time()` is CLOCK_MONOTONIC in microseconds on Linux (JACK2 and PipeWire's
+JACK), so the process callback maps a message's time to a frame with `jack_time_to_frames`, and
+with `L = jack_last_frame_time()` (the start of this cycle) and `n` frames:
+
+- a message of the previous period, `L - n <= F < L`, goes at offset `F - (L - n)`: exactly one
+  period after it happened, so the latency is constant and the touch jitter inside a period is
+  kept rather than quantised to cycles;
+- a message older than that (late) goes at offset 0 (`stats.jack_late`);
+- a message from this cycle's own period (`F >= L`) waits for the next cycle;
+- a time two or more periods ahead can't be on the JACK clock: it goes at the cycle's last
+  frame (`stats.jack_clock`);
+- offsets never go backwards within a cycle (JACK MIDI needs them in order); when the port
+  buffer is full, the rest waits for the next cycle.
+
+The test (`native/tests/test_jack.c`) plays a glide in real time through a reader client: all
+messages arrive in order, each bend one period (±a few frames of the clock estimate) after its
+evdev timestamp.
+
+### JACK names (a stable contract)
+
+- The client name always starts with `ease-mpe`: by default exactly `ease-mpe`; with
+  `easempe_config.jack_suffix` it is `ease-mpe-<suffix>`.
+- If the name is taken, the library tries `<name>-2`, `<name>-3`, … up to `-16` itself (always
+  with `JackUseExactName`, so JACK never renames it on its own). `easempe_stats.jack_client`
+  gives the actual name.
+- The port is always `mpe_out`, a MIDI output; its `http://jackaudio.org/metadata/pretty-name`
+  is "MPE keygrid" where the server supports metadata (failures are ignored).
+- The library connects nothing by default (zynthian's autoconnect does). `easempe_connect(e,
+  "port")` is there for the standalone app (`--jack-connect`).
+- One JACK client per engine; the library lives in the host's process (loaded by the standalone
+  app or by zynthian's screen through ctypes). It never starts a JACK server
+  (`JackNoStartServer`); without one the engine runs on without JACK.
+
+## The table
+
+`easempe_table` (built by `native.build_table(grid, settings)`):
+
+- `columns` × `rows` uniform cells over the grid rect; per cell the float note of its centre
+  and `playable` (visible and `0 <= round(note) <= 127`). The hit test is Python's:
+  `col = floor(x * columns)`, `row = floor((1 - y) * rows)`, inside `0 <= x, y < 1`.
+- For the glide, per row the notes at the virtual columns `key_min .. key_min + key_count - 1`
+  (the centre of column c at c), filled by `Keygrid.note_at` over `[-columns - 2, 2 * columns +
+  2]`, so on-screen glides never leave the window; beyond it the notes repeat with the scale's
+  period (`period_keys` columns = `period` semitones: 1/1 chromatic, the scale's degrees and
+  period in-key). The C glide is Python's `glide_curve` (the in-tune band, the steeper ramp) with
+  the same floating point operations, Python's rounding (ties to even) and clamps.
+- The settings, resolved by Python: the mode, the master (or none), the members in allocation
+  order (`Settings.members()`), the MCM size (`Settings.mcm_size()`, or none), the channel of
+  channel mode (or none: nothing playable), `send_config`, the three bend ranges, the velocity,
+  snap, the in-tune band, the Y mode and drag range.
+
+Not in C: `Instrument.velocity_curve` (the native engine plays the fixed velocity), the role
+colours and the lit cells (Python computes those from the touches it polls).
+
+## The coordinate transform
+
+`easempe_transform`, applied to each raw position:
+
+1. normalise over the device's axis range: `u = (x - x_min) / (x_max - x_min)`, `v` likewise;
+2. the calibration matrix, if `use_matrix` (as libinput's `LIBINPUT_CALIBRATION_MATRIX`, on
+   the normalised position): `u' = m0 u + m1 v + m2`, `v' = m3 u + m4 v + m5`;
+3. the rotation of the panel relative to the screen, clockwise: 0 `(u, v)`, 90 `(1 - v, u)`,
+   180 `(1 - u, 1 - v)`, 270 `(v, 1 - u)` (90: the panel's top edge is the screen's right edge);
+4. `flip_x`, `flip_y`;
+5. screen pixels (`screen_width`, `screen_height`), then the grid:
+   `((px - grid_x) / grid_width, (py - grid_y) / grid_height)`; without a grid rect the grid is
+   the whole screen.
+
+The host passes the grid's rect in screen coordinates. On Wayland a client doesn't know its
+window's position, so the evdev path needs the window **fullscreen on the touch output** (then
+window coordinates are screen coordinates); zynthian always is. The standalone window sends its
+grid rect from QML (`setGridGeometry`) whenever it changes.
+
+## Enable, release, reset: what is sent
+
+Evdev bypasses the compositor: the engine also sees touches meant for other screens, menus or
+dialogs. So it plays only while **enabled**, and the host enables it only while the grid screen
+is visible and on top.
+
+| When | What goes out |
+|---|---|
+| a finger lifts | its Note Off (velocity 64) on its channel; the channel's bend stays (the release tail keeps its pitch). Channel mode: the Note Off only when no other touch holds the same note; if it was the latest touch, the next latest held touch's bend / CC74 / pressure (or the rest values) where they differ |
+| `easempe_enable(0)`, `easempe_release_all`, `easempe_stop`, `easempe_destroy` (Python: `release_all`, `stop`, a settings change, hiding the screen) | per held touch in touch-down order its Note Off as above; then, on every channel that had a sounding note (in Note On order), the rest values — pitch bend 8192 (`En 00 40`), CC74 64 (`Bn 4A 40`), channel pressure 0 (`Dn 00`) — each only where it differs from the last value sent on that channel |
+| `easempe_set_table` (settings, scale, layout, channels) | the same release, on the old table and mode; then the new table with fresh voices (the allocation order starts over) and no memory of the values sent. **Held notes are released, never carried over** (the safe choice: a layout or channel change under a held finger would otherwise leave a note whose cell, channel or pitch no longer exists) |
+| `easempe_reset` | the release, then CC123 All Notes Off (`Bn 7B 00`) on every channel notes play on: each MPE member in allocation order, or the channel-mode channel; nothing when nothing is playable |
+| `easempe_send_config` (Python: `start()`) | forgets the last values sent; if `send_config`: MPE: RPN 6 (MCM) on the master if the zone is standard, RPN 0 (bend range) on every member and on the master (none without a master); channel mode: RPN 0 on the channel. Each RPN as CC101, CC100, CC6 (CC38), then the null RPN (CC101 127, CC100 127) |
+| a touch lands | pitch bend, CC74 and channel pressure with its initial values on its channel (always, even when unchanged), then the Note On; with every member busy, the oldest note's Note Off first (stolen: its touch stays silent until it lifts) |
+
+Touches down when the engine is enabled (or when the device is opened) are ignored until they
+lift: a finger that was pressing a button on another screen does not start a note mid-air.
+Touches that arrive while disabled are ignored the same way. The Python path sends the same
+bytes in every case (the parity tests check it).
+
+## Device discovery, hotplug, permissions
+
+- `config.device`: an evdev path, `"auto"`, or NULL (no device: touches only through
+  `easempe_touch` and the replay `easempe_feed_events`). `"auto"` takes the first
+  `/dev/input/event*` (by number) with `INPUT_PROP_DIRECT`, `ABS_MT_SLOT` and
+  `ABS_MT_POSITION_X/Y`, and without `BTN_TOOL_PEN` / `BTN_STYLUS` (not a pen, not a touchpad).
+  `easempe_find_device` gives that path without an engine.
+- The device is opened **read-only, without EVIOCGRAB**: the compositor and Qt still get every
+  touch (to draw, and for the rest of the UI). The QML touch area over the grid must be off
+  while the engine reads the device (`KeyGrid.inputEnabled: false`; the standalone binds it to
+  `ease.nativeInput`), else every touch plays twice.
+- Multitouch protocol B only (slots and tracking ids; every current touchscreen driver). Each
+  `SYN_REPORT` ends a frame: first the lifts (in slot order), then the landings and moves. A
+  tracking id replaced within one frame is a lift and a landing. `ABS_MT_PRESSURE` and
+  `ABS_MT_TOUCH_MAJOR/MINOR` are kept per touch (`raw_pressure`, `raw_major`, `raw_minor` in the
+  state, -1 where the device has none); X/Y drive the sound for now.
+- `SYN_DROPPED` (the kernel's buffer overflowed): the events up to the next `SYN_REPORT` are
+  dropped, then the slots are read back from the device (`EVIOCGMTSLOTS`) and the differences
+  reported (raw ioctls; libevdev isn't needed for this). In a replay there is no device to read
+  back from, so the frame after the drop simply continues.
+- Hotplug: on ENODEV (or any read error) the device is closed, its touches end (Note Offs), and
+  the engine retries every second (no udev needed); `"auto"` searches again each time.
+- **Permissions.** The device nodes belong to root:input (mode 0660). zynthian runs as root. For
+  a desktop user, either the `input` group (simple, but that reads every keyboard too) or a
+  narrower udev rule giving the seat's user access to touchscreens only:
+
+  ```
+  # /etc/udev/rules.d/70-ease-mpe-touchscreen.rules
+  SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", TAG+="uaccess"
+  ```
+
+  For packagers: this is a choice for the system, not something the package should install by
+  default (it lets the logged-in user read the touchscreen, including what is typed on an
+  on-screen keyboard). Document it, or ship it disabled. SCHED_FIFO needs `RLIMIT_RTPRIO`
+  (e.g. the `realtime` / `audio` group's limits); without it the engine runs normally.
+
+## Python: the binding and the switch
+
+`ease_mpe.native.NativeEngine(jack=False, jack_suffix=None, device=None, sink=None,
+rt_priority=60)` wraps an engine: `start`, `stop`, `close`, `set_table(grid, settings)`,
+`set_transform(rotation=, flip_x=, flip_y=, matrix=, screen=(w, h), grid_rect=(x, y, w, h))`,
+`enable`, `send_config`, `release_all`, `reset`, `touch(kind, id, x, y)`, `sync`, `seq`,
+`state()`, `read_monitor()`, `stats()`, `device_info()`, `connect(port)`; for the replay
+`set_device_info(native.device_info(...))` and `feed_events([(sec, usec, type, code, value),
+...])`; `native.map_point(transform, info, x, y)` is the C transform.
+
+**The instrument switches** with `Instrument.attach_native(engine, send_config=True)` and back
+with `detach_native()`:
+
+- while attached, the engine plays: `touch(event)` forwards to it (scripted touches, the
+  control socket, the mouse or QML touches when no device is read); every settings change
+  (`apply_settings`, `apply_channel_mode`, `from_dict`) releases the held notes and pushes the
+  new table; `start()`, `release_all()`, `reset()` go to the engine (and wait for it);
+- `poll()` takes the engine's changes: the touches (`touches_info()`, `lit()` read the engine's
+  state) and its messages into the MIDI log and `monitor`. The bridge's 16 ms timer calls it;
+  a host without the bridge calls it at its frame rate;
+- detached (or without the library), everything is the Python path as before.
+
+The QML side (the bridge): `nativeInput` (true while the engine reads a device: bind
+`KeyGrid.inputEnabled: !bridge.nativeInput`), `setGridGeometry(x, y, w, h, screenW, screenH)`,
+`setScreenActive(bool)` (enables the engine). The standalone window enables it while it is
+visible and active (with a device) or visible (without one).
+
+**The standalone app:**
+
+```
+ease-mpe --native                         # the C model, MIDI through ALSA (the sink) as before
+ease-mpe --native-device auto --fullscreen --rotation 90   # the evdev reader (Duet in landscape)
+ease-mpe --jack [--jack-suffix S] [--jack-connect PORT]    # MIDI on ease-mpe[-S]:mpe_out instead
+```
+
+`--flip-x`, `--flip-y`, `--calibration "a b c d e f"` complete the transform. The status bar
+says which library, whether the thread got SCHED_FIFO, the device and the JACK client.
+
+## zynthian
+
+The screen (zynqt, the qt6-port session) owns one engine:
+
+```python
+from ease_mpe import native
+
+if native.available():
+    self.engine = native.NativeEngine(jack=True, device="auto")   # client "ease-mpe", port "mpe_out"
+    self.engine.start()
+    self.instrument.attach_native(self.engine, send_config=False)   # zynthian configures the synth
+
+def show(self, chain):
+    self.instrument.from_dict(state)
+    self.instrument.apply_channel_mode(self.chain_manager.mpe_input_mode(chain), send_config=False)
+    self.engine.set_transform(rotation=..., screen=(w, h), grid_rect=(x, y, w, h))
+    self.engine.enable(True)        # only while the grid screen is on top
+
+def hide(self, chain):
+    self.engine.enable(False)       # releases everything (see "What is sent")
+```
+
+- **The port** is an MPE input device for zynthian, routed like a hardware controller in MULTI
+  mode (the channels are kept): zynthian's side (the electra-engine session) adds a device entry
+  matching `ease-mpe` + `mpe_out` and autoconnects it.
+- **The channels:** `mpe_input_mode(chain)` gives the 0-based dict; `apply_channel_mode` does
+  the `shared` filtering in Python and pushes the result (mode, master or none, members,
+  channel or none) as a new table, the same atomic swap as any settings change. A target chain
+  change releases the held notes. The library knows nothing about zynthian.
+- **No UI events:** the notes don't go through `ui_send_*` any more (that remains the fallback
+  without the library: the Python path with `ZynCoreMidiOut`, or a byte sink calling
+  `ui_send_midi_event`).
+- **Threads:** the engine thread is the library's; the Qt thread polls `instrument.poll()` (the
+  bridge does) and draws.
+
+## Tests
+
+- `native/tests/test_unit.c` (`meson test`, no framework): the ring (also two threads), voice
+  allocation, the encoders and rounding, the in-tune mapping and the period rule, the release
+  and reset bytes, the transform, the JACK placement, the capability match, and an evdev replay
+  through the engine with the Duet's characteristics (10 slots, 7200 × 11520 at 53 units/mm,
+  pressure 0..127): disabled and pre-enable touches ignored, two fingers in one frame, a glide,
+  `SYN_DROPPED`, a tracking id replaced, enable/disable, a table swap, the threaded engine.
+- `native/tests/test_jack.c`: only with a reachable JACK server (exit 77 = skipped otherwise; it
+  never starts one): unique client names (also the `-2` fallback), the pretty name, a real-time
+  replay into a reader client: all events, in order, at one period's latency.
+- `tests/test_native.py` (skipped without the library): **parity** of the MIDI bytes and of the
+  touches between a Python `Instrument` and one with the engine attached: scripted touches,
+  stealing, channel mode, settings changes, 21 setting variants (in-key, 17-TET,
+  Bohlen-Pierce, hidden cells, small grids, notes beyond 127, master none, upper zone, channel
+  none, ...) and a seeded fuzz of thousands of touches; the evdev replay against the Python model
+  in portrait, landscape with a bar, flipped and calibrated; the standalone app headless and
+  offscreen with and without `--native` (identical MIDI and dump).
+
+## Limits and open points
+
+- The transform on the real Duet (rotation and calibration under the compositor's output
+  transform) is not checked yet; nor the feel of the timing on the device.
+- Only the keygrid element; drum pads, faders and other elements (phase 2) will extend the
+  table.
+- Velocity is fixed; Z (pressure, contact size) is read and kept but not played.
+- Protocol A (no slots) and single-touch devices aren't supported by the reader.
