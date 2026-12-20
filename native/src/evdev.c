@@ -17,6 +17,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/* glibc declares ioctl(int, unsigned long, ...), musl (Alpine, Nura) ioctl(int, int, ...): the
+ * request constants above 0x7fffffff then warn (-Woverflow) at every call. One conversion here. */
+static int xioctl(int fd, unsigned long request, void *arg)
+{
+    return ioctl(fd, request, arg);
+}
+
 #define BITS_PER_LONG (sizeof(unsigned long) * 8)
 #define NLONGS(n) (((n) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 #define TEST_BIT(bits, n) (((bits)[(n) / BITS_PER_LONG] >> ((n) % BITS_PER_LONG)) & 1UL)
@@ -112,7 +119,7 @@ int mt_resync(mt_parser *p)
             continue;
         memset(&req, 0, sizeof req);
         req.code = codes[c];
-        if (ioctl(p->fd, EVIOCGMTSLOTS(sizeof req), &req) < 0) {
+        if (xioctl(p->fd, EVIOCGMTSLOTS(sizeof req), &req) < 0) {
             if (codes[c] == ABS_MT_TRACKING_ID)
                 return -errno;
             continue;  /* an axis the device lacks */
@@ -132,7 +139,7 @@ int mt_resync(mt_parser *p)
         }
     }
     struct input_absinfo slot;
-    if (ioctl(p->fd, EVIOCGABS(ABS_MT_SLOT), &slot) == 0)
+    if (xioctl(p->fd, EVIOCGABS(ABS_MT_SLOT), &slot) == 0)
         p->cur = slot.value;
     return 0;
 }
@@ -156,11 +163,11 @@ static int read_caps(int fd, unsigned long *props, unsigned long *abs_bits, unsi
     memset(props, 0, NLONGS(INPUT_PROP_CNT) * sizeof(long));
     memset(abs_bits, 0, NLONGS(ABS_CNT) * sizeof(long));
     memset(key_bits, 0, NLONGS(KEY_CNT) * sizeof(long));
-    if (ioctl(fd, EVIOCGPROP(NLONGS(INPUT_PROP_CNT) * sizeof(long)), props) < 0)
+    if (xioctl(fd, EVIOCGPROP(NLONGS(INPUT_PROP_CNT) * sizeof(long)), props) < 0)
         return -errno;
-    if (ioctl(fd, EVIOCGBIT(EV_ABS, NLONGS(ABS_CNT) * sizeof(long)), abs_bits) < 0)
+    if (xioctl(fd, EVIOCGBIT(EV_ABS, NLONGS(ABS_CNT) * sizeof(long)), abs_bits) < 0)
         return -errno;
-    ioctl(fd, EVIOCGBIT(EV_KEY, NLONGS(KEY_CNT) * sizeof(long)), key_bits);
+    xioctl(fd, EVIOCGBIT(EV_KEY, NLONGS(KEY_CNT) * sizeof(long)), key_bits);
     return 0;
 }
 
@@ -176,31 +183,31 @@ static int describe(int fd, const char *path, easempe_device_entry *entry)
     memset(entry, 0, sizeof *entry);
     easempe_device_info *info = &entry->info;
     snprintf(info->path, sizeof info->path, "%s", path);
-    if (ioctl(fd, EVIOCGNAME(sizeof info->name - 1), info->name) < 0)
+    if (xioctl(fd, EVIOCGNAME(sizeof info->name - 1), info->name) < 0)
         info->name[0] = 0;
     struct input_absinfo a;
-    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &a) == 0) {
+    if (xioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &a) == 0) {
         info->x_min = a.minimum;
         info->x_max = a.maximum;
         info->x_resolution = a.resolution;
     }
-    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &a) == 0) {
+    if (xioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &a) == 0) {
         info->y_min = a.minimum;
         info->y_max = a.maximum;
         info->y_resolution = a.resolution;
     }
-    if (TEST_BIT(abs_bits, ABS_MT_SLOT) && ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) == 0)
+    if (TEST_BIT(abs_bits, ABS_MT_SLOT) && xioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) == 0)
         info->slots = a.maximum + 1;
-    if (TEST_BIT(abs_bits, ABS_MT_PRESSURE) && ioctl(fd, EVIOCGABS(ABS_MT_PRESSURE), &a) == 0) {
+    if (TEST_BIT(abs_bits, ABS_MT_PRESSURE) && xioctl(fd, EVIOCGABS(ABS_MT_PRESSURE), &a) == 0) {
         info->has_pressure = 1;
         info->pressure_min = a.minimum;
         info->pressure_max = a.maximum;
     }
-    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MAJOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &a) == 0) {
+    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MAJOR) && xioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &a) == 0) {
         info->has_major = 1;
         info->major_max = a.maximum;
     }
-    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MINOR) && ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MINOR), &a) == 0) {
+    if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MINOR) && xioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MINOR), &a) == 0) {
         info->has_minor = 1;
         info->minor_max = a.maximum;
     }
@@ -221,7 +228,7 @@ int evdev_open(const char *path, easempe_device_info *info)
     if (err == 0 && !entry.protocol_b)
         err = -ENOTSUP;  /* not a protocol B multitouch device */
     int clock = CLOCK_MONOTONIC;
-    if (err == 0 && ioctl(fd, EVIOCSCLOCKID, &clock) < 0)
+    if (err == 0 && xioctl(fd, EVIOCSCLOCKID, &clock) < 0)
         err = -errno;
     if (err != 0) {
         close(fd);
