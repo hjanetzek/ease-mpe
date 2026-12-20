@@ -18,6 +18,9 @@ CC74 "timbre", channel pressure) and decide the channels and messages:
   initial expression before the note; zynthian's MPE expander relies on it).
 - ``update``: bend / CC74 / pressure, only sent when a value changes.
 - ``note_off``: the Note Off; the channel's bend stays (the release tail keeps its pitch).
+- ``rest(channels)`` (after a bulk release: the screen hidden, a settings change): the rest
+  values (bend 8192, CC74 64, pressure 0) on those channels, each only if it differs from the
+  last value sent there; ``notes_off()``: CC123 (All Notes Off) on every member (``reset``).
 
 ``ChannelOut`` (mode "channel", for engines without MPE): every note on one channel. The
 expression of the most recently touched held note goes out channel-wide; when that note ends,
@@ -40,6 +43,7 @@ TIMBRE_REST = 64
 REST = (BEND_CENTRE, TIMBRE_REST, 0)
 RPN_BEND_RANGE = 0
 RPN_MCM = 6
+CC_ALL_NOTES_OFF = 123
 
 
 def bend_value(semitones: float, bend_range: float) -> int:
@@ -147,6 +151,20 @@ class MpeOut:
         for key in list(self.sounding):
             self.note_off(key)
 
+    def sounding_channels(self) -> list[int]:
+        """The channels with a note on, in Note On order (each once)."""
+        return list(dict.fromkeys(chan for chan, _ in self.sounding.values()))
+
+    def rest(self, channels) -> None:
+        """The rest values on these channels, each only if it differs from the last one sent."""
+        for chan in channels:
+            self._expr.send(chan, *REST)
+
+    def notes_off(self) -> None:
+        """CC123 (All Notes Off) on every member channel."""
+        for chan in self.member_channels:
+            self.out.cc(chan, CC_ALL_NOTES_OFF, 0)
+
     def zone(self) -> dict:
         return {"mode": self.mode, "master": self.master, "members": list(self.member_channels),
                 "bend_range": self.bend_range, "send_config": self.settings.send_config, "playable": True}
@@ -219,6 +237,16 @@ class ChannelOut:
         for key in list(self.held):
             self.note_off(key)
 
+    def sounding_channels(self) -> list[int]:
+        return [self.chan] if self.held else []
+
+    def rest(self, channels) -> None:
+        for chan in channels:
+            self._expr.send(chan, *REST)
+
+    def notes_off(self) -> None:
+        self.out.cc(self.chan, CC_ALL_NOTES_OFF, 0)
+
     def zone(self) -> dict:
         return {"mode": self.mode, "channel": self.chan, "bend_range": self.bend_range,
                 "send_config": self.settings.send_config, "playable": True}
@@ -248,6 +276,15 @@ class MuteOut:
         pass
 
     def all_off(self) -> None:
+        pass
+
+    def sounding_channels(self) -> list[int]:
+        return []
+
+    def rest(self, channels) -> None:
+        pass
+
+    def notes_off(self) -> None:
         pass
 
     def zone(self) -> dict:

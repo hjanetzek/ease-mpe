@@ -325,11 +325,24 @@ class Instrument:
         self._changed("touches")
 
     def release_all(self) -> None:
+        """A Note Off per held note (in touch-down order), then the rest values (bend 8192, CC74
+        64, pressure 0) on the channels that had notes, each only if it differs from the last
+        value sent there. Used when the screen hides, on settings changes, an output swap and
+        stop (doc/NATIVE.md "What is sent")."""
         with self.lock:
+            channels = self.midi.sounding_channels()
             for touch_id in list(self.touches):
                 t = self.touches[touch_id]
                 self._up(TouchEvent(UP, touch_id, t.x, t.y))
             self.midi.all_off()
+            self.midi.rest(channels)
+
+    def reset(self) -> None:
+        """release_all, then CC123 (All Notes Off) on every channel notes play on (the MPE
+        members, or the channel)."""
+        with self.lock:
+            self.release_all()
+            self.midi.notes_off()
 
     # State
 

@@ -232,6 +232,49 @@ class InstrumentTest(unittest.TestCase):
         self.assertEqual(Settings().updated(layout="in_key").layout, "in-key")
 
 
+class ReleaseTest(unittest.TestCase):
+    """The bulk release (screen hidden, settings changes, stop) and reset (doc/NATIVE.md "What is
+    sent")."""
+
+    def setUp(self):
+        from ease_mpe.output import RecordingOut
+        from ease_mpe.touch import TouchEvent
+        self.out = RecordingOut()
+        self.inst = Instrument(self.out, Settings())
+        self.ev = TouchEvent
+
+    def hexes(self):
+        result = [m.hex(" ").upper() for m in self.out.messages]
+        self.out.clear()
+        return result
+
+    def test_release_all_rest_values(self):
+        self.inst.touch(self.ev("down", 1, 0.5 / 12, 1 - 0.5 / 6))   # C3 on channel 2
+        self.inst.touch(self.ev("down", 2, 4.5 / 12, 1 - 0.5 / 6))   # E3 on channel 3
+        self.inst.touch(self.ev("move", 1, 1.5 / 12, 1 - 0.5 / 6))   # +1 semitone
+        self.inst.touch(self.ev("move", 2, 4.5 / 12, 1 - 0.75 / 6))  # CC74 up
+        self.hexes()
+        self.inst.release_all()
+        # Note Offs in touch order, then per channel (Note On order) the rest values that differ
+        self.assertEqual(self.hexes(), ["81 30 40", "82 34 40", "E1 00 40", "B2 4A 40"])
+        self.inst.release_all()
+        self.assertEqual(self.hexes(), [])
+
+    def test_reset(self):
+        self.inst.apply_settings(member_count=3)
+        self.inst.touch(self.ev("down", 1, 0.5 / 12, 0.5))
+        self.hexes()
+        self.inst.reset()
+        self.assertEqual(self.hexes(), ["81 3F 40", "B1 7B 00", "B2 7B 00", "B3 7B 00"])
+        self.inst.apply_settings(mode="channel", channel=4)
+        self.hexes()
+        self.inst.reset()
+        self.assertEqual(self.hexes(), ["B4 7B 00"])
+        self.inst.apply_settings(channel=None)
+        self.inst.reset()
+        self.assertEqual(self.hexes(), [])
+
+
 class TouchScriptTest(unittest.TestCase):
     def test_parse(self):
         a = parse_touch("down id=2 x=0.25 y=0.5")
@@ -277,9 +320,10 @@ class HeadlessRunTest(unittest.TestCase):
         body = lines[5 + 3 * 6 + 6:]
         self.assertEqual(body[:4], ["E1 00 40", "B1 4A 40", "D1 00", "91 30 64"])
         self.assertIn("E1 2B 41", body)  # +1 semitone
-        self.assertEqual(body[-6:-2], ["E2 00 40", "B2 4A 40", "D2 00", "92 35 64"])
-        # At the end (after the dump) everything is released
-        self.assertEqual(body[-2:], ["81 30 40", "82 35 40"])
+        self.assertEqual(body[-7:-3], ["E2 00 40", "B2 4A 40", "D2 00", "92 35 64"])
+        # At the end (after the dump) everything is released, then the rest values where they
+        # differ (touch 1 glided: its bend)
+        self.assertEqual(body[-3:], ["81 30 40", "82 35 40", "E1 00 40"])
         self.assertEqual([t["id"] for t in state["touches"]], [1, 2])
         self.assertEqual(state["touches"][0]["bend"], 8363)
 
