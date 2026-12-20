@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Hannes Janetzek
 // Licensed under GPLv3 or later - see COPYING
 
-// The standalone settings bar above the grid, off the playing surface: scale, tonic, layout, row
+// The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
+// drums, handpan; per surface its own settings); the keygrid's scale, tonic, layout, row
 // offset (and its unit), the Y mode, the octave, the MIDI mode, out-of-scale cells shown or
 // hidden, snap. The controls wrap into more rows on narrow windows; every one is at least
 // theme.touchTarget high. The gear (or key S) folds it to a thin strip (tap it to open); a window
@@ -16,6 +17,9 @@ Rectangle {
     required property QtObject engine
     property QtObject theme: EaseTheme {}
     readonly property var s: engine.settings
+    readonly property bool keygrid: s.surface === "keygrid"
+    readonly property bool drums: s.surface === "drums"
+    readonly property bool handpan: s.surface === "handpan"
     readonly property bool open: engine.settingsVisible
     readonly property real target: theme.touchTarget
     readonly property real openHeight: flow.implicitHeight + 8
@@ -71,6 +75,81 @@ Rectangle {
         spacing: 6
 
         Group {
+            Label { text: "Play" }
+            Box {
+                objectName: "surfaceBox"
+                model: bar.engine.surfaceNames
+                currentIndex: model.indexOf(bar.s.surface)
+                onActivated: (i) => bar.engine.set("surface", model[i])
+                width: 120
+            }
+        }
+        // The drums: the grid's size and the pads' shape
+        Group {
+            visible: bar.drums
+            Label { text: "Pads" }
+            SpinBox {
+                from: 1; to: 16
+                value: bar.s.drum_columns
+                onValueModified: bar.engine.set("drum_columns", value)
+                width: 110; height: bar.target
+                font.pixelSize: bar.theme.fontSize
+            }
+            Label { text: "×" }
+            SpinBox {
+                from: 1; to: 16
+                value: bar.s.drum_rows
+                onValueModified: bar.engine.set("drum_rows", value)
+                width: 110; height: bar.target
+                font.pixelSize: bar.theme.fontSize
+            }
+            Box {
+                model: bar.engine.drumShapes
+                currentIndex: model.indexOf(bar.s.drum_shape)
+                onActivated: (i) => bar.engine.set("drum_shape", model[i])
+                width: 112
+            }
+        }
+        // The handpan: the scale and a transposition
+        Group {
+            visible: bar.handpan
+            Label { text: "Scale" }
+            Box {
+                model: bar.engine.handpanScales
+                currentIndex: model.indexOf(bar.s.handpan_scale)
+                displayText: currentIndex < 0 ? bar.s.handpan_scale : currentText
+                onActivated: (i) => bar.engine.set("handpan_scale", model[i])
+                width: 170
+            }
+            Label { text: "Transpose" }
+            SpinBox {
+                from: -12; to: 12
+                value: bar.s.handpan_transpose
+                onValueModified: bar.engine.set("handpan_transpose", value)
+                width: 120; height: bar.target
+                font.pixelSize: bar.theme.fontSize
+            }
+        }
+        // Both pad surfaces: the velocity from the distance, the bend
+        Group {
+            visible: !bar.keygrid
+            Label { text: "Velocity" }
+            Box {
+                model: bar.engine.padVelocityNames
+                currentIndex: model.indexOf(bar.s.pad_velocity)
+                onActivated: (i) => bar.engine.set("pad_velocity", model[i])
+                width: 112
+            }
+            Label { text: "Bend" }
+            Box {
+                model: bar.engine.padBendNames
+                currentIndex: model.indexOf(bar.s.pad_bend)
+                onActivated: (i) => bar.engine.set("pad_bend", model[i])
+                width: 124
+            }
+        }
+        Group {
+            visible: bar.keygrid
             Label { text: "Scale" }
             Box {
                 model: bar.engine.scaleNames
@@ -86,6 +165,7 @@ Rectangle {
             }
         }
         Group {
+            visible: bar.keygrid
             Label { text: "Layout" }
             Box {
                 model: bar.engine.layoutNames
@@ -95,6 +175,7 @@ Rectangle {
             }
         }
         Group {
+            visible: bar.keygrid
             Label { text: "Rows +" }
             SpinBox {
                 from: -12
@@ -114,6 +195,7 @@ Rectangle {
             }
         }
         Group {
+            visible: bar.keygrid
             Label { text: "Y" }
             Box {
                 model: bar.engine.yModeNames
@@ -123,6 +205,7 @@ Rectangle {
             }
         }
         Group {
+            visible: bar.keygrid
             Label { text: "Octave" }
             Btn { text: "−"; onClicked: bar.engine.set("octave", bar.s.octave - 1) }
             Label { text: bar.s.octave; color: bar.theme.text; width: 16; horizontalAlignment: Text.AlignHCenter }
@@ -139,6 +222,7 @@ Rectangle {
         }
         Group {
             CheckBox {
+                visible: bar.keygrid
                 text: "Outside"
                 height: bar.target
                 checked: bar.s.show_outside
@@ -147,6 +231,7 @@ Rectangle {
                 font.pixelSize: bar.theme.fontSize
             }
             CheckBox {
+                visible: bar.keygrid
                 text: "Snap"
                 height: bar.target
                 checked: bar.s.snap

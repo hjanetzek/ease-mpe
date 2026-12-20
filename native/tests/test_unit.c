@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <linux/input.h>
 #include <math.h>
 #include <pthread.h>
@@ -844,6 +845,94 @@ static void test_device_input(void)
     easempe_destroy(e);
 }
 
+/* ---- Pads ------------------------------------------------------------------------------------ */
+
+/* Two pads side by side on a 2:1 surface: a circle (note 36) and a rounded square (38), with
+ * the angle on CC 75 */
+static easempe_table *two_pads(table_buf *b, easempe_pad *pads)
+{
+    easempe_table *t = chromatic(b, 12, 6);
+    memset(pads, 0, 2 * sizeof *pads);
+    pads[0] = (easempe_pad){.cx = 0.5, .cy = 0.5, .rx = 0.4, .ry = 0.4, .shape = EASEMPE_PAD_ELLIPSE, .note = 36};
+    pads[1] = (easempe_pad){.cx = 1.5, .cy = 0.5, .rx = 0.4, .ry = 0.4, .corner = 0.1,
+                            .shape = EASEMPE_PAD_ROUNDED, .note = 38};
+    t->surface = EASEMPE_SURFACE_PADS;
+    t->pad_count = 2;
+    t->pads = pads;
+    t->pad.aspect = 2.0;
+    t->pad.curve = 1.0;
+    t->pad.velocity_mode = EASEMPE_PAD_VELOCITY_DISTANCE;
+    t->pad.velocity_centre = 127;
+    t->pad.velocity_edge = 40;
+    t->pad.timbre_centre = 0;
+    t->pad.timbre_edge = 127;
+    t->pad.angle_cc = 75;
+    t->pad.bend_mode = EASEMPE_PAD_BEND_OFF;
+    return t;
+}
+
+static void test_pads(void)
+{
+    table_buf b;
+    easempe_pad pads[2];
+    easempe_table *src = two_pads(&b, pads);
+    int err;
+    model_table *t = model_table_copy(src, &err);
+    CHECK(t != NULL && err == 0);
+    double lx, ly;
+    CHECK_EQ(pad_hit(t, 0.25, 0.5, &lx, &ly), 0);
+    CHECK_NEAR(lx, 0);
+    CHECK_EQ(pad_hit(t, 0.75, 0.5, &lx, &ly), 1);
+    CHECK_EQ(pad_hit(t, 0.5, 0.5, &lx, &ly), -1);         /* the gap between them */
+    CHECK_EQ(pad_hit(t, 0.945, 0.86, &lx, &ly), -1);      /* the rounded corner is cut */
+    CHECK_EQ(pad_hit(t, 0.93, 0.86, &lx, &ly), 1);
+    CHECK_NEAR(pad_distance(&t->pads[0], 0.2, 0), 0.5);
+    CHECK_NEAR(pad_angle(&t->pads[0], 0, -0.1), M_PI / 2);  /* up: a quarter turn */
+    CHECK_EQ(pad_angle_value(M_PI / 2), 32);
+    CHECK_EQ(pad_timbre(&t->pad, 0.5), 64);
+    CHECK_EQ(pad_timbre(&t->pad, 3), 127);
+    CHECK_EQ(pad_velocity(&t->pad, 1), 40);
+    /* rotated: a long ellipse turned clockwise by 90 degrees is long along y */
+    easempe_pad rot = {.cx = 0.5, .cy = 0.5, .rx = 0.3, .ry = 0.05, .angle = M_PI / 2, .shape = EASEMPE_PAD_ELLIPSE};
+    pad_local(&rot, 0.5, 0.75, &lx, &ly);
+    CHECK(pad_contains(&rot, lx, ly));
+    pad_local(&rot, 0.75, 0.5, &lx, &ly);
+    CHECK(!pad_contains(&rot, lx, ly));
+
+    /* The model: the strike at half the radius above the centre of pad 0 */
+    bytes_log l = {0};
+    model m;
+    model_init(&m, model_log, &l);
+    model_set_table(&m, t);
+    model_input(&m, EASEMPE_DOWN, 1, 0.25, 0.3, 0, 0, -1, -1);
+    LOG_IS(&l, 0xE1, 0x00, 0x40, 0xB1, 74, 64, 0xD1, 0, 0xB1, 75, 32, 0x91, 36, 84);
+    model_input(&m, EASEMPE_MOVE, 1, 0.25, 0.5, 0, 0, -1, -1);  /* to the centre: CC74 0; the angle 0 */
+    LOG_IS(&l, 0xB1, 74, 0, 0xB1, 75, 0);
+    CHECK_EQ(m.touches[0].pad, 0);
+    model_input(&m, EASEMPE_DOWN, 2, 0.5, 0.5, 0, 0, -1, -1);   /* the gap: nothing */
+    LOG_EMPTY(&l);
+    model_release_all(&m);
+    LOG_IS(&l, 0x81, 36, 64, 0xB1, 74, 64);
+    model_set_table(&m, NULL);
+    free(t);
+
+    /* Bad pad tables */
+    pads[1].rx = 0;
+    CHECK(model_table_copy(src, &err) == NULL && err == -EINVAL);
+    pads[1].rx = 0.4;
+    pads[1].note = 128;
+    CHECK(model_table_copy(src, &err) == NULL);
+    pads[1].note = EASEMPE_NONE;
+    src->pad.aspect = 0;
+    CHECK(model_table_copy(src, &err) == NULL);
+    src->pad.aspect = 2;
+    src->surface = 7;
+    CHECK(model_table_copy(src, &err) == NULL);
+    src->surface = EASEMPE_SURFACE_PADS;
+    src->pad_count = 0;
+    CHECK(model_table_copy(src, &err) == NULL);
+}
+
 /* The engine thread: the same replay with the thread running */
 static void test_replay_threaded(void)
 {
@@ -934,6 +1023,7 @@ int main(void)
     test_jack_place();
     test_caps();
     test_list();
+    test_pads();
     test_replay();
     test_device_input();
     test_replay_threaded();

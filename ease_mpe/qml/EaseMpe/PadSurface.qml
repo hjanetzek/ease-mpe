@@ -1,0 +1,267 @@
+// Copyright (c) 2026 Hannes Janetzek
+// Licensed under GPLv3 or later - see COPYING
+
+// The pad surfaces (drums, handpan): engine.pads drawn in surface units (pixels = units *
+// height; ease_mpe/pads.py), the handpan's dark pan (engine.pan), the touches as rings with a
+// strike ripple, and one MultiPointTouchArea over everything (as KeyGrid).
+//
+// Properties: engine (the bridge: pads, pan, padLit(index), revision, touches,
+// touchDown/touchMove/touchUp), theme, multitouch, maximumTouchPoints, mouseEnabled,
+// inputEnabled, showNames, showMarkers, activeTouches (read only), as KeyGrid.
+//
+// A pad lights while it is held (a touch landed there) or its note sounds. A touch shows a ring
+// at the finger and, around the pad's centre, the ellipse through the finger (its radius is the
+// distance, the CC74 source); a strike sends a ripple out from the landing point, as wide as the
+// distance was. Tone fields light while they sound.
+
+import QtQuick
+import QtQuick.Shapes
+
+Item {
+    id: surface
+    required property QtObject engine
+    property QtObject theme: EaseTheme {}
+    property bool multitouch: true
+    property int maximumTouchPoints: 10
+    property bool mouseEnabled: true
+    property bool inputEnabled: true
+    property bool showNames: true
+    property bool showMarkers: true
+    readonly property int activeTouches: touchArea.down
+    readonly property real unit: height
+    readonly property bool handpan: engine.pan.r !== undefined
+    readonly property var touchList: showMarkers ? engine.touches : []
+
+    signal touchPressed(int id, real x, real y)
+    signal touchReleased(int id, real x, real y)
+
+    function padLit(i) { engine.revision; return engine.padLit(i) }
+    function fieldColor(pad, lit) {
+        if (lit === "held") return theme.held
+        if (lit === "sounding") return theme.sounding
+        if (pad.role === "silent") return theme.outside
+        if (handpan) return pad.role === "tonic" ? theme.panTonic : theme.panField
+        return theme.pad
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: surface.theme.background
+    }
+
+    // The pan: a dark disc with a lighter rim (it lights while the shoulder's slap sounds)
+    Rectangle {
+        visible: surface.handpan
+        readonly property bool slapLit: {
+            surface.engine.revision
+            for (var i = 0; i < surface.engine.pads.length; i++)
+                if (surface.engine.pads[i].kind === "slap" && surface.engine.padLit(i) !== "") return true
+            return false
+        }
+        x: ((surface.engine.pan.cx || 0) - (surface.engine.pan.r || 0)) * surface.unit
+        y: ((surface.engine.pan.cy || 0) - (surface.engine.pan.r || 0)) * surface.unit
+        width: 2 * (surface.engine.pan.r || 0) * surface.unit
+        height: width
+        radius: width / 2
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: surface.theme.panLight }
+            GradientStop { position: 1.0; color: surface.theme.panDark }
+        }
+        border.width: Math.max(3, width * 0.012)
+        border.color: slapLit ? surface.theme.held : surface.theme.panRim
+    }
+
+    Repeater {
+        model: surface.engine.pads
+        delegate: Item {
+            id: padItem
+            required property var modelData
+            required property int index
+            readonly property string lit: surface.padLit(index)
+            readonly property bool elliptic: modelData.shape === "ellipse"
+            visible: modelData.drawn
+            x: (modelData.cx - modelData.rx) * surface.unit
+            y: (modelData.cy - modelData.ry) * surface.unit
+            width: 2 * modelData.rx * surface.unit
+            height: 2 * modelData.ry * surface.unit
+            rotation: modelData.angle * 180 / Math.PI
+
+            // Ellipses (round drum pads, the handpan's fields): a dimple, lighter in the middle
+            Shape {
+                anchors.fill: parent
+                visible: padItem.elliptic
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeWidth: padItem.lit === "held" ? 3 : 1.5
+                    strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
+                    fillGradient: RadialGradient {
+                        centerX: padItem.width / 2; centerY: padItem.height / 2
+                        focalX: padItem.width / 2; focalY: padItem.height * 0.42
+                        centerRadius: Math.max(padItem.width, padItem.height) / 2
+                        focalRadius: 0
+                        GradientStop { position: 0.0; color: Qt.lighter(surface.fieldColor(padItem.modelData, padItem.lit), 1.35) }
+                        GradientStop { position: 1.0; color: Qt.darker(surface.fieldColor(padItem.modelData, padItem.lit), 1.25) }
+                    }
+                    PathAngleArc {
+                        centerX: padItem.width / 2; centerY: padItem.height / 2
+                        radiusX: padItem.width / 2 - 1; radiusY: padItem.height / 2 - 1
+                        startAngle: 0; sweepAngle: 360
+                    }
+                }
+            }
+            // Rectangles and rounded rectangles (drum pads)
+            Rectangle {
+                anchors.fill: parent
+                visible: !padItem.elliptic
+                radius: padItem.modelData.corner * surface.unit
+                color: surface.fieldColor(padItem.modelData, padItem.lit)
+                border.width: padItem.lit === "held" ? 3 : 1
+                border.color: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
+                Behavior on color { ColorAnimation { duration: 60 } }
+            }
+            // The label upright, whatever the field's rotation
+            Column {
+                visible: surface.showNames
+                anchors.centerIn: parent
+                rotation: -padItem.rotation
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: surface.handpan ? padItem.modelData.name : padItem.modelData.label
+                    color: padItem.lit !== "" ? surface.theme.textOnLit : surface.theme.text
+                    font.family: surface.theme.fontFamily
+                    font.bold: padItem.modelData.role === "tonic"
+                    font.pixelSize: Math.max(surface.theme.cellLabelMin,
+                                             Math.min(padItem.width, padItem.height) * (surface.handpan ? 0.26 : 0.14))
+                }
+                Text {
+                    visible: !surface.handpan && padItem.modelData.note !== null
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: padItem.modelData.name
+                    color: padItem.lit !== "" ? surface.theme.textOnLit : surface.theme.textDim
+                    font.family: surface.theme.fontFamily
+                    font.pixelSize: Math.max(surface.theme.cellLabelMin, Math.min(padItem.width, padItem.height) * 0.1)
+                }
+            }
+        }
+    }
+
+    // The touches
+    Repeater {
+        model: surface.touchList
+        delegate: Item {
+            id: mark
+            required property var modelData
+            readonly property var pad: modelData.pad >= 0 && modelData.pad < surface.engine.pads.length
+                                       ? surface.engine.pads[modelData.pad] : null
+            readonly property real px: modelData.x * surface.width
+            readonly property real py: modelData.y * surface.height
+            readonly property real ring: Math.max(surface.theme.markerMin, surface.unit * 0.05)
+            anchors.fill: parent
+
+            // The ellipse through the finger around the pad's centre: the distance
+            Shape {
+                visible: mark.pad !== null && mark.pad.kind !== "slap"
+                x: mark.pad ? mark.pad.cx * surface.unit : 0
+                y: mark.pad ? mark.pad.cy * surface.unit : 0
+                rotation: mark.pad ? mark.pad.angle * 180 / Math.PI : 0
+                transformOrigin: Item.TopLeft
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeWidth: 2
+                    strokeColor: surface.theme.marker
+                    strokeStyle: ShapePath.DashLine
+                    fillColor: "transparent"
+                    PathAngleArc {
+                        radiusX: mark.pad ? Math.max(1, Math.min(1.2, mark.modelData.distance) * mark.pad.rx * surface.unit) : 1
+                        radiusY: mark.pad ? Math.max(1, Math.min(1.2, mark.modelData.distance) * mark.pad.ry * surface.unit) : 1
+                        startAngle: 0; sweepAngle: 360
+                    }
+                }
+            }
+            // The ring at the finger
+            Rectangle {
+                x: mark.px - width / 2
+                y: mark.py - height / 2
+                width: mark.ring
+                height: mark.ring
+                radius: width / 2
+                color: "transparent"
+                border.width: 3
+                border.color: mark.modelData.stolen ? surface.theme.markerStolen : surface.theme.marker
+            }
+            Text {
+                x: mark.px + mark.ring / 2 + 4
+                y: mark.py - mark.ring / 2 - height
+                text: "d " + mark.modelData.distance.toFixed(2) + "  CC74 " + mark.modelData.timbre
+                      + (Math.abs(mark.modelData.bend_semitones) > 0.005 ? "  " + mark.modelData.bend_semitones.toFixed(2) + " st" : "")
+                color: surface.theme.text
+                font.family: surface.theme.fontFamily
+                font.pixelSize: surface.theme.markerTextSize
+                style: Text.Outline
+                styleColor: "#000000"
+            }
+        }
+    }
+
+    // The strike ripples: one per new touch (the touch list is replaced every frame, so the
+    // ripples live apart from the markers), from the landing point, as wide as the strike's
+    // distance from the pad centre
+    property var knownTouches: ({})
+    onTouchListChanged: {
+        var now = {}
+        for (var i = 0; i < touchList.length; i++) {
+            var t = touchList[i]
+            now[t.id] = true
+            if (!knownTouches[t.id] && t.pad >= 0 && t.pad < engine.pads.length) {
+                var pad = engine.pads[t.pad]
+                rippleComponent.createObject(surface, {
+                    cx: t.x0 * width, cy: t.y0 * height,
+                    reach: Math.max(0.2, Math.min(1, t.distance0)) * Math.min(pad.rx, pad.ry, 0.12) * unit * 1.8})
+            }
+        }
+        knownTouches = now
+    }
+    Component {
+        id: rippleComponent
+        Rectangle {
+            id: ripple
+            property real cx: 0
+            property real cy: 0
+            property real reach: 40
+            property real grow: 0
+            x: cx - width / 2
+            y: cy - height / 2
+            width: surface.theme.markerMin + grow * reach
+            height: width
+            radius: width / 2
+            color: "transparent"
+            border.width: 3
+            border.color: surface.theme.ripple
+            opacity: 1 - grow
+            NumberAnimation on grow {
+                from: 0; to: 1; duration: 500; easing.type: Easing.OutCubic
+                onFinished: ripple.destroy()
+            }
+        }
+    }
+
+    MultiPointTouchArea {
+        id: touchArea
+        property int down: 0
+        anchors.fill: parent
+        enabled: surface.inputEnabled
+        mouseEnabled: surface.mouseEnabled
+        maximumTouchPoints: surface.multitouch ? surface.maximumTouchPoints : 1
+
+        function each(points, fn) {
+            for (var i = 0; i < points.length; i++) {
+                var p = points[i]
+                fn(p.pointId, p.x / surface.width, p.y / surface.height)
+            }
+        }
+        onPressed: (points) => { down += points.length; each(points, (id, x, y) => { surface.engine.touchDown(id, x, y); surface.touchPressed(id, x, y) }) }
+        onUpdated: (points) => each(points, (id, x, y) => surface.engine.touchMove(id, x, y))
+        onReleased: (points) => { down = Math.max(0, down - points.length); each(points, (id, x, y) => { surface.engine.touchUp(id, x, y); surface.touchReleased(id, x, y) }) }
+        onCanceled: (points) => { down = Math.max(0, down - points.length); each(points, (id, x, y) => { surface.engine.touchUp(id, x, y); surface.touchReleased(id, x, y) }) }
+    }
+}

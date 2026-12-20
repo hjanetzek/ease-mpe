@@ -254,6 +254,15 @@ role "tonic"/"scale"/"outside", visible, note), `revision` (bumped when lit cell
 change), `cellLit(index)` ("", "held", "sounding"), `touches` (maps: id, x, y, x0, y0,
 bend_semitones, timbre, stolen, ...), `touchDown/touchMove/touchUp(id, x, y)`.
 
+### PadSurface
+
+The drums and the handpan (`Settings.surface`): the same properties and signals as KeyGrid
+(`engine`, `theme`, `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `inputEnabled`,
+`showNames`, `showMarkers`, `activeTouches`, `touchPressed`, `touchReleased`); the engine adds
+`pads`, `pan`, `padLit(index)` and `surface`. A host shows KeyGrid or PadSurface by
+`bridge.surface` and passes the shown one's geometry to `setGridGeometry` (its aspect lays out
+the pads; without a bridge: `Instrument.set_aspect(width / height)`).
+
 ### EaseBridge (`ease_mpe.qt_bridge`)
 
 `EaseBridge(instrument, parent=None)`; create it on the Qt thread. Besides the engine interface:

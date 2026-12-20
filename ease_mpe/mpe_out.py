@@ -33,7 +33,7 @@ nothing.
 """
 
 from .output import MidiOut
-from .settings import MODE_CHANNEL, Settings
+from .settings import MODE_CHANNEL, SURFACE_KEYGRID, Settings
 from .voices import VoiceAllocator
 
 CC_TIMBRE = 74
@@ -70,16 +70,23 @@ def make_out(out: MidiOut, settings: Settings) -> "MpeOut | ChannelOut | MuteOut
     return ChannelOut(out, settings) if settings.mode == MODE_CHANNEL else MpeOut(out, settings)
 
 
-class _Expression:
-    """The last bend / CC74 / pressure sent per channel (repeats left out)."""
+def extra_cc(settings: Settings) -> int | None:
+    """The controller of the pads' angle (settings.pad_angle_cc on a pad surface), else None."""
+    return settings.pad_angle_cc if settings.surface != SURFACE_KEYGRID else None
 
-    def __init__(self, out: MidiOut):
+
+class _Expression:
+    """The last bend / CC74 / pressure / extra CC (the pads' angle) sent per channel (repeats
+    left out). The extra CC goes after the others; it has no rest value."""
+
+    def __init__(self, out: MidiOut, extra: int | None = None):
         self.out = out
+        self.extra = extra
         self.sent: dict[int, list] = {}
 
     def send(self, chan: int, bend: int | None, timbre: int | None, pressure: int | None,
-             force: bool = False) -> None:
-        last = self.sent.setdefault(chan, [None, None, None])
+             extra: int | None = None, force: bool = False) -> None:
+        last = self.sent.setdefault(chan, [None, None, None, None])
         if bend is not None and (force or last[0] != bend):
             last[0] = bend
             self.out.pitch_bend(chan, bend)
@@ -89,6 +96,9 @@ class _Expression:
         if pressure is not None and (force or last[2] != pressure):
             last[2] = pressure
             self.out.channel_pressure(chan, pressure)
+        if extra is not None and self.extra is not None and (force or last[3] != extra):
+            last[3] = extra
+            self.out.cc(chan, self.extra, extra)
 
     def clear(self) -> None:
         self.sent.clear()
@@ -104,7 +114,7 @@ class MpeOut:
         self.member_channels = settings.members()
         self.bend_range = settings.bend_range
         self.voices = VoiceAllocator(self.member_channels)
-        self._expr = _Expression(out)
+        self._expr = _Expression(out, extra_cc(settings))
         self.sounding: dict[object, tuple[int, int]] = {}
         """key -> (chan, note) of the notes on."""
 
@@ -123,7 +133,7 @@ class MpeOut:
             self.out.rpn(self.master, RPN_BEND_RANGE, s.master_bend_range, 0)
 
     def note_on(self, key, note: int, velocity: int, bend: int = BEND_CENTRE, timbre: int = TIMBRE_REST,
-                pressure: int = 0):
+                pressure: int = 0, extra: int | None = None):
         """Start a note: (its channel, the key of the stolen note or None)."""
         voice, stolen = self.voices.allocate(key)
         stolen_key = None
@@ -132,14 +142,15 @@ class MpeOut:
             chan, old = self.sounding.pop(stolen_key)
             self.out.note_off(chan, old)
         chan = voice.channel
-        self._expr.send(chan, bend, timbre, pressure, force=True)
+        self._expr.send(chan, bend, timbre, pressure, extra, force=True)
         self.out.note_on(chan, note, velocity)
         self.sounding[key] = (chan, note)
         return chan, stolen_key
 
-    def update(self, key, bend: int | None = None, timbre: int | None = None, pressure: int | None = None) -> None:
+    def update(self, key, bend: int | None = None, timbre: int | None = None, pressure: int | None = None,
+               extra: int | None = None) -> None:
         if key in self.sounding:
-            self._expr.send(self.sounding[key][0], bend, timbre, pressure)
+            self._expr.send(self.sounding[key][0], bend, timbre, pressure, extra)
 
     def note_off(self, key, velocity: int = 64) -> None:
         if key in self.sounding:
@@ -178,9 +189,9 @@ class ChannelOut:
         self.settings = settings
         self.chan = settings.channel
         self.bend_range = settings.channel_bend_range
-        self._expr = _Expression(out)
+        self._expr = _Expression(out, extra_cc(settings))
         self.held: dict[object, list] = {}
-        """key -> [note, bend, timbre, pressure], in touch order (the latest last)."""
+        """key -> [note, bend, timbre, pressure, extra], in touch order (the latest last)."""
         self._count: dict[int, int] = {}
 
     @property
@@ -196,25 +207,26 @@ class ChannelOut:
         return next(reversed(self.held)) if self.held else None
 
     def note_on(self, key, note: int, velocity: int, bend: int = BEND_CENTRE, timbre: int = TIMBRE_REST,
-                pressure: int = 0):
+                pressure: int = 0, extra: int | None = None):
         self.held.pop(key, None)
-        self.held[key] = [note, bend, timbre, pressure]
-        self._expr.send(self.chan, bend, timbre, pressure)
+        self.held[key] = [note, bend, timbre, pressure, extra]
+        self._expr.send(self.chan, bend, timbre, pressure, extra)
         count = self._count.get(note, 0)
         if count == 0:
             self.out.note_on(self.chan, note, velocity)
         self._count[note] = count + 1
         return self.chan, None
 
-    def update(self, key, bend: int | None = None, timbre: int | None = None, pressure: int | None = None) -> None:
+    def update(self, key, bend: int | None = None, timbre: int | None = None, pressure: int | None = None,
+               extra: int | None = None) -> None:
         h = self.held.get(key)
         if h is None:
             return
-        for i, value in ((1, bend), (2, timbre), (3, pressure)):
+        for i, value in ((1, bend), (2, timbre), (3, pressure), (4, extra)):
             if value is not None:
                 h[i] = value
         if key == self._latest():
-            self._expr.send(self.chan, bend, timbre, pressure)
+            self._expr.send(self.chan, bend, timbre, pressure, extra)
 
     def note_off(self, key, velocity: int = 64) -> None:
         h = self.held.get(key)
@@ -266,10 +278,10 @@ class MuteOut:
     def start(self) -> None:
         pass
 
-    def note_on(self, key, note, velocity, bend=BEND_CENTRE, timbre=TIMBRE_REST, pressure=0):
+    def note_on(self, key, note, velocity, bend=BEND_CENTRE, timbre=TIMBRE_REST, pressure=0, extra=None):
         return None, None
 
-    def update(self, key, bend=None, timbre=None, pressure=None) -> None:
+    def update(self, key, bend=None, timbre=None, pressure=None, extra=None) -> None:
         pass
 
     def note_off(self, key, velocity: int = 64) -> None:

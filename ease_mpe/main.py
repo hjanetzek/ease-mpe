@@ -19,7 +19,9 @@ from . import qml_import_path
 from .control import Controller, Session
 from .instrument import Instrument
 from .scaler import SCALES
-from .settings import LAYOUTS, MODES, Settings, SettingsError, Y_MODES, parse_channels
+from .pads import HANDPAN_SCALES
+from .settings import (DRUM_SHAPES, LAYOUTS, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, Settings, SettingsError,
+                       Y_MODES, parse_channels)
 from .touch import ScriptError, parse_touch
 
 DEFAULT_CLIENT = "ease-mpe"
@@ -48,8 +50,11 @@ class _Formatter(argparse.ArgumentDefaultsHelpFormatter):
 
 
 SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", "columns", "rows", "y_mode",
-                "y_drag_range", "in_tune", "velocity", "velocity_source", "velocity_in_min", "velocity_in_max", "mode", "member_count", "bend_range", "master_bend_range",
-                "channel_bend_range")
+                "y_drag_range", "in_tune", "velocity", "velocity_source", "velocity_in_min", "velocity_in_max", "mode",
+                "member_count", "bend_range", "master_bend_range", "channel_bend_range", "surface", "drum_columns",
+                "drum_rows", "drum_gap", "drum_shape", "drum_base", "drum_notes", "handpan_scale", "handpan_transpose",
+                "handpan_slap", "pad_velocity", "pad_velocity_centre", "pad_velocity_edge", "pad_timbre_centre",
+                "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range")
 
 
 NO_CHANNEL = -1
@@ -82,9 +87,41 @@ def channels_arg(text: str) -> tuple[int, ...]:
 def parse_args(argv=None):
     d = Settings()
     p = argparse.ArgumentParser(
-        prog="ease-mpe", description="A touchscreen MPE instrument: an isomorphic keygrid that sends MPE "
-        "(or plain notes on one channel) through the ALSA sequencer. X bends (glide), Y sends CC74.",
+        prog="ease-mpe", description="A touchscreen MPE instrument: an isomorphic keygrid, drum pads or a handpan "
+        "that send MPE (or plain notes on one channel) through the ALSA sequencer. On the keygrid X bends (glide) "
+        "and Y sends CC74; on the pads the distance from the pad centre sends CC74.",
         formatter_class=_Formatter)
+    sf = p.add_argument_group("what is played: the keygrid, drum pads or a handpan")
+    sf.add_argument("--mode", dest="surface", default=d.surface, choices=SURFACES,
+                    help="keygrid: the isomorphic grid; drums: a grid of pads, CC74 from the distance to the pad "
+                         "centre; handpan: a ding and a ring of tone fields")
+    sf.add_argument("--drum-columns", type=int, default=d.drum_columns, help="drums: pads per row")
+    sf.add_argument("--drum-rows", type=int, default=d.drum_rows, help="drums: rows of pads")
+    sf.add_argument("--drum-gap", type=float, default=d.drum_gap, help="drums: the gap, a part of a pad cell's side")
+    sf.add_argument("--drum-shape", default=d.drum_shape, choices=DRUM_SHAPES, help="drums: the pads' shape")
+    sf.add_argument("--drum-base", default=str(d.drum_base), metavar="NOTE",
+                    help="drums: the bottom-left pad's note (a number or a name such as C1); the others count up")
+    sf.add_argument("--drum-notes", default="", metavar="LIST",
+                    help="drums: the pads' notes, bottom left first, rows upwards (e.g. \"36 38 42 46\")")
+    sf.add_argument("--handpan-scale", default=d.handpan_scale, metavar="SCALE",
+                    help="handpan: a preset (" + ", ".join(HANDPAN_SCALES) + ") or notes \"D3 | A3 Bb3 C4 ... "
+                         "[| bottom notes]\" (the ding | the ring from low to high)")
+    sf.add_argument("--handpan-transpose", type=int, default=d.handpan_transpose, help="handpan: semitones")
+    sf.add_argument("--handpan-slap", default=None, metavar="NOTE",
+                    help="handpan: the note of the shoulder (the pan outside the fields; default: silent)")
+    sf.add_argument("--pad-velocity", default=d.pad_velocity, choices=PAD_VELOCITIES,
+                    help="pads: the velocity fixed (--velocity) or from the strike's distance to the centre")
+    sf.add_argument("--pad-velocity-centre", type=int, default=d.pad_velocity_centre, help="pads: at the centre")
+    sf.add_argument("--pad-velocity-edge", type=int, default=d.pad_velocity_edge, help="pads: at the edge")
+    sf.add_argument("--pad-timbre-centre", type=int, default=d.pad_timbre_centre, help="pads: CC74 at the centre")
+    sf.add_argument("--pad-timbre-edge", type=int, default=d.pad_timbre_edge, help="pads: CC74 at the edge")
+    sf.add_argument("--pad-curve", type=float, default=d.pad_curve, help="pads: the distance's curve (distance ** curve)")
+    sf.add_argument("--pad-angle-cc", default=None, metavar="CC",
+                    help="pads: send the strike's angle around the centre on this CC (default: off)")
+    sf.add_argument("--pad-bend", default=d.pad_bend, choices=PAD_BENDS,
+                    help="pads: pitch bend by moving from the touch-down point (default off)")
+    sf.add_argument("--pad-bend-range", type=float, default=d.pad_bend_range,
+                    help="pads: semitones for a move of one pad radius")
     g = p.add_argument_group("the grid")
     g.add_argument("--scale", default=d.scale, choices=tuple(SCALES), metavar="NAME",
                    help="the scale: " + ", ".join(SCALES))
@@ -113,7 +150,7 @@ def parse_args(argv=None):
     e.add_argument("--velocity-in-min", type=float, default=d.velocity_in_min, help="the raw value for velocity 1")
     e.add_argument("--velocity-in-max", type=float, default=d.velocity_in_max, help="the raw value for velocity 127")
     m = p.add_argument_group("MIDI")
-    m.add_argument("--mode", default=d.mode, choices=MODES,
+    m.add_argument("--midi-mode", dest="mode", default=d.mode, choices=MODES,
                    help="mpe: a member channel per note; channel: plain notes on --channel, the latest touch's "
                         "expression channel-wide (synths without MPE)")
     m.add_argument("--zone", default="lower", choices=("lower", "upper"),
@@ -127,14 +164,14 @@ def parse_args(argv=None):
     m.add_argument("--exclude-channels", type=channels_arg, default=(), metavar="LIST",
                    help="channels never used as members, 1-based (e.g. 16)")
     m.add_argument("--channel", type=channel_arg, default=None, metavar="CH",
-                   help="the channel of --mode channel, 1..16, or none (nothing playable; default 1)")
+                   help="the channel of --midi-mode channel, 1..16, or none (nothing playable; default 1)")
     m.add_argument("--no-config", action="store_true",
                    help="don't send the MPE configuration and bend ranges (the synth is set up otherwise)")
     m.add_argument("--bend-range", type=int, default=d.bend_range, help="member pitch bend range in semitones")
     m.add_argument("--master-bend-range", type=int, default=d.master_bend_range,
                    help="the master channel's pitch bend range")
     m.add_argument("--channel-bend-range", type=int, default=d.channel_bend_range,
-                   help="the pitch bend range of --mode channel")
+                   help="the pitch bend range of --midi-mode channel")
     m.add_argument("--client-name", default=DEFAULT_CLIENT, help="the ALSA client name")
     m.add_argument("--port-name", default=DEFAULT_PORT, help="the ALSA output port's name")
     m.add_argument("--connect", action="append", default=[], metavar="PORT",

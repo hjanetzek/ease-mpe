@@ -25,7 +25,7 @@ start and after a zone change; off when the host configures the synth itself."""
 import dataclasses
 from dataclasses import dataclass
 
-from .scaler import NOTE_NAMES, SCALES, SEMITONES, STEPS
+from .scaler import NOTE_NAMES, SCALES, SEMITONES, STEPS, ScaleError, parse_note_name
 
 CHROMATIC = "chromatic"
 IN_KEY = "in-key"
@@ -40,8 +40,18 @@ VELOCITY_FIXED = "fixed"
 VELOCITY_PRESSURE = "pressure"
 VELOCITY_SIZE = "size"
 VELOCITY_SOURCES = (VELOCITY_FIXED, VELOCITY_PRESSURE, VELOCITY_SIZE)
+SURFACE_KEYGRID = "keygrid"
+SURFACE_DRUMS = "drums"
+SURFACE_HANDPAN = "handpan"
+SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN)
+DRUM_SHAPES = ("rounded", "round", "square")
+PAD_VELOCITY_FIXED = "fixed"
+PAD_VELOCITY_DISTANCE = "distance"
+PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
+PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 1
+STATE_VERSION = 2
+"""2: the surfaces (surface, drum_*, pad_*, handpan_*); a version 1 state gets their defaults."""
 
 
 class SettingsError(ValueError):
@@ -105,6 +115,47 @@ class Settings:
     """MPE: the master channel's pitch bend range."""
     channel_bend_range: int = 2
     """MODE_CHANNEL: the channel's pitch bend range (a glide further than this is clamped)."""
+
+    # The surfaces (pads.py, doc/ARCHITECTURE.md "Pads")
+    surface: str = SURFACE_KEYGRID
+    """What is played: SURFACE_KEYGRID, SURFACE_DRUMS (a grid of pads) or SURFACE_HANDPAN."""
+    drum_columns: int = 4
+    drum_rows: int = 4
+    drum_gap: float = 0.08
+    """The gap between the pads, as a part of a cell's smaller side (0..0.5)."""
+    drum_shape: str = "rounded"
+    """"rounded" (rounded rectangles), "round" (ellipses in the cells), "square"."""
+    drum_base: int = 36
+    """The note of the bottom-left pad; the others count up to the right, then upwards (GM drums
+    from 36, the kick)."""
+    drum_notes: tuple[int, ...] = ()
+    """Explicit notes in pad order (bottom left first, rows upwards) instead of drum_base; pads
+    beyond the list are silent."""
+    pad_velocity: str = PAD_VELOCITY_FIXED
+    """PAD_VELOCITY_FIXED (``velocity``, or velocity_source), or PAD_VELOCITY_DISTANCE: from the
+    strike's distance to the pad centre (pad_velocity_centre .. pad_velocity_edge)."""
+    pad_velocity_centre: int = 127
+    pad_velocity_edge: int = 40
+    pad_timbre_centre: int = 0
+    """CC74 at the pad centre (distance 0)."""
+    pad_timbre_edge: int = 127
+    """CC74 at the pad edge (distance 1, and beyond)."""
+    pad_curve: float = 1.0
+    """The distance's curve for CC74 and the velocity: distance ** curve (0.1..10)."""
+    pad_angle_cc: int | None = None
+    """A CC for the strike's angle around the pad centre (0 at the right, counter-clockwise,
+    0..127 for a turn), None: off."""
+    pad_bend: str = "off"
+    """Pitch bend on the pads by moving from the touch-down point: "off", "radial" (the change
+    of the distance), "vertical" (up: up), "horizontal" (right: up)."""
+    pad_bend_range: float = 1.0
+    """Semitones for a move of one pad radius (half axis), clamped to that much."""
+    handpan_scale: str = "D Kurd"
+    """A preset (pads.HANDPAN_SCALES) or notes: "D3 | A3 Bb3 C4 D4 E4 F4 G4 A4" (the ding, the
+    ring from low to high, optionally "| bottom notes")."""
+    handpan_transpose: int = 0
+    handpan_slap: int | None = None
+    """The note of the shoulder (in the pan, outside the fields), None: silent."""
 
     # The channels
 
@@ -215,6 +266,39 @@ class Settings:
             raise SettingsError("octave: -1..9")
         if self.y_drag_range <= 0:
             raise SettingsError("y_drag_range: > 0")
+        if self.surface not in SURFACES:
+            raise SettingsError(f"surface: {', '.join(SURFACES)}")
+        if not 1 <= self.drum_columns <= 16 or not 1 <= self.drum_rows <= 16:
+            raise SettingsError("drum_columns, drum_rows: 1..16")
+        if not 0 <= self.drum_gap <= 0.5:
+            raise SettingsError("drum_gap: 0..0.5")
+        if self.drum_shape not in DRUM_SHAPES:
+            raise SettingsError(f"drum_shape: {', '.join(DRUM_SHAPES)}")
+        if not 0 <= self.drum_base <= 127 or any(not 0 <= n <= 127 for n in self.drum_notes):
+            raise SettingsError("drum_base, drum_notes: notes 0..127")
+        if self.pad_velocity not in PAD_VELOCITIES:
+            raise SettingsError(f"pad_velocity: {' or '.join(PAD_VELOCITIES)}")
+        if not 1 <= self.pad_velocity_centre <= 127 or not 1 <= self.pad_velocity_edge <= 127:
+            raise SettingsError("pad_velocity_centre, pad_velocity_edge: 1..127")
+        if not 0 <= self.pad_timbre_centre <= 127 or not 0 <= self.pad_timbre_edge <= 127:
+            raise SettingsError("pad_timbre_centre, pad_timbre_edge: 0..127")
+        if not 0.1 <= self.pad_curve <= 10:
+            raise SettingsError("pad_curve: 0.1..10")
+        if self.pad_angle_cc is not None and (not 1 <= self.pad_angle_cc <= 119 or self.pad_angle_cc == 74):
+            raise SettingsError("pad_angle_cc: a controller 1..119 but 74, or none")
+        if self.pad_bend not in PAD_BENDS:
+            raise SettingsError(f"pad_bend: {', '.join(PAD_BENDS)}")
+        if not -24 <= self.pad_bend_range <= 24:
+            raise SettingsError("pad_bend_range: -24..24 semitones")
+        if not -48 <= self.handpan_transpose <= 48:
+            raise SettingsError("handpan_transpose: -48..48")
+        if self.handpan_slap is not None and not 0 <= self.handpan_slap <= 127:
+            raise SettingsError("handpan_slap: a note 0..127, or none")
+        from .pads import HandpanError, parse_handpan
+        try:
+            parse_handpan(self.handpan_scale)
+        except HandpanError as ex:
+            raise SettingsError(str(ex)) from None
 
     def as_dict(self) -> dict:
         """The settings as plain values (JSON: channel tuples as lists)."""
@@ -274,22 +358,34 @@ def _convert(key: str, value):
         if key == "tonic":
             return parse_tonic(value)
         if key in ("octave", "columns", "rows", "velocity", "member_count", "bend_range", "master_bend_range",
-                   "channel_bend_range"):
+                   "channel_bend_range", "drum_columns", "drum_rows", "pad_velocity_centre", "pad_velocity_edge",
+                   "pad_timbre_centre", "pad_timbre_edge", "handpan_transpose"):
             return int(value)
-        if key in ("master", "channel"):
+        if key == "drum_base":
+            return parse_note_name(value)
+        if key in ("master", "channel", "pad_angle_cc"):
             if value is None or str(value).strip().lower() in ("", "none", "off"):
                 return None
             return int(value)
+        if key == "handpan_slap":
+            if value is None or str(value).strip().lower() in ("", "none", "off"):
+                return None
+            return parse_note_name(value)
         if key in ("member_channels", "exclude_channels"):
             return parse_channels(value)
-        if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max"):
+        if key == "drum_notes":
+            if isinstance(value, str):
+                return tuple(parse_note_name(v) for v in value.replace(",", " ").split())
+            return tuple(parse_note_name(v) for v in value or ())
+        if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
+                   "pad_curve", "pad_bend_range"):
             return float(value)
         if key in ("show_outside", "snap", "send_config"):
             return _bool(value)
         if key == "layout":
             text = str(value).replace("_", "-").lower()
             return IN_KEY if text in ("in-key", "inkey", "key") else text
-    except (TypeError, ValueError) as ex:
+    except (TypeError, ValueError, ScaleError) as ex:
         if isinstance(ex, SettingsError):
             raise
         raise SettingsError(f"{key}: bad value {value!r}") from None

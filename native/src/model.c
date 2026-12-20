@@ -203,10 +203,10 @@ void voices_release(model_voices *v, int32_t key)
 static void expr_clear(model *m)
 {
     for (int c = 0; c < 16; c++)
-        m->last[c][0] = m->last[c][1] = m->last[c][2] = -1;
+        m->last[c][0] = m->last[c][1] = m->last[c][2] = m->last[c][3] = -1;
 }
 
-static void expr_send(model *m, int chan, int32_t bend, int32_t timbre, int32_t pressure, int force)
+static void expr_send(model *m, int chan, int32_t bend, int32_t timbre, int32_t pressure, int32_t extra, int force)
 {
     int32_t *last = m->last[chan];
     uint8_t b[3];
@@ -221,6 +221,10 @@ static void expr_send(model *m, int chan, int32_t bend, int32_t timbre, int32_t 
     if (pressure != NONE && (force || last[2] != pressure)) {
         last[2] = pressure;
         m->emit(m->emit_user, b, midi_channel_pressure(b, chan, pressure));
+    }
+    if (extra != NONE && m->extra_cc >= 0 && (force || last[3] != extra)) {
+        last[3] = extra;
+        m->emit(m->emit_user, b, midi_cc(b, chan, m->extra_cc, extra));
     }
 }
 
@@ -242,7 +246,7 @@ static void remove_sounding(model *m, int i)
 
 /* note_on: the channel (EASEMPE_NONE when mute); *stolen_key the stolen note's key or NONE. */
 static int32_t out_note_on(model *m, int32_t key, int note, int velocity, int32_t bend, int32_t timbre,
-                           int32_t pressure, int32_t *stolen_key)
+                           int32_t pressure, int32_t extra, int32_t *stolen_key)
 {
     *stolen_key = NONE;
     if (m->out_kind == OUT_MPE) {
@@ -258,7 +262,7 @@ static int32_t out_note_on(model *m, int32_t key, int note, int velocity, int32_
                 send_note_off(m, old.chan, old.note, 64);
             }
         }
-        expr_send(m, chan, bend, timbre, pressure, 1);
+        expr_send(m, chan, bend, timbre, pressure, extra, 1);
         send_note_on(m, chan, note, velocity);
         model_sounding *s = &m->sounding[m->nsounding++];
         s->key = key;
@@ -278,7 +282,8 @@ static int32_t out_note_on(model *m, int32_t key, int note, int velocity, int32_
         s->bend = bend;
         s->timbre = timbre;
         s->pressure = pressure;
-        expr_send(m, chan, bend, timbre, pressure, 0);
+        s->extra = extra;
+        expr_send(m, chan, bend, timbre, pressure, extra, 0);
         if (m->note_count[note] == 0)
             send_note_on(m, chan, note, velocity);
         m->note_count[note]++;
@@ -287,13 +292,13 @@ static int32_t out_note_on(model *m, int32_t key, int note, int velocity, int32_
     return EASEMPE_NONE;
 }
 
-static void out_update(model *m, int32_t key, int32_t bend, int32_t timbre, int32_t pressure)
+static void out_update(model *m, int32_t key, int32_t bend, int32_t timbre, int32_t pressure, int32_t extra)
 {
     int i = find_sounding(m, key);
     if (i < 0)
         return;
     if (m->out_kind == OUT_MPE) {
-        expr_send(m, m->sounding[i].chan, bend, timbre, pressure, 0);
+        expr_send(m, m->sounding[i].chan, bend, timbre, pressure, extra, 0);
     } else if (m->out_kind == OUT_CHANNEL) {
         model_sounding *s = &m->sounding[i];
         if (bend != NONE)
@@ -302,8 +307,10 @@ static void out_update(model *m, int32_t key, int32_t bend, int32_t timbre, int3
             s->timbre = timbre;
         if (pressure != NONE)
             s->pressure = pressure;
+        if (extra != NONE)
+            s->extra = extra;
         if (i == m->nsounding - 1)
-            expr_send(m, s->chan, bend, timbre, pressure, 0);
+            expr_send(m, s->chan, bend, timbre, pressure, extra, 0);
     }
 }
 
@@ -333,9 +340,9 @@ static void out_note_off(model *m, int32_t key)
         if (latest) {
             if (m->nsounding > 0) {
                 model_sounding *n = &m->sounding[m->nsounding - 1];
-                expr_send(m, s.chan, n->bend, n->timbre, n->pressure, 0);
+                expr_send(m, s.chan, n->bend, n->timbre, n->pressure, n->extra, 0);
             } else {
-                expr_send(m, s.chan, BEND_CENTRE, TIMBRE_REST, 0, 0);
+                expr_send(m, s.chan, BEND_CENTRE, TIMBRE_REST, 0, NONE, 0);
             }
         }
     }
@@ -368,6 +375,112 @@ void model_start(model *m)
     }
 }
 
+/* ---- Pads (pads.py: the same formulas in the same order) ------------------------------------ */
+
+void pad_local(const easempe_pad *p, double px, double py, double *lx, double *ly)
+{
+    double dx = px - p->cx;
+    double dy = py - p->cy;
+    double c = cos(p->angle);
+    double s = sin(p->angle);
+    *lx = c * dx + s * dy;
+    *ly = -s * dx + c * dy;
+}
+
+int pad_contains(const easempe_pad *p, double lx, double ly)
+{
+    if (p->shape == EASEMPE_PAD_ELLIPSE) {
+        double u = lx / p->rx;
+        double v = ly / p->ry;
+        return u * u + v * v <= 1.0;
+    }
+    double ax = fabs(lx);
+    double ay = fabs(ly);
+    if (ax > p->rx || ay > p->ry)
+        return 0;
+    if (p->shape == EASEMPE_PAD_ROUNDED && p->corner > 0) {
+        double ex = ax - (p->rx - p->corner);
+        double ey = ay - (p->ry - p->corner);
+        if (ex > 0 && ey > 0)
+            return ex * ex + ey * ey <= p->corner * p->corner;
+    }
+    return 1;
+}
+
+int pad_hit(const model_table *t, double x, double y, double *lx, double *ly)
+{
+    double px = x * t->pad.aspect;
+    for (int i = 0; i < t->pad_count; i++) {
+        pad_local(&t->pads[i], px, y, lx, ly);
+        if (pad_contains(&t->pads[i], *lx, *ly))
+            return i;
+    }
+    return -1;
+}
+
+double pad_distance(const easempe_pad *p, double lx, double ly)
+{
+    double u = lx / p->rx;
+    double v = ly / p->ry;
+    return sqrt(u * u + v * v);
+}
+
+double pad_angle(const easempe_pad *p, double lx, double ly)
+{
+    double u = lx / p->rx;
+    double v = ly / p->ry;
+    double a = atan2(-v, u);
+    if (a < 0)
+        a += 2 * M_PI;
+    return a;
+}
+
+static double shaped(double d, double curve)
+{
+    return pow(d < 1.0 ? d : 1.0, curve);  /* Python's min(1.0, d) ** curve */
+}
+
+int32_t pad_timbre(const easempe_pad_settings *s, double d)
+{
+    double c = shaped(d, s->curve);
+    long v = model_round(s->timbre_centre + (double)(s->timbre_edge - s->timbre_centre) * c);
+    return (int32_t)(v < 0 ? 0 : v > 127 ? 127 : v);
+}
+
+int32_t pad_velocity(const easempe_pad_settings *s, double d)
+{
+    double c = shaped(d, s->curve);
+    long v = model_round(s->velocity_centre + (double)(s->velocity_edge - s->velocity_centre) * c);
+    return (int32_t)(v < 1 ? 1 : v > 127 ? 127 : v);
+}
+
+int32_t pad_angle_value(double a)
+{
+    long v = model_round(a / (2 * M_PI) * 127);
+    return (int32_t)(v < 0 ? 0 : v > 127 ? 127 : v);
+}
+
+double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, double lx0, double ly0, double d0,
+                double lx, double ly, double d)
+{
+    double delta;
+    switch (s->bend_mode) {
+    case EASEMPE_PAD_BEND_RADIAL:
+        delta = d - d0;
+        break;
+    case EASEMPE_PAD_BEND_VERTICAL:
+        delta = (ly0 - ly) / p->ry;
+        break;
+    case EASEMPE_PAD_BEND_HORIZONTAL:
+        delta = (lx - lx0) / p->rx;
+        break;
+    default:
+        return 0.0;
+    }
+    delta = delta < -1.0 ? -1.0 : delta > 1.0 ? 1.0 : delta;  /* Python's max(-1, min(1, delta)) */
+    return s->bend_range * delta;
+}
+
 /* ---- The instrument (instrument.py) -------------------------------------------------------- */
 
 void model_init(model *m, model_emit_fn emit, void *user)
@@ -376,6 +489,7 @@ void model_init(model *m, model_emit_fn emit, void *user)
     m->emit = emit;
     m->emit_user = user;
     m->out_kind = OUT_MUTE;
+    m->extra_cc = -1;
     expr_clear(m);
 }
 
@@ -391,12 +505,15 @@ static void build(model *m)
     memset(m->note_count, 0, sizeof m->note_count);
     expr_clear(m);
     memset(&m->voices, 0, sizeof m->voices);
+    m->extra_cc = -1;
     if (t == NULL) {
         m->out_kind = OUT_MUTE;
         m->bend_range = 2;
         return;
     }
     const easempe_settings *s = &t->s;
+    if (t->surface == EASEMPE_SURFACE_PADS && t->pad.angle_cc != EASEMPE_NONE)
+        m->extra_cc = t->pad.angle_cc;
     if (s->mode == EASEMPE_MODE_CHANNEL) {
         m->out_kind = s->channel == EASEMPE_NONE ? OUT_MUTE : OUT_CHANNEL;
         m->bend_range = s->channel_bend_range;
@@ -464,6 +581,70 @@ int32_t model_velocity(const easempe_settings *s, int32_t pressure, int32_t size
     return (int32_t)(1 + model_round(f * 126));
 }
 
+/* Instrument._pad_down */
+static int pad_down(model *m, int32_t id, double x, double y, int from_device, uint64_t time_us,
+                    int32_t pressure, int32_t size)
+{
+    const model_table *tab = m->table;
+    double lx, ly;
+    int i = pad_hit(tab, x, y, &lx, &ly);
+    if (i < 0 || tab->pads[i].note == EASEMPE_NONE)
+        return 0;
+    const easempe_pad *p = &tab->pads[i];
+    const easempe_pad_settings *ps = &tab->pad;
+    model_touch t;
+    memset(&t, 0, sizeof t);
+    t.id = id;
+    t.pad = i;
+    t.col = i;
+    t.row = 0;
+    t.u0 = lx;
+    t.r0 = ly;
+    t.x0 = t.x = x;
+    t.y0 = t.y = y;
+    double d = pad_distance(p, lx, ly);
+    t.distance0 = t.distance = d;
+    t.angle = pad_angle(p, lx, ly);
+    t.timbre = pad_timbre(ps, d);
+    int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t.angle) : NONE;
+    t.note = p->note;
+    t.pitch = (double)p->note;
+    t.bend = model_bend_value(0.0, m->bend_range);
+    t.velocity = ps->velocity_mode == EASEMPE_PAD_VELOCITY_DISTANCE ? pad_velocity(ps, d)
+               : model_velocity(&tab->s, pressure, size);
+    t.from_device = from_device;
+    t.raw_pressure = t.raw_major = t.raw_minor = -1;
+    t.down_time_us = time_us;
+    int32_t stolen;
+    t.channel = out_note_on(m, id, t.note, t.velocity, t.bend, t.timbre, 0, extra, &stolen);
+    if (stolen != NONE) {
+        int s = find_touch(m, stolen);
+        if (s >= 0)
+            m->touches[s].stolen = 1;
+    }
+    m->touches[m->ntouches++] = t;
+    return 1;
+}
+
+/* Instrument._pad_move */
+static void pad_move(model *m, model_touch *t, double x, double y)
+{
+    const model_table *tab = m->table;
+    const easempe_pad *p = &tab->pads[t->pad];
+    const easempe_pad_settings *ps = &tab->pad;
+    double lx, ly;
+    pad_local(p, x * ps->aspect, y, &lx, &ly);
+    double d = pad_distance(p, lx, ly);
+    t->distance = d;
+    t->angle = pad_angle(p, lx, ly);
+    t->timbre = pad_timbre(ps, d);
+    double semitones = pad_bend(ps, p, t->u0, t->r0, t->distance0, lx, ly, d);
+    t->pitch = (double)t->note + semitones;
+    t->bend = model_bend_value(semitones, m->bend_range);
+    int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t->angle) : NONE;
+    out_update(m, t->id, t->bend, t->timbre, NONE, extra);
+}
+
 static int touch_down(model *m, int32_t id, double x, double y, int from_device, uint64_t time_us,
                       int32_t pressure, int32_t size)
 {
@@ -471,6 +652,8 @@ static int touch_down(model *m, int32_t id, double x, double y, int from_device,
     const model_table *tab = m->table;
     if (tab == NULL || m->ntouches >= EASEMPE_MAX_TOUCHES)
         return changed;
+    if (tab->surface == EASEMPE_SURFACE_PADS)
+        return pad_down(m, id, x, y, from_device, time_us, pressure, size) | changed;
     /* Keygrid.hit */
     if (!(0 <= x && x < 1 && 0 <= y && y < 1))
         return changed;
@@ -498,11 +681,12 @@ static int touch_down(model *m, int32_t id, double x, double y, int from_device,
     t.timbre = timbre_at(m, &t, t.r0);
     t.bend = model_bend_value(t.pitch - t.note, m->bend_range);
     t.velocity = model_velocity(&tab->s, pressure, size);
+    t.pad = -1;
     t.from_device = from_device;
     t.raw_pressure = t.raw_major = t.raw_minor = -1;
     t.down_time_us = time_us;
     int32_t stolen;
-    t.channel = out_note_on(m, id, t.note, t.velocity, t.bend, t.timbre, 0, &stolen);
+    t.channel = out_note_on(m, id, t.note, t.velocity, t.bend, t.timbre, 0, NONE, &stolen);
     if (stolen != NONE) {
         int s = find_touch(m, stolen);
         if (s >= 0)
@@ -523,10 +707,14 @@ static int touch_move(model *m, int32_t id, double x, double y)
     if (t->stolen)
         return 1;
     const model_table *tab = m->table;
+    if (t->pad >= 0) {
+        pad_move(m, t, x, y);
+        return 1;
+    }
     t->pitch = pitch_at(m, t, x * tab->columns - 0.5);
     t->bend = model_bend_value(t->pitch - t->note, m->bend_range);
     t->timbre = timbre_at(m, t, (1 - y) * tab->rows);
-    out_update(m, t->id, t->bend, t->timbre, NONE);
+    out_update(m, t->id, t->bend, t->timbre, NONE, NONE);
     return 1;
 }
 
@@ -575,7 +763,7 @@ void model_release_all(model *m)
     out_all_off(m);
     if (m->out_kind != OUT_MUTE)
         for (int c = 0; c < nch; c++)
-            expr_send(m, channels[c], BEND_CENTRE, TIMBRE_REST, 0, 0);
+            expr_send(m, channels[c], BEND_CENTRE, TIMBRE_REST, 0, NONE, 0);
 }
 
 void model_reset(model *m)
@@ -634,9 +822,36 @@ model_table *model_table_copy(const easempe_table *src, int *err)
     if (s->velocity_source < EASEMPE_VELOCITY_FIXED || s->velocity_source > EASEMPE_VELOCITY_SIZE ||
         (s->velocity_source != EASEMPE_VELOCITY_FIXED && !(s->velocity_in_max > s->velocity_in_min)))
         return NULL;
+    const easempe_pad_settings *ps = &src->pad;
+    size_t npads = 0;
+    if (src->surface == EASEMPE_SURFACE_PADS) {
+        if (src->pad_count < 1 || src->pad_count > EASEMPE_MAX_PADS || src->pads == NULL)
+            return NULL;
+        if (!(ps->aspect > 0 && isfinite(ps->aspect)) || !(ps->curve > 0 && isfinite(ps->curve)) ||
+            !isfinite(ps->bend_range) || ps->velocity_mode < EASEMPE_PAD_VELOCITY_TOUCH ||
+            ps->velocity_mode > EASEMPE_PAD_VELOCITY_DISTANCE || ps->velocity_centre < 1 ||
+            ps->velocity_centre > 127 || ps->velocity_edge < 1 || ps->velocity_edge > 127 ||
+            ps->timbre_centre < 0 || ps->timbre_centre > 127 || ps->timbre_edge < 0 || ps->timbre_edge > 127 ||
+            (ps->angle_cc != EASEMPE_NONE && (ps->angle_cc < 0 || ps->angle_cc > 127)) ||
+            ps->bend_mode < EASEMPE_PAD_BEND_OFF || ps->bend_mode > EASEMPE_PAD_BEND_HORIZONTAL)
+            return NULL;
+        for (int32_t i = 0; i < src->pad_count; i++) {
+            const easempe_pad *p = &src->pads[i];
+            if (!(p->rx > 0 && p->ry > 0 && isfinite(p->rx) && isfinite(p->ry) && isfinite(p->cx) &&
+                  isfinite(p->cy) && isfinite(p->angle) && p->corner >= 0 && p->corner <= p->rx &&
+                  p->corner <= p->ry) ||
+                p->shape < EASEMPE_PAD_RECT || p->shape > EASEMPE_PAD_ROUNDED ||
+                (p->note != EASEMPE_NONE && (p->note < 0 || p->note > 127)))
+                return NULL;
+        }
+        npads = (size_t)src->pad_count;
+    } else if (src->surface != EASEMPE_SURFACE_KEYGRID) {
+        return NULL;
+    }
     size_t ncells = (size_t)src->columns * (size_t)src->rows;
     size_t nnotes = (size_t)src->rows * (size_t)src->key_count;
-    model_table *t = malloc(sizeof *t + ncells * sizeof(easempe_cell) + nnotes * sizeof(double));
+    model_table *t = malloc(sizeof *t + npads * sizeof(easempe_pad) + ncells * sizeof(easempe_cell) +
+                            nnotes * sizeof(double));
     if (t == NULL) {
         *err = -ENOMEM;
         return NULL;
@@ -648,8 +863,14 @@ model_table *model_table_copy(const easempe_table *src, int *err)
     t->period_keys = src->period_keys;
     t->period = src->period;
     t->s = *s;
-    t->cells = (easempe_cell *)(t + 1);
+    t->surface = src->surface;
+    t->pad_count = (int32_t)npads;
+    t->pad = *ps;
+    t->pads = (easempe_pad *)(t + 1);  /* the pads first: doubles, aligned after the struct */
+    t->cells = (easempe_cell *)(t->pads + npads);
     t->row_notes = (double *)(t->cells + ncells);
+    if (npads > 0)
+        memcpy(t->pads, src->pads, npads * sizeof(easempe_pad));
     memcpy(t->cells, src->cells, ncells * sizeof(easempe_cell));
     memcpy(t->row_notes, src->row_notes, nnotes * sizeof(double));
     *err = 0;

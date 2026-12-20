@@ -38,13 +38,14 @@ extern "C" {
 #endif
 
 /* The ABI version: bumped on any incompatible change of the structs or functions below. */
-#define EASEMPE_ABI_VERSION 1
+#define EASEMPE_ABI_VERSION 2  /* 2: the pad surfaces (easempe_pad, the table's pads, touch distance) */
 
 #define EASEMPE_NONE (-1)
 #define EASEMPE_MAX_TOUCHES 32  /* touches held at once (more are ignored) */
 #define EASEMPE_MAX_COLUMNS 64
 #define EASEMPE_MAX_ROWS 32
 #define EASEMPE_MAX_KEYS 1024   /* easempe_table.key_count */
+#define EASEMPE_MAX_PADS 256    /* easempe_table.pad_count */
 
 /* JACK naming (a stable contract, doc/NATIVE.md "JACK"): the client is "ease-mpe", or
  * "ease-mpe-<suffix>" with easempe_config.jack_suffix; taken names get "-2", "-3", ...
@@ -62,6 +63,15 @@ enum easempe_touch_kind { EASEMPE_DOWN = 0, EASEMPE_MOVE = 1, EASEMPE_UP = 2, EA
  * ABS_MT_PRESSURE or ABS_MT_TOUCH_MAJOR mapped from [velocity_in_min, velocity_in_max] to 1..127
  * (the fixed velocity when the touch has no such value). */
 enum easempe_velocity_source { EASEMPE_VELOCITY_FIXED = 0, EASEMPE_VELOCITY_PRESSURE = 1, EASEMPE_VELOCITY_SIZE = 2 };
+/* What the table plays: the keygrid (cells, row notes) or pads (drums, the handpan). */
+enum easempe_surface { EASEMPE_SURFACE_KEYGRID = 0, EASEMPE_SURFACE_PADS = 1 };
+enum easempe_pad_shape { EASEMPE_PAD_RECT = 0, EASEMPE_PAD_ELLIPSE = 1, EASEMPE_PAD_ROUNDED = 2 };
+/* Pitch bend on a pad from the move since the touch-down (in pad radii, clamped to [-1, 1]) */
+enum easempe_pad_bend {
+    EASEMPE_PAD_BEND_OFF = 0, EASEMPE_PAD_BEND_RADIAL = 1, EASEMPE_PAD_BEND_VERTICAL = 2, EASEMPE_PAD_BEND_HORIZONTAL = 3
+};
+/* The Note On velocity on a pad: as easempe_settings.velocity_source, or from the distance */
+enum easempe_pad_velocity { EASEMPE_PAD_VELOCITY_TOUCH = 0, EASEMPE_PAD_VELOCITY_DISTANCE = 1 };
 
 /* ABI growth: the structs a caller passes in start with `size` (sizeof, as this header has it;
  * set by the *_init functions or the caller) and are refused with -EINVAL when it differs; the
@@ -107,6 +117,35 @@ typedef struct easempe_cell {
  * period_keys 1, period 1; an in-key row: the scale's degrees and period).
  * Python fills the window over [-columns - 2, 2 * columns + 2], so on-screen glides never need
  * the period rule. */
+/* A pad (ease_mpe.pads.Pad) in surface units: x 0..aspect from the left, y 0..1 from the top
+ * (aspect = the surface's width / height in pixels; a touch at grid (x, y) is at (x * aspect, y)).
+ * Its frame: dx = px - cx, dy = py - cy; lx = cos(angle) dx + sin(angle) dy,
+ * ly = -sin(angle) dx + cos(angle) dy. Inside: an ellipse (lx/rx)^2 + (ly/ry)^2 <= 1, a rectangle
+ * |lx| <= rx and |ly| <= ry, a rounded rectangle without its corners beyond `corner`. */
+typedef struct easempe_pad {
+    double cx, cy;              /* the centre */
+    double rx, ry;              /* the half axes in the pad's frame, > 0 */
+    double angle;               /* the frame's rotation, radians, clockwise on the screen */
+    double corner;              /* EASEMPE_PAD_ROUNDED: the corner radius, <= min(rx, ry) */
+    int32_t shape;              /* enum easempe_pad_shape */
+    int32_t note;               /* 0..127, EASEMPE_NONE: silent (a touch there plays nothing) */
+    int32_t reserved[2];
+} easempe_pad;
+
+/* The pads' expression (ease_mpe.settings: the pad_* settings; pads.py "Expression"): the
+ * distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root), c = min(1, d)^curve. */
+typedef struct easempe_pad_settings {
+    double aspect;              /* the surface's width / height, > 0 */
+    double curve;               /* > 0 */
+    double bend_range;          /* semitones per pad radius of a move */
+    int32_t velocity_mode;      /* enum easempe_pad_velocity */
+    int32_t velocity_centre, velocity_edge;  /* 1..127 */
+    int32_t timbre_centre, timbre_edge;      /* CC74 at d 0 and d >= 1, 0..127 */
+    int32_t angle_cc;           /* the angle's controller (0..127), EASEMPE_NONE: off */
+    int32_t bend_mode;          /* enum easempe_pad_bend */
+    int32_t reserved[9];
+} easempe_pad_settings;
+
 typedef struct easempe_table {
     uint32_t size;              /* sizeof(easempe_table) */
     int32_t columns;            /* 1..EASEMPE_MAX_COLUMNS */
@@ -118,6 +157,11 @@ typedef struct easempe_table {
     const easempe_cell *cells;  /* columns * rows, row-major, row 0 at the bottom */
     const double *row_notes;    /* rows * key_count */
     easempe_settings settings;
+    int32_t surface;            /* enum easempe_surface; the keygrid's fields are checked either way */
+    int32_t pad_count;          /* EASEMPE_SURFACE_PADS: 1..EASEMPE_MAX_PADS */
+    const easempe_pad *pads;    /* hit-tested in this order: the first pad containing the point */
+    easempe_pad_settings pad;
+    int32_t reserved[8];
 } easempe_table;
 
 /* ---- Coordinates --------------------------------------------------------------------------- */
@@ -205,7 +249,8 @@ typedef struct easempe_config {
 /* A touch as the UI draws it (ease_mpe.Instrument.touches_info()). */
 typedef struct easempe_touch_state {
     int32_t id;                 /* the tracking id (device) or the caller's id (easempe_touch) */
-    int32_t col, row;           /* the landing cell */
+    int32_t col, row;           /* the landing cell; pads: (the pad, 0) */
+    int32_t pad;                /* pads: the landing pad's index, else -1 */
     int32_t channel;            /* 0-based, EASEMPE_NONE when nothing is playable */
     int32_t note;               /* the Note On's note */
     int32_t velocity;
@@ -217,10 +262,12 @@ typedef struct easempe_touch_state {
     int32_t raw_pressure;       /* ABS_MT_PRESSURE, -1 unknown (stored, not used yet) */
     int32_t raw_major;          /* ABS_MT_TOUCH_MAJOR, -1 unknown */
     int32_t raw_minor;          /* ABS_MT_TOUCH_MINOR, -1 unknown */
-    int32_t reserved[4];
+    int32_t reserved[3];
     double pitch;               /* the float note sounding */
     double x, y;                /* the position, grid-normalised */
     double x0, y0;              /* the touch-down position */
+    double distance, distance0; /* pads: the distance from the pad centre now and at the strike */
+    double angle;               /* pads: the angle around the centre, radians, 0..2 pi */
     uint64_t down_time_us;
 } easempe_touch_state;
 
@@ -229,6 +276,7 @@ typedef struct easempe_state {
     int32_t enabled;
     int32_t playable;           /* 0: channel mode without a channel (no MIDI) */
     int32_t device_open;
+    int32_t device_input;       /* easempe_set_device_input */
     int32_t touch_count;
     easempe_touch_state touches[EASEMPE_MAX_TOUCHES];  /* in touch-down order */
 } easempe_state;

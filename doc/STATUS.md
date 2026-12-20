@@ -1,6 +1,31 @@
 # ease-mpe: status
 
-**Where to pick up (2026-12-20):**
+**Where to pick up (2026-12-21):**
+- **Drums and handpan** (branch `drums-handpan`, 2026-12-21): `--mode keygrid|drums|handpan`
+  (the MIDI mode is now `--midi-mode`), `pads.py`, `PadSurface.qml`, the settings bar's "Play";
+  the distance from the pad centre → CC74 (optionally velocity, an angle CC, a bend); handpan
+  scales (D Kurd, Celtic Minor, Integral, Hijaz, Pygmy, Amara, Equinox, Kurd 12, custom), the
+  zigzag, bottom notes, the slap shoulder; libeasempe **ABI 2** (soname `libeasempe.so.2`) with
+  the pads in C; the state version 2. Checked: C tests (also ASan/UBSan, warning_level 3), the
+  Python tests, byte parity for the pads (scripts, fuzz, the app headless and offscreen),
+  offscreen screenshots at 800×480 and 1280×800. **Not yet played on the Duet.**
+- **The fullscreen fix and the start helper** (same branch): `screenfit.py` (niri IPC
+  fullscreen, else window mapping or the Qt touch fallback), `ease-mpe-session`, the JACK
+  callback's scheduling in the stats and the status bar (doc/NATIVE.md "Fullscreen", "Starting
+  it from SSH").
+- **First Duet run (2026-12-20, ease-mpe 0.3.0 from packages, zynthian's niri session):**
+  - `--native-device auto --rotation 90` matched the touches under niri's output transform 90
+    (scale 1.5, logical 1280 × 800) once the window was fullscreen;
+  - niri left the window a 640 × 800 tile although the app asked for fullscreen (zynthian's
+    window rule opens other apps floating, and its workspace helper toggles fullscreen on new
+    windows, which can undo the app's own): the touches were mapped to the whole screen, the grid
+    to half of it, until `niri msg action fullscreen-window --id N`; now the app does that itself;
+  - started from SSH the process ended with the session unless started with `setsid`; and it got
+    no realtime priority (the SSH login has RLIMIT_RTPRIO 0, the kiosk session and the user's
+    systemd manager 95): JACK logged xruns "client = ease-mpe was not finished". The user was
+    added to `input` after the kiosk session started, so only the SSH login can read
+    `/dev/input` until the session restarts;
+  - JACK MIDI to AMYX Modal Synth and Surge XT works (`--jack --jack-connect`).
 - **Phase 1 (the MPE grid MVP) is done** (on main since 2026-12-20): the `ease_mpe` package
   (scaler, mapper, voices, MPE out, instrument, touch, ALSA, control socket), the QML play mode
   (KeyGrid filling the window, the settings bar, the MIDI monitor), the headless test path

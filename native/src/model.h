@@ -29,6 +29,10 @@ typedef struct model_table {
     easempe_settings s;
     easempe_cell *cells;
     double *row_notes;
+    int32_t surface;
+    int32_t pad_count;
+    easempe_pad *pads;
+    easempe_pad_settings pad;
 } model_table;
 
 typedef struct model_voice {
@@ -48,13 +52,15 @@ typedef struct model_voices {
 
 typedef struct model_sounding {
     int32_t key, chan, note;
-    int32_t bend, timbre, pressure;  /* channel mode: the held note's expression */
+    int32_t bend, timbre, pressure, extra;  /* channel mode: the held note's expression */
 } model_sounding;
 
 typedef struct model_touch {
     int32_t id, col, row, channel, note, velocity, bend, timbre, pressure, stolen, from_device;
     int32_t raw_pressure, raw_major, raw_minor;
+    int32_t pad;                /* pads: the landing pad, else -1; u0 / r0 are its frame's lx0 / ly0 */
     double u0, r0, x0, y0, x, y, pitch;
+    double distance0, distance, angle;
     uint64_t down_time_us;
 } model_touch;
 
@@ -65,7 +71,8 @@ typedef struct model {
     int out_kind;
     int32_t bend_range;
     model_voices voices;
-    int32_t last[16][3];        /* the expression sent per channel, -1 none */
+    int32_t last[16][4];        /* the expression sent per channel (bend, CC74, pressure, extra), -1 none */
+    int32_t extra_cc;           /* the pads' angle CC, -1 none */
     /* MPE: the notes on, in Note On order; channel mode: the held notes, latest last */
     model_sounding sounding[EASEMPE_MAX_TOUCHES];
     int32_t nsounding;
@@ -81,6 +88,19 @@ long model_round(double v);
 int32_t model_bend_value(double semitones, int32_t bend_range);
 double model_glide(const model_table *t, int32_t row, double v);
 double model_note_at(const model_table *t, int32_t row, int32_t key);
+
+/* Pads (ease_mpe/pads.py) */
+void pad_local(const easempe_pad *p, double px, double py, double *lx, double *ly);
+int pad_contains(const easempe_pad *p, double lx, double ly);
+/* The first pad containing grid position (x, y), -1 none; *lx / *ly in its frame. */
+int pad_hit(const model_table *t, double x, double y, double *lx, double *ly);
+double pad_distance(const easempe_pad *p, double lx, double ly);
+double pad_angle(const easempe_pad *p, double lx, double ly);
+int32_t pad_timbre(const easempe_pad_settings *s, double d);
+int32_t pad_velocity(const easempe_pad_settings *s, double d);
+int32_t pad_angle_value(double a);
+double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, double lx0, double ly0, double d0,
+                double lx, double ly, double d);
 
 void model_init(model *m, model_emit_fn emit, void *user);
 /* Swap the table: release_all on the old one, then fresh voices and expression memory. */

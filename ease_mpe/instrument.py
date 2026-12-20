@@ -43,12 +43,14 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
+from . import pads as pd
 from . import scaler as sc
 from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
 from .output import MidiOut, TapOut, as_output
-from .settings import IN_KEY, MODE_CHANNEL, Settings, VELOCITY_PRESSURE, VELOCITY_SIZE, Y_ABSOLUTE
+from .settings import (IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, Settings, VELOCITY_PRESSURE,
+                       VELOCITY_SIZE, Y_ABSOLUTE)
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
 
 MIDI_LOG = 64
@@ -99,6 +101,13 @@ class ActiveTouch:
     pressure: int = 0
     velocity: int = 0
     stolen: bool = False
+    pad: int = -1
+    """A pad surface: the landing pad's index (cell is (pad, 0)); u0 / r0 are then the
+    touch-down position in the pad's frame (lx0, ly0)."""
+    distance0: float = 0.0
+    distance: float = 0.0
+    angle: float = 0.0
+    extra: int | None = None
 
 
 class Instrument:
@@ -121,6 +130,8 @@ class Instrument:
         """The native engine (native.NativeEngine) while attached: it plays, this computes its
         table and shows its touches."""
         self._native_seq = -1
+        self.aspect = 1.0
+        """The playing surface's width / height in pixels (set_aspect): the pads' geometry."""
         self._output = as_output(output)
         self._tap = TapOut(self._output, self._sent)
         self._build()
@@ -133,9 +144,29 @@ class Instrument:
         scaler = sc.Scaler(sc.SCALES[s.scale], s.tonic, s.octave, s.row_offset, s.row_unit,
                            sc.STEPS if in_key else sc.SEMITONES)
         self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside)
+        self.pads = pd.build_surface(s, self.aspect)
+        """The pads (pads.PadSurface) on the drums and handpan surfaces, None on the keygrid."""
         self.midi = make_out(self._tap, s)
         if self.native is not None:
-            self.native.set_table(self.grid, s)
+            self.native.set_table(self.grid, s, self.pads)
+
+    def set_aspect(self, aspect: float) -> None:
+        """The surface's width / height in pixels (the bridge gives it when the surface's size
+        changes): the pads are laid out again (the held notes end) where the surface has pads
+        and it changed by more than 0.1 %."""
+        with self.lock:
+            if not aspect > 0 or abs(aspect - self.aspect) <= 1e-3 * self.aspect:
+                return
+            self.aspect = float(aspect)
+            if self.settings.surface == SURFACE_KEYGRID:
+                return
+            self.release_all()
+            self._build()
+            self._changed("cells")
+
+    @property
+    def surface(self) -> str:
+        return self.settings.surface
 
     def start(self) -> None:
         """The MPE zone configuration (at the start, after the zone changed, and for a synth
@@ -161,7 +192,7 @@ class Instrument:
             self.release_all()
             self.native = engine
             self._native_seq = -1
-            engine.set_table(self.grid, self.settings)
+            engine.set_table(self.grid, self.settings, self.pads)
             if send_config:
                 self.start()
             engine.sync()
@@ -334,6 +365,9 @@ class Instrument:
         if event.id in self.touches:
             # A down for a held id (a lost up): end the old one first
             self._up(TouchEvent(UP, event.id, event.x, event.y))
+        if self.pads is not None:
+            self._pad_down(event)
+            return
         hit = self.grid.hit(event.x, event.y)
         if hit is None or not hit.cell.playable:
             return
@@ -354,6 +388,45 @@ class Instrument:
             self.touches[stolen].stolen = True
         self.touches[event.id] = ActiveTouch(event.id, cell, channel, note, u0, r0, event.x, event.y,
                                              event.x, event.y, pitch, bend, timbre, 0, velocity)
+        self._changed("touches")
+
+    def _pad_down(self, event: TouchEvent) -> None:
+        """A strike on a pad (pads.py "Expression"; model.c pad_down)."""
+        hit = self.pads.hit(event.x, event.y)
+        if hit is None or hit[0].note is None:
+            return
+        s = self.settings
+        pad, lx, ly = hit
+        d = pd.distance(pad, lx, ly)
+        a = pd.angle(pad, lx, ly)
+        timbre = pd.timbre(s, d)
+        extra = pd.angle_value(a) if s.pad_angle_cc is not None else None
+        note = pad.note
+        bend = bend_value(0.0, self.midi.bend_range)
+        velocity = pd.distance_velocity(s, d) if s.pad_velocity == PAD_VELOCITY_DISTANCE else self._velocity(event)
+        if self.velocity_curve is not None:
+            velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
+        channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, 0, extra)
+        if stolen is not None and stolen in self.touches:
+            self.touches[stolen].stolen = True
+        self.touches[event.id] = ActiveTouch(event.id, Cell(pad.index, 0, float(note), pad.role), channel, note, lx,
+                                             ly, event.x, event.y, event.x, event.y, float(note), bend, timbre, 0,
+                                             velocity, pad=pad.index, distance0=d, distance=d, angle=a, extra=extra)
+        self._changed("touches")
+
+    def _pad_move(self, t: ActiveTouch, event: TouchEvent) -> None:
+        s = self.settings
+        pad = self.pads.pads[t.pad]
+        lx, ly = self.pads.local(pad, event.x, event.y)
+        d = pd.distance(pad, lx, ly)
+        t.distance = d
+        t.angle = pd.angle(pad, lx, ly)
+        t.timbre = pd.timbre(s, d)
+        semitones = pd.bend_semitones(s, pad, t.u0, t.r0, t.distance0, lx, ly, d)
+        t.pitch = t.note + semitones
+        t.bend = bend_value(semitones, self.midi.bend_range)
+        t.extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
+        self.midi.update(t.id, t.bend, t.timbre, None, t.extra)
         self._changed("touches")
 
     def _velocity(self, event: TouchEvent) -> int:
@@ -385,6 +458,9 @@ class Instrument:
         t.x, t.y = event.x, event.y
         if t.stolen:
             self._changed("touches")
+            return
+        if t.pad >= 0:
+            self._pad_move(t, event)
             return
         t.pitch = self._pitch(t.cell, t.u0, self.grid.column_position(event.x))
         t.bend = bend_value(t.pitch - t.note, self.midi.bend_range)
@@ -443,6 +519,13 @@ class Instrument:
             else:
                 touches = [((t.cell.col, t.cell.row), t.pitch) for t in self.touches.values() if not t.stolen]
             pitches = [p for _, p in touches]
+            if self.pads is not None:
+                for pad in self.pads.pads:
+                    if pad.note is not None and any(abs(pad.note - p) <= LIT_TOLERANCE for p in pitches):
+                        result[(pad.index, 0)] = "sounding"
+                for cell, _ in touches:
+                    result[cell] = "held"
+                return result
             if pitches:
                 for cell in self.grid.cells:
                     if cell.visible and any(abs(cell.note - p) <= LIT_TOLERANCE for p in pitches):
@@ -457,7 +540,8 @@ class Instrument:
                 "bend_semitones": round(bend_semitones(t.bend, self.midi.bend_range), 3),
                 "timbre": t.timbre, "pressure": t.pressure, "velocity": t.velocity,
                 "x": round(t.x, 4), "y": round(t.y, 4), "x0": round(t.x0, 4),
-                "y0": round(t.y0, 4), "stolen": t.stolen}
+                "y0": round(t.y0, 4), "stolen": t.stolen, "pad": t.pad, "distance": round(t.distance, 4),
+                "distance0": round(t.distance0, 4), "angle": round(t.angle, 4)}
 
     def touches_info(self) -> list[dict]:
         with self.lock:
@@ -473,7 +557,9 @@ class Instrument:
                 "bend_semitones": round(bend_semitones(t["bend"], self.midi.bend_range), 3),
                 "timbre": t["timbre"], "pressure": t["pressure"], "velocity": t["velocity"],
                 "x": round(t["x"], 4), "y": round(t["y"], 4), "x0": round(t["x0"], 4),
-                "y0": round(t["y0"], 4), "stolen": bool(t["stolen"])}
+                "y0": round(t["y0"], 4), "stolen": bool(t["stolen"]), "pad": t["pad"],
+                "distance": round(t["distance"], 4), "distance0": round(t["distance0"], 4),
+                "angle": round(t["angle"], 4)}
 
     def zone(self) -> dict:
         """The MIDI channels in use (0-based): mode "mpe" with master and members, or "channel"
@@ -491,6 +577,12 @@ class Instrument:
                 self.poll()
             lit = self.lit()
             marks = {"held": "*", "sounding": "+"}
+            if self.pads is not None:
+                cells = [[f"{p.label or p.kind}:{p.info()['name'] or '-'}:{p.role}"
+                          + marks.get(lit.get((p.index, 0), ""), "") for p in self.pads.pads]]
+                return {"settings": self.settings.as_dict(), "zone": self.midi.zone(), "surface": self.surface,
+                        "aspect": self.aspect, "cells": cells, "touches": self.touches_info(),
+                        "midi": [f"{h}  {d}" for h, d in self.midi_log]}
             rows = []
             for row in reversed(range(self.grid.rows)):
                 line = []
@@ -500,7 +592,7 @@ class Instrument:
                     line.append(text + marks.get(lit.get((col, row), ""), ""))
                 rows.append(line)
             return {"settings": self.settings.as_dict(),
-                    "zone": self.midi.zone(),
+                    "zone": self.midi.zone(), "surface": self.surface,
                     "cells": rows,
                     "touches": self.touches_info(),
                     "midi": [f"{h}  {d}" for h, d in self.midi_log]}

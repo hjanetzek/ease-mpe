@@ -18,6 +18,7 @@ The idea is EigenD's scaler (``piw_scaler.cpp``, GPL-3; the formula is ported, n
 """
 
 import math
+import re
 from dataclasses import dataclass
 
 STEPS = "steps"
@@ -117,6 +118,19 @@ def note_name(note: float) -> str:
     cents = round((note - nearest) * 100)
     name = f"{NOTE_NAMES[nearest % 12]}{nearest // 12 - 1}"
     return name if cents == 0 else f"{name}{cents:+d}"
+
+
+def parse_note_name(text: str) -> int:
+    """A MIDI note of a name as note_name gives it (C4 = 60): "D3", "Bb3", "C#4", "c-1"; or a
+    number."""
+    text = str(text).strip()
+    if text.lstrip("-").isdigit():
+        return int(text)
+    m = re.match(r"^([A-Ga-g])([#b]?)(-?\d+)$", text)
+    if not m:
+        raise ScaleError(f"note {text!r}: a name such as D3, Bb3, C#4 (C4 = 60) or a number")
+    pc = NOTE_NAMES.index(m.group(1).upper()) + {"#": 1, "b": -1, "": 0}[m.group(2)]
+    return 12 * (int(m.group(3)) + 1) + pc
 
 
 @dataclass

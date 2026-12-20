@@ -125,6 +125,40 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+    def pad_point(self, index: int, fx=0.5, fy=0.5) -> QPoint:
+        pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+        x, y = self.instrument.pads.point(index, fx, fy)
+        local = pads.mapToScene(pads.boundingRect().topLeft())
+        return QPoint(round(local.x() + x * pads.width()), round(local.y() + y * pads.height()))
+
+    def test_pads(self):
+        """Switching to the drums and the handpan: the pads take the surface's aspect, touches
+        on them play, the pads light."""
+        self.assertTrue(self.bridge.set("surface", "drums"))
+        QTest.qWait(60)
+        pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+        self.assertTrue(pads.isVisible())
+        self.assertFalse(self.grid.isVisible())
+        self.assertAlmostEqual(self.instrument.aspect, pads.width() / pads.height(), places=3)
+        self.assertEqual(len(self.bridge.pads), 16)
+        device = QTest.createTouchDevice()
+        QTest.touchEvent(self.window, device).press(0, self.pad_point(5)).commit()
+        QTest.qWait(40)
+        self.assertEqual(self.notes_on(), [(1, 41)])
+        self.assertEqual(self.bridge.padLit(5), "held")
+        self.assertLess(self.instrument.touches[0].distance, 0.05)
+        QTest.touchEvent(self.window, device).release(0, self.pad_point(5)).commit()
+        QTest.qWait(20)
+        self.assertTrue(self.bridge.set("surface", "handpan"))
+        QTest.qWait(60)
+        self.assertTrue(self.bridge.pan)
+        self.sent.clear()
+        QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(0))
+        QTest.qWait(20)
+        self.assertEqual(self.notes_on(), [(1, 50)])  # the ding, D3
+        QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(0))
+
+
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class ScreenshotRunTest(unittest.TestCase):
     def test_scripted_run(self):

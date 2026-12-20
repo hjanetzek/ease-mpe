@@ -180,10 +180,28 @@ class StateTest(unittest.TestCase):
         inst = Instrument(RecordingOut(), Settings().updated(scale="dorian", tonic="D", exclude_channels=[9],
                                                              mode="channel", channel=5))
         state = json.loads(json.dumps(inst.to_dict()))
-        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 1))
+        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 2))
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)
+
+    def test_surfaces_round_trip(self):
+        inst = Instrument(RecordingOut(), Settings().updated(
+            surface="handpan", handpan_scale="F Pygmy", handpan_transpose=-2, handpan_slap="D#2",
+            pad_velocity="distance", pad_angle_cc=75, pad_bend="radial", drum_notes="36 38 C#2", drum_rows=2))
+        state = json.loads(json.dumps(inst.to_dict()))
+        other = Instrument(RecordingOut())
+        other.from_dict(state)
+        self.assertEqual(other.settings, inst.settings)
+        self.assertEqual(other.settings.drum_notes, (36, 38, 37))
+        self.assertEqual(other.settings.handpan_slap, 39)
+
+    def test_version_1_state(self):
+        """A state of version 1 (before the surfaces): its keys apply, the surfaces get their defaults."""
+        inst = Instrument(RecordingOut(), Settings().updated(surface="drums", drum_columns=8))
+        inst.from_dict({"format": STATE_FORMAT, "version": 1, "settings": {"scale": "minor", "octave": 2}})
+        self.assertEqual((inst.settings.scale, inst.settings.octave), ("minor", 2))
+        self.assertEqual((inst.settings.surface, inst.settings.drum_columns), ("keygrid", 4))
 
     def test_unknown_and_missing_keys(self):
         inst = Instrument(RecordingOut(), Settings(octave=5))

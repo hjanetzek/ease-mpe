@@ -29,6 +29,16 @@ QtObject {
     property color markerStolen: "#808080"
     property color bendUp: "#f28c4e"
     property color bendDown: "#4ec2f2"
+    // Pads: a drum pad and its edge, the handpan's pan (light top, dark bottom, the rim), its
+    // fields (the ding's pitch class, the others), the strike ripple
+    property color pad: "#3a3d47"
+    property color padEdge: "#5a5e6b"
+    property color panLight: "#2b2d33"
+    property color panDark: "#0f1013"
+    property color panRim: "#5b4a33"
+    property color panTonic: "#3c5f9e"
+    property color panField: "#43464f"
+    property color ripple: "#f2c14e"
     // The bars around the grid (settings, status)
     property color bar: "#1b1c20"
 

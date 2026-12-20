@@ -70,7 +70,8 @@ feedback: light roles (scale, playing, echo from MIDI in) → mixer → QML cell
    - MPE out: zone config, X bend with glide and snap, Y slide, release.
    - Scale feedback and highlighting of played cells.
    - A headless test path (offscreen, scripted touches, a state dump, like the DBM simulators).
-2. **Elements and layouts:** keyboard, drum pads, faders and XY elements; several layouts; the edit
+2. **Elements and layouts:** keyboard, drum pads (done: `--mode drums`, also a handpan),
+   faders and XY elements; several layouts; the edit
    mode; echo of incoming notes; Scala `.scl` scales.
 3. **Touch controllers for DBM:** the Push 3 and JAM as touch versions, with the pads maximized while
    playing and MPE pads on the Push 3.

@@ -36,14 +36,14 @@ thread and runs the playing model in C on a table computed by Python, sending MI
 MIDI port (`ease-mpe:mpe_out`, frame-stamped) or back to Python's output. Design, API, the JACK
 names, permissions and the zynthian integration: [doc/NATIVE.md](doc/NATIVE.md).
 
-    meson setup native/build native && ninja -C native/build    # libeasempe.so.1
+    meson setup native/build native && ninja -C native/build    # libeasempe.so.2
     meson test -C native/build                                   # the C tests
     meson install -C native/build                                # lib, easempe.h, easempe.pc
 
 It needs libc, pthreads and libjack (pkg-config `jack`; Arch: `jack2` or `pipewire-jack`;
 Alpine / Nura: `jack-dev` or `pipewire-jack`; Debian: `libjack-jackd2-dev`); `-Djack=disabled`
 builds it without JACK. Python finds it through `EASE_MPE_LIBRARY`, next to the package, in
-`native/build/` of the checkout, or installed (`libeasempe.so.1`); without it everything runs in
+`native/build/` of the checkout, or installed (`libeasempe.so.2`); without it everything runs in
 Python as before.
 
     ./run.sh --native                              # the C model, MIDI through ALSA as usual
@@ -75,7 +75,38 @@ line from its touch-down point, a bar for the bend and the bend and CC74 values.
   `--velocity-in-min/max`; doc/NATIVE.md). There is no aftertouch yet (most touch panels have no
   usable pressure, see the research).
 
-The bar at the top holds the settings: scale, tonic, layout (chromatic, or in-key: a column per
+### Drums and handpan
+
+`--mode` (or "Play" in the settings bar) chooses what is played: `keygrid` (above), `drums` or
+`handpan`. On both pad surfaces **the distance from the pad centre** is the expression: 0 at
+the centre, 1 at the edge (normalised to an ellipse on oblong pads). It sends CC74 (centre 0,
+edge 127; `--pad-timbre-centre/-edge` swap or narrow it, `--pad-curve` bends it: distance **
+curve), on the strike and as the finger moves on (per note in MPE mode). Options:
+`--pad-velocity distance` (centre loud, edge soft: `--pad-velocity-centre 127`,
+`--pad-velocity-edge 40`), `--pad-angle-cc CC` (the angle around the centre, a turn = 0..127),
+`--pad-bend radial|vertical|horizontal` with `--pad-bend-range` semitones per pad radius moved
+(default off: no bend on pads). A strike sends a ripple from the finger as wide as its distance;
+a dashed ellipse around the pad centre shows the distance while the finger stays.
+
+- **drums**: a grid of pads, `--drum-columns 4 --drum-rows 4`, `--drum-gap 0.08`,
+  `--drum-shape rounded|round|square`; the notes from `--drum-base 36` (GM: Kick, Side Stick,
+  Snare, Clap, ...) to the right and upwards, or `--drum-notes "36 38 42 46"`. Pads show the GM
+  name and the note.
+- **handpan**: a dark pan with the ding in the middle and the tone fields around it in the
+  handpan's zigzag (the scale goes up alternating left and right from the bottom, the field
+  nearest you is the lowest), lower notes bigger. `--handpan-scale "D Kurd"` (also "D Celtic
+  Minor", "D Integral", "D Hijaz", "F Pygmy", "D Amara", "F Equinox", "D Kurd 12" with three
+  bottom notes) or your own: `--handpan-scale "D3 | A3 Bb3 C4 D4 E4 F4 G4 A4 | F3 G3"` (the ding
+  | 3..12 ring notes from low to high | up to 8 bottom notes, drawn beside the pan where there is
+  room, else as an outer ring). `--handpan-transpose N`. `--handpan-slap 39`: the shoulder (the
+  pan outside the fields) plays that note (default: silent). The circle keeps its shape in any
+  window.
+
+The scripted touches take `cell=C,R` as the drum pad in column C, row R (0, 0 at the bottom
+left), and on the handpan `cell=I,0` as field I (0 the ding, then the ring from the lowest),
+fx/fy inside the pad's box.
+
+The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,
 out-of-scale cells shown or hidden, snap. On narrow windows its controls wrap into more rows; on
 small ones (480×320) it lies over the grid while open. Key **S** (or the gear) folds it, **F2** shows the MIDI monitor,
@@ -110,7 +141,7 @@ The channels (1-based on the command line):
 - `--zone upper` (master 16, members below it), `--master CH` (or `none`: no master channel,
   nothing sent on one), `--members N`, `--member-channels 2-9,11` (explicit),
   `--exclude-channels 16` (never a member);
-- `--mode channel --channel CH` (`none`: nothing playable, no MIDI): for synths without MPE, plain notes on one channel; the most
+- `--midi-mode channel --channel CH` (`none`: nothing playable, no MIDI): for synths without MPE, plain notes on one channel; the most
   recently touched note's bend, CC74 and pressure go out channel-wide (±`--channel-bend-range`,
   default 2), and when it ends the previous held note's;
 - `--no-config`: no MCM / bend range RPNs (the synth is configured otherwise).

@@ -37,6 +37,7 @@ window drives.
 | Module | What |
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
+| `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the expression (distance, angle, CC74, velocity, bend) |
 | `mapper.py` | `Keygrid`: cells with physical and musical coordinates, notes, roles, shown/hidden out-of-scale cells; `hit(x, y)` → cell and position in the cell (fx from the left, fy from the bottom) |
 | `voices.py` | `VoiceAllocator`: over a given list of member channels; free channels by least recent release (never used first, in order); steals the oldest note |
 | `mpe_out.py` | the output modes: `MpeOut` (RPN 6 (MCM) then RPN 0 on members (±48) and master (±2), each closed with the null RPN, if `send_config`; note on = bend, CC74, pressure, Note On; updates without repeats) and `ChannelOut` (one channel, the latest held touch's expression channel-wide, back to the previous one or the rest values); `bend_value` |
@@ -56,7 +57,7 @@ window drives.
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
 | `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
 | `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `tests/` |
-| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, EaseTheme; TopBar, StatusBar, MidiMonitor (the standalone chrome) |
+| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), EaseTheme; TopBar, StatusBar, MidiMonitor (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
 `qt_bridge.py`, StatusBar and MidiMonitor are adapted from drivenbymoss-rust
@@ -98,6 +99,37 @@ channel mode, where a glide further than that is clamped.
 
 **Velocity** is fixed (`Instrument.velocity_curve` is the hook); channel pressure is 0 before the
 Note On and never sent otherwise (phase 4 brings Z where a panel has it).
+
+## Pads (drums, handpan)
+
+`Settings.surface` chooses what the touches play: the keygrid, or a `pads.PadSurface` the
+instrument builds (`Instrument.pads`) for "drums" or "handpan". Pads live in surface units (x
+`0..aspect`, y `0..1`), so the handpan stays round: the bridge gives the instrument the
+surface's aspect (`set_aspect`, from `setGridGeometry`), which lays the pads out again (held
+notes end) when it changes.
+
+A touch lands on the first pad that contains it (rect, ellipse or rounded rect; rotated
+ellipses for the handpan's fields, the long axis radial) and plays that pad's note with the
+expression of its position in the pad's frame (pads.py "Expression"): the distance d from the
+centre, normalised to the half axes, gives CC74 (centre 0, edge 127 by default, `pad_curve`),
+optionally the velocity (centre loud), the angle an extra CC; the move after the strike updates
+CC74 (and the angle CC) on the note's channel; a pitch bend only if `pad_bend` is set (from the
+move since the touch-down: radial, vertical, horizontal). The outputs carry the extra CC as a
+fourth expression value (`mpe_out._Expression`: before the Note On, repeats left out, no rest
+value; channel-wide in channel mode).
+
+The handpan: the ding (a circle of a quarter of the pan's radius) in the middle, the ring of
+3..12 tone fields at 0.62 of the radius in the zigzag (`pads.zigzag`: the lowest nearest the
+player, then alternating left / right upwards; sizes shrink by up to 22 % towards the high
+notes), bottom notes beside the pan when the window is wide enough (else an outer ring), and
+with `handpan_slap` the shoulder: a last pad covering the whole pan, so it only gets what the
+fields don't. Scales (`pads.HANDPAN_SCALES`) are "ding | ring | bottom" note lists, parsed with
+the scaler's note names (`scaler.parse_note_name`); roles colour the ding's pitch class like a
+tonic.
+
+`PadSurface.qml` draws them: the pan (a disc with a rim that lights for the slap), the fields
+as dimples (a radial gradient in a Shape ellipse) or rounded rectangles, labels upright,
+markers with the distance ellipse and a ripple per strike.
 
 ## Touch input
 

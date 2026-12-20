@@ -33,7 +33,9 @@ from collections import deque
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from .scaler import NOTE_NAMES, SCALES
-from .settings import LAYOUTS, MODE_CHANNEL, MODES, SettingsError, Y_MODES
+from .pads import HANDPAN_SCALES
+from .settings import (DRUM_SHAPES, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, SettingsError,
+                       Y_MODES)
 from .touch import TouchSource
 
 LOG_LINES = 400
@@ -78,6 +80,9 @@ class EaseBridge(QObject):
         self._dirty_lock = threading.Lock()
         self._cells: list[dict] = []
         self._lit: list[str] = []
+        self._pads: list[dict] = []
+        self._pan: dict = {}
+        self._pad_lit: list[str] = []
         self._touches: list[dict] = []
         self._log: deque[str] = deque(maxlen=LOG_LINES)
         self._log_dirty = False
@@ -123,11 +128,19 @@ class EaseBridge(QObject):
     def _rebuild_cells(self) -> None:
         self._cells = [{"col": c.col, "row": c.row, "name": c.name, "role": c.role, "visible": c.visible,
                         "note": c.note} for c in self.instrument.grid.cells]
+        pads = self.instrument.pads
+        self._pads = [p.info() for p in pads.pads] if pads is not None else []
+        self._pan = {"cx": pads.pan[0], "cy": pads.pan[1], "r": pads.pan[2]} if pads is not None and pads.pan else {}
         self._layout_revision += 1
 
     def _update_lit(self) -> None:
         lit = self.instrument.lit()
-        self._lit = [lit.get((c["col"], c["row"]), "") for c in self._cells]
+        if self._pads:
+            self._pad_lit = [lit.get((p["index"], 0), "") for p in self._pads]
+            self._lit = []
+        else:
+            self._pad_lit = []
+            self._lit = [lit.get((c["col"], c["row"]), "") for c in self._cells]
         self._touches = self.instrument.touches_info()
 
     def _tick(self) -> None:
@@ -191,6 +204,28 @@ class EaseBridge(QObject):
     def cellLit(self, index):
         return self._lit[index] if 0 <= index < len(self._lit) else ""
 
+    # Pads (PadSurface.qml)
+
+    @Property(str, notify=layoutChanged)
+    def surface(self):
+        """"keygrid", "drums" or "handpan"."""
+        return self.instrument.settings.surface
+
+    @Property("QVariantList", notify=layoutChanged)
+    def pads(self):
+        """The pads (pads.Pad.info(): index, note, cx, cy, rx, ry, angle, shape, corner, kind,
+        label, name, role, drawn) in surface units: pixels = units * the surface's height."""
+        return self._pads
+
+    @Property("QVariantMap", notify=layoutChanged)
+    def pan(self):
+        """The handpan's disc (cx, cy, r in surface units), empty for the drums."""
+        return self._pan
+
+    @Slot(int, result=str)
+    def padLit(self, index):
+        return self._pad_lit[index] if 0 <= index < len(self._pad_lit) else ""
+
     # Touches (from KeyGrid.qml)
 
     @Slot(int, float, float)
@@ -250,8 +285,11 @@ class EaseBridge(QObject):
 
     @Slot(float, float, float, float, float, float)
     def setGridGeometry(self, x, y, width, height, screen_width, screen_height):
-        """The grid's rect on the screen (fullscreen: in the window), for the native transform."""
+        """The grid's rect on the screen (fullscreen: in the window), for the native transform; its
+        aspect lays out the pads."""
         self._geometry = (x, y, width, height, screen_width, screen_height)
+        if width > 0 and height > 0:
+            self.instrument.set_aspect(width / height)
         self._push_transform()
 
     def _push_transform(self) -> None:
@@ -293,6 +331,26 @@ class EaseBridge(QObject):
     @Property("QStringList", constant=True)
     def modeNames(self):
         return list(MODES)
+
+    @Property("QStringList", constant=True)
+    def surfaceNames(self):
+        return list(SURFACES)
+
+    @Property("QStringList", constant=True)
+    def handpanScales(self):
+        return list(HANDPAN_SCALES)
+
+    @Property("QStringList", constant=True)
+    def drumShapes(self):
+        return list(DRUM_SHAPES)
+
+    @Property("QStringList", constant=True)
+    def padBendNames(self):
+        return list(PAD_BENDS)
+
+    @Property("QStringList", constant=True)
+    def padVelocityNames(self):
+        return list(PAD_VELOCITIES)
 
 
     @Property("QVariantMap", notify=settingsChanged)

@@ -6,14 +6,16 @@ project('easempe', 'c',
   version: '0.3.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.60',
-  default_options: ['c_std=gnu11', 'warning_level=2', 'buildtype=debugoptimized'])
+  default_options: ['c_std=gnu11', 'warning_level=3', 'buildtype=debugoptimized'])
 
 cc = meson.get_compiler('c')
 threads = dependency('threads')
 libm = cc.find_library('m', required: false)
 jack = dependency('jack', required: get_option('jack'))
 
-cargs = ['-DEASEMPE_VERSION_STRING="@0@"'.format(meson.project_version())]
+# -ffp-contract=off: no fused multiply-add (aarch64 contracts a * b + c by default), so the
+# model's floating point matches Python's bit for bit (the parity tests)
+cargs = ['-DEASEMPE_VERSION_STRING="@0@"'.format(meson.project_version()), '-ffp-contract=off']
 if jack.found()
   cargs += '-DEASEMPE_HAVE_JACK=1'
 endif
@@ -27,8 +29,8 @@ lib = library('easempe', sources,
   c_args: cargs,
   dependencies: deps,
   gnu_symbol_visibility: 'hidden',
-  version: '1.0.0',
-  soversion: '1',
+  version: '2.0.0',
+  soversion: '2',
   install: true)
 
 install_headers('include/easempe.h')

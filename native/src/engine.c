@@ -116,6 +116,7 @@ size_t easempe_sizeof(const char *name)
 {
     static const struct { const char *name; size_t size; } sizes[] = {
         {"settings", sizeof(easempe_settings)}, {"cell", sizeof(easempe_cell)},
+        {"pad", sizeof(easempe_pad)}, {"pad_settings", sizeof(easempe_pad_settings)},
         {"table", sizeof(easempe_table)}, {"transform", sizeof(easempe_transform)},
         {"device_info", sizeof(easempe_device_info)}, {"device_entry", sizeof(easempe_device_entry)},
         {"input_event", sizeof(easempe_input_event)}, {"config", sizeof(easempe_config)},
@@ -147,11 +148,16 @@ static void publish(easempe *e)
     st->enabled = e->enabled;
     st->playable = model_playable(&e->m);
     st->device_open = e->fd >= 0;
+    st->device_input = e->device_input;
     st->touch_count = e->m.ntouches;
     for (int i = 0; i < e->m.ntouches; i++) {
         const model_touch *t = &e->m.touches[i];
         easempe_touch_state *o = &st->touches[i];
         o->id = t->id;
+        o->pad = t->pad;
+        o->distance = t->distance;
+        o->distance0 = t->distance0;
+        o->angle = t->angle;
         o->col = t->col;
         o->row = t->row;
         o->channel = t->channel;

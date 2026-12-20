@@ -14,7 +14,7 @@ The library is looked for, in this order:
 1. ``EASE_MPE_LIBRARY`` (a path);
 2. next to the package (``ease_mpe/libeasempe.so*``);
 3. the development build of the source tree (``native/build/libeasempe.so``);
-4. the system's (``ctypes.util.find_library("easempe")``, then ``libeasempe.so.1``).
+4. the system's (``ctypes.util.find_library("easempe")``, then ``libeasempe.so.2``).
 """
 
 import ctypes
@@ -23,9 +23,10 @@ import glob
 import os
 import threading
 
-from .settings import MODE_CHANNEL, VELOCITY_PRESSURE, VELOCITY_SIZE, Y_ABSOLUTE
+from .settings import (MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, VELOCITY_PRESSURE, VELOCITY_SIZE,
+                       Y_ABSOLUTE)
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 NONE = -1
 MAX_TOUCHES = 32
 DOWN, MOVE, UP, CANCEL = 0, 1, 2, 3
@@ -56,11 +57,25 @@ class Cell(ctypes.Structure):
     _fields_ = [("note", ctypes.c_double), ("playable", ctypes.c_int32), ("reserved", ctypes.c_int32)]
 
 
+class Pad(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in ("cx", "cy", "rx", "ry", "angle", "corner")] + \
+        [("shape", ctypes.c_int32), ("note", ctypes.c_int32), ("reserved", ctypes.c_int32 * 2)]
+
+
+class PadSettings(ctypes.Structure):
+    _fields_ = [("aspect", ctypes.c_double), ("curve", ctypes.c_double), ("bend_range", ctypes.c_double)] + \
+        [(name, ctypes.c_int32) for name in ("velocity_mode", "velocity_centre", "velocity_edge", "timbre_centre",
+                                             "timbre_edge", "angle_cc", "bend_mode")] + \
+        [("reserved", ctypes.c_int32 * 9)]
+
+
 class Table(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("columns", ctypes.c_int32), ("rows", ctypes.c_int32),
                 ("key_min", ctypes.c_int32), ("key_count", ctypes.c_int32), ("period_keys", ctypes.c_int32),
                 ("period", ctypes.c_double), ("cells", ctypes.POINTER(Cell)),
-                ("row_notes", ctypes.POINTER(ctypes.c_double)), ("settings", Settings)]
+                ("row_notes", ctypes.POINTER(ctypes.c_double)), ("settings", Settings),
+                ("surface", ctypes.c_int32), ("pad_count", ctypes.c_int32), ("pads", ctypes.POINTER(Pad)),
+                ("pad", PadSettings), ("reserved", ctypes.c_int32 * 8)]
 
 
 class Transform(ctypes.Structure):
@@ -102,14 +117,15 @@ class Config(ctypes.Structure):
 
 class TouchState(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int32) for name in (
-        "id", "col", "row", "channel", "note", "velocity", "bend", "timbre", "pressure", "stolen", "from_device",
-        "raw_pressure", "raw_major", "raw_minor")] + [("reserved", ctypes.c_int32 * 4)] + \
-        [(name, ctypes.c_double) for name in ("pitch", "x", "y", "x0", "y0")] + [("down_time_us", ctypes.c_uint64)]
+        "id", "col", "row", "pad", "channel", "note", "velocity", "bend", "timbre", "pressure", "stolen",
+        "from_device", "raw_pressure", "raw_major", "raw_minor")] + [("reserved", ctypes.c_int32 * 3)] + \
+        [(name, ctypes.c_double) for name in ("pitch", "x", "y", "x0", "y0", "distance", "distance0", "angle")] + \
+        [("down_time_us", ctypes.c_uint64)]
 
 
 class State(ctypes.Structure):
     _fields_ = [("seq", ctypes.c_uint64), ("enabled", ctypes.c_int32), ("playable", ctypes.c_int32),
-                ("device_open", ctypes.c_int32), ("touch_count", ctypes.c_int32),
+                ("device_open", ctypes.c_int32), ("device_input", ctypes.c_int32), ("touch_count", ctypes.c_int32),
                 ("touches", TouchState * MAX_TOUCHES)]
 
 
@@ -127,7 +143,7 @@ class MidiMessage(ctypes.Structure):
     _fields_ = [("time_us", ctypes.c_uint64), ("len", ctypes.c_uint32), ("data", ctypes.c_uint8 * 4)]
 
 
-STRUCTS = {"settings": Settings, "cell": Cell, "table": Table, "transform": Transform,
+STRUCTS = {"settings": Settings, "cell": Cell, "pad": Pad, "pad_settings": PadSettings, "table": Table, "transform": Transform,
            "device_info": DeviceInfo, "device_entry": DeviceEntry, "input_event": InputEvent, "config": Config,
            "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage}
 
@@ -151,7 +167,7 @@ def candidates() -> list[str]:
     found = ctypes.util.find_library("easempe")
     if found:
         result.append(found)
-    result.append("libeasempe.so.1")
+    result.append("libeasempe.so.2")
     return result
 
 
@@ -250,9 +266,10 @@ def _check(result: int, what: str) -> int:
 
 # ---- The table from the Python model -----------------------------------------------------
 
-def build_table(grid, settings) -> tuple[Table, tuple]:
-    """The C table of a ``mapper.Keygrid`` and its ``Settings``: (the struct, the arrays it points
-    to, to be kept alive while it is used)."""
+def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
+    """The C table of a ``mapper.Keygrid``, its ``Settings`` and the pads (``pads.PadSurface``,
+    None on the keygrid): (the struct, the arrays it points to, to be kept alive while it is
+    used)."""
     from . import scaler as sc
     columns, rows = grid.columns, grid.rows
     cells = (Cell * (columns * rows))()
@@ -299,7 +316,29 @@ def build_table(grid, settings) -> tuple[Table, tuple]:
     s.in_tune = settings.in_tune
     s.y_mode = 1 if settings.y_mode == Y_ABSOLUTE else 0
     s.y_drag_range = settings.y_drag_range
-    return t, (cells, notes)
+    t.surface = 0
+    pad_array = None
+    if pads is not None and settings.surface != SURFACE_KEYGRID:
+        from .pads import BEND_MODES
+        pad_array = (Pad * len(pads.pads))()
+        for i, p in enumerate(pads.pads):
+            c = pad_array[i]
+            c.cx, c.cy, c.rx, c.ry, c.angle, c.corner = p.cx, p.cy, p.rx, p.ry, p.angle, p.corner
+            c.shape = p.shape
+            c.note = NONE if p.note is None else p.note
+        t.surface = 1
+        t.pad_count = len(pads.pads)
+        t.pads = pad_array
+        ps = t.pad
+        ps.aspect = pads.aspect
+        ps.curve = settings.pad_curve
+        ps.bend_range = settings.pad_bend_range
+        ps.velocity_mode = 1 if settings.pad_velocity == PAD_VELOCITY_DISTANCE else 0
+        ps.velocity_centre, ps.velocity_edge = settings.pad_velocity_centre, settings.pad_velocity_edge
+        ps.timbre_centre, ps.timbre_edge = settings.pad_timbre_centre, settings.pad_timbre_edge
+        ps.angle_cc = NONE if settings.pad_angle_cc is None else settings.pad_angle_cc
+        ps.bend_mode = BEND_MODES[settings.pad_bend]
+    return t, (cells, notes, pad_array)
 
 
 def make_transform(rotation: int = 0, flip_x: bool = False, flip_y: bool = False, matrix=None,
@@ -445,8 +484,8 @@ class NativeEngine:
         except Exception:  # noqa: BLE001 - interpreter shutdown
             pass
 
-    def set_table(self, grid, settings) -> None:
-        table, keep = build_table(grid, settings)
+    def set_table(self, grid, settings, pads=None) -> None:
+        table, keep = build_table(grid, settings, pads)
         _check(self._lib.easempe_set_table(self.handle, ctypes.byref(table)), "set_table")
 
     def set_transform(self, transform: Transform | None = None, **kwargs) -> None:
@@ -506,7 +545,8 @@ class NativeEngine:
                 t = st.touches[i]
                 touches.append({name: getattr(t, name) for name, _ in TouchState._fields_ if name != "reserved"})
             return {"seq": st.seq, "enabled": bool(st.enabled), "playable": bool(st.playable),
-                    "device_open": bool(st.device_open), "touches": touches}
+                    "device_open": bool(st.device_open), "device_input": bool(st.device_input),
+                    "touches": touches}
 
     def read_monitor(self, max_count: int = 256) -> list[tuple[int, bytes]]:
         buf = (MidiMessage * max_count)()

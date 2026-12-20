@@ -82,10 +82,19 @@ class Controller:
                 col, row = (int(v) for v in cell)
             except (TypeError, ValueError):
                 raise ScriptError(f"cell must be [C, R], got {request['cell']!r}") from None
+            fx, fy = _number(request, "fx", 0.5), _number(request, "fy", 0.5)
+            pads = self.instrument.pads
+            if pads is not None:
+                # Drums: the pad in column C, row R; the handpan: field C (0 the ding), R 0
+                s = self.instrument.settings
+                index = row * s.drum_columns + col if s.surface == "drums" and col < s.drum_columns else \
+                    col if row == 0 else -1
+                if not 0 <= index < len(pads.pads):
+                    raise ScriptError(f"no pad {col},{row}: {len(pads.pads)} pads")
+                return pads.point(index, fx, fy)
             grid = self.instrument.grid
             if not (0 <= col < grid.columns and 0 <= row < grid.rows):
                 raise ScriptError(f"no cell {col},{row}: columns 0..{grid.columns - 1}, rows 0..{grid.rows - 1}")
-            fx, fy = _number(request, "fx", 0.5), _number(request, "fy", 0.5)
             return (col + fx) / grid.columns, 1 - (row + fy) / grid.rows
         if "x" in request or "y" in request:
             return _number(request, "x"), _number(request, "y")

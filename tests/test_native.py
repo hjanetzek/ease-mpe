@@ -49,6 +49,25 @@ VARIANTS = [
     {"velocity_source": "size", "velocity_in_min": 3, "velocity_in_max": 40, "mode": "channel", "channel": 2},
 ]
 
+# The pad surfaces (each on top of the defaults), with the surface's aspect
+PAD_VARIANTS = [
+    ({"surface": "drums"}, 1.0),
+    ({"surface": "drums", "drum_shape": "round", "pad_velocity": "distance", "pad_curve": 0.5}, 1.6),
+    ({"surface": "drums", "drum_shape": "square", "drum_columns": 8, "drum_rows": 2, "drum_gap": 0.0,
+      "pad_angle_cc": 75, "pad_bend": "vertical", "pad_bend_range": 2}, 1.76),
+    ({"surface": "drums", "drum_notes": "36 38 42 46 49", "pad_timbre_centre": 127, "pad_timbre_edge": 10,
+      "pad_bend": "horizontal", "pad_bend_range": -3, "mode": "channel", "channel": 9}, 0.6),
+    ({"surface": "drums", "drum_base": 120, "member_count": 2, "pad_angle_cc": 20}, 1.33),
+    ({"surface": "handpan"}, 1.0),
+    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "handpan_slap": 39, "pad_velocity": "distance",
+      "pad_bend": "radial", "pad_curve": 2.5}, 1.76),
+    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "handpan_slap": 75, "pad_angle_cc": 71}, 1.05),
+    ({"surface": "handpan", "handpan_scale": "F Pygmy", "handpan_transpose": 5, "mode": "channel", "channel": 2,
+      "pad_angle_cc": 16, "pad_bend": "vertical"}, 0.62),
+    ({"surface": "handpan", "handpan_scale": "C3 D3 E3 G3 A3 C4 D4 E4 G4 A4 C5 D5 E5", "handpan_slap": 40,
+      "velocity_source": "pressure", "velocity_in_max": 100}, 1.6),
+]
+
 
 def available():
     return native.available()
@@ -207,6 +226,75 @@ class ParityTest(unittest.TestCase):
                     self.assertSame(p, f"seed {seed} step {step}")
             p.both(lambda i: i.reset())
             self.assertSame(p, f"seed {seed} end")
+
+    def pad_pair(self, changes, aspect) -> Pair:
+        p = self.pair(**changes)
+        p.both(lambda i: i.set_aspect(aspect))
+        p.both(lambda i: i.start())
+        return p
+
+    def test_pad_script(self):
+        """Every pad struck at its centre, its edge, outside it (the gaps, the shoulder), slides
+        out and back; for every pad variant."""
+        for changes, aspect in PAD_VARIANTS:
+            p = self.pad_pair(changes, aspect)
+            surface = p.py.pads
+            tid = 1
+            for pad in surface.pads:
+                for fx, fy in ((0.5, 0.5), (0.99, 0.5), (0.5, 0.02), (0.88, 0.9), (1.08, 0.5), (0.5, -0.1)):
+                    x, y = surface.point(pad.index, fx, fy)
+                    p.touch("down", tid, x, y, 64, 20)
+                    for k in range(1, 6):
+                        p.touch("move", tid, x + 0.02 * k, y - 0.015 * k)
+                    p.touch("up", tid, 0, 0)
+                    tid += 1
+            # Fingers held on several pads, slid across others
+            for k, pad in enumerate(surface.pads[:6]):
+                p.touch("down", 100 + k, *surface.point(pad.index, 0.3, 0.6))
+            for step in range(20):
+                for k in range(6):
+                    p.touch("move", 100 + k, 0.03 * step + 0.1 * k, 0.04 * step)
+            self.assertSame(p, f"pads {changes}")
+            p.both(lambda i: i.reset())
+            self.assertSame(p, f"pads {changes} reset")
+
+    def test_pad_fuzz(self):
+        for seed, (changes, aspect) in enumerate(PAD_VARIANTS):
+            rng = random.Random(1000 + seed)
+            p = self.pad_pair(changes, aspect)
+            held: dict[int, tuple[float, float]] = {}
+            for step in range(500):
+                r = rng.random()
+                if r < 0.01:
+                    other, aspect2 = rng.choice(PAD_VARIANTS)
+                    p.both(lambda i: i.apply_settings(**Settings().updated(**other).as_dict()))
+                    p.both(lambda i: i.set_aspect(aspect2))
+                    held.clear()
+                elif r < 0.015:
+                    aspect2 = rng.uniform(0.5, 2.0)
+                    p.both(lambda i: i.set_aspect(aspect2))
+                    held.clear()
+                elif r < 0.02:
+                    p.both(lambda i: i.release_all())
+                    held.clear()
+                elif r < 0.25 or not held:
+                    tid = rng.randrange(1, 20)
+                    x, y = rng.uniform(-0.05, 1.05), rng.uniform(-0.05, 1.05)
+                    p.touch("down", tid, x, y, rng.choice((None, rng.randrange(0, 128))), None)
+                    held[tid] = (x, y)
+                elif r < 0.4:
+                    tid = rng.choice(list(held))
+                    p.touch(rng.choice(("up", "cancel")), tid, *held.pop(tid))
+                else:
+                    tid = rng.choice(list(held))
+                    x, y = held[tid]
+                    x, y = x + rng.gauss(0, 0.03), y + rng.gauss(0, 0.03)
+                    p.touch("move", tid, x, y)
+                    held[tid] = (x, y)
+                if step % 100 == 0:
+                    self.assertSame(p, f"pad seed {seed} step {step}")
+            p.both(lambda i: i.reset())
+            self.assertSame(p, f"pad seed {seed} end")
 
     def test_every_variant(self):
         rng = random.Random(99)
@@ -440,7 +528,14 @@ class AppTest(unittest.TestCase):
     TOUCHES = ["--touch", "down id=1 cell=2,1", "--touch", "glide id=1 cell=3,1 fx=0.3 ms=60 steps=4",
                "--touch", "down id=2 cell=5,3", "--touch", "move id=2 cell=5,3 fy=0.9"]
 
-    def run_app(self, extra, tmp, name):
+    PAD_TOUCHES = {
+        "drums": ["--touch", "down id=1 cell=1,1 fx=0.8 fy=0.3", "--touch", "glide id=1 cell=1,1 ms=60 steps=4",
+                  "--touch", "down id=2 cell=3,2"],
+        "handpan": ["--touch", "down id=1 cell=0,0", "--touch", "down id=2 cell=4,0 fx=0.9",
+                    "--touch", "glide id=2 cell=4,0 fx=0.2 fy=0.8 ms=60 steps=4", "--touch", "down id=3 x=0.5 y=0.02"],
+    }
+
+    def run_app(self, extra, tmp, name, touches=None):
         import json
         import os
         import subprocess
@@ -451,21 +546,34 @@ class AppTest(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         result = subprocess.run([sys.executable, "-m", "ease_mpe", "--no-alsa", "--touch-delay", "0.2",
                                  "--touch-gap", "0.02", "--quit-when-done", "--midi-out-file", midi, "--dump", dump,
-                                 *self.TOUCHES, *extra], cwd=root, env=env, capture_output=True, text=True,
+                                 *(self.TOUCHES if touches is None else touches), *extra], cwd=root, env=env, capture_output=True, text=True,
                                 timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         with open(midi) as f, open(dump) as g:
             return f.read().splitlines(), json.load(g)["touches"]
 
-    def compare(self, extra):
+    def compare(self, extra, touches=None, count=2, least=80):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            py_midi, py_touches = self.run_app(extra, tmp, "py")
-            nat_midi, nat_touches = self.run_app(extra + ["--native"], tmp, "native")
-        self.assertGreater(len(py_midi), 80)
+            py_midi, py_touches = self.run_app(extra, tmp, "py", touches)
+            nat_midi, nat_touches = self.run_app(extra + ["--native"], tmp, "native", touches)
+        self.assertGreater(len(py_midi), least)
         self.assertEqual(nat_midi, py_midi)
         self.assertEqual(nat_touches, py_touches)
-        self.assertEqual(len(nat_touches), 2)
+        self.assertEqual(len(nat_touches), count)
+
+    def test_pads_headless(self):
+        self.compare(["--no-gui", "--mode", "drums", "--pad-angle-cc", "75"], self.PAD_TOUCHES["drums"], 2, 60)
+        self.compare(["--no-gui", "--mode", "handpan", "--handpan-slap", "39", "--pad-bend", "radial"],
+                     self.PAD_TOUCHES["handpan"], 3, 60)
+
+    def test_pads_offscreen_window(self):
+        try:
+            import PySide6  # noqa: F401
+        except ImportError:
+            self.skipTest("no PySide6")
+        self.compare(["--size", "1280x800", "--mode", "handpan", "--handpan-scale", "D Kurd 12", "--handpan-slap", "39",
+                      "--pad-velocity", "distance"], self.PAD_TOUCHES["handpan"], 3, 60)
 
     def test_headless(self):
         self.compare(["--no-gui"])
@@ -489,7 +597,7 @@ class LoaderTest(unittest.TestCase):
     def test_candidates(self):
         paths = native.candidates()
         self.assertTrue(any(p.endswith("native/build/libeasempe.so") for p in paths))
-        self.assertEqual(paths[-1], "libeasempe.so.1")
+        self.assertEqual(paths[-1], "libeasempe.so.2")
 
 
 if __name__ == "__main__":

@@ -37,17 +37,31 @@ Dependencies: libc, pthreads, and libjack (pkg-config `jack`) for the JACK outpu
 
 ```sh
 meson setup native/build native        # from the repository root
-ninja -C native/build                  # libeasempe.so.1.0.0, test_unit, test_jack
+ninja -C native/build                  # libeasempe.so.2.0.0, test_unit, test_jack
 meson test -C native/build             # the C tests (test_jack skips without a JACK server)
-meson install -C native/build          # libdir/libeasempe.so.1 (soname), includedir/easempe.h,
+meson install -C native/build          # libdir/libeasempe.so.2 (soname), includedir/easempe.h,
                                        # libdir/pkgconfig/easempe.pc
 ```
 
 Options (`native/meson_options.txt`): `jack` (feature, default auto), `tests` (default true),
 `install_data` (default false: also install `data/ease-mpe.desktop` to `share/applications` and
 `data/ease-mpe.svg` to `share/icons/hicolor/scalable/apps`, for packages that build only with
-meson). The library is warning-free with `-Wall -Wextra` (meson `warning_level=2`, also at 3).
-The ABI version is `EASEMPE_ABI_VERSION` (1); the soname follows it (`libeasempe.so.1`).
+meson). The library is warning-free with `-Wall -Wextra -Wpedantic` (meson `warning_level=3`,
+the default). It is built with `-ffp-contract=off`: aarch64 compilers fuse `a * b + c` into one
+instruction by default, which rounds differently from Python, and the parity tests compare
+the bytes. The ABI version is `EASEMPE_ABI_VERSION` (2); the soname follows it
+(`libeasempe.so.2`).
+
+**ABI 2** (2026-12-20; ABI 1 was only on the user's own devices): the pad surfaces.
+`easempe_table` gained `surface` (`EASEMPE_SURFACE_KEYGRID` / `_PADS`), `pad_count`, `pads`
+(`easempe_pad`: centre, half axes, rotation, corner, shape, note) and `pad`
+(`easempe_pad_settings`: aspect, curve, bend range, the velocity mode and its centre / edge
+values, CC74 at the centre / edge, the angle CC, the bend mode), and reserved space;
+`easempe_touch_state` gained `pad`, `distance`, `distance0`, `angle`; `easempe_state` gained
+`device_input`. Added without a struct change (also in the last ABI 1 build):
+`easempe_set_device_input`, and in `easempe_stats` (reserved space) `jack_server_realtime`,
+`jack_sched_policy`, `jack_sched_priority`. `easempe_sizeof` knows "pad" and "pad_settings";
+`native.py` checks every struct's size and the ABI version on loading.
 
 ### Loading from Python
 
@@ -57,7 +71,7 @@ The ABI version is `EASEMPE_ABI_VERSION` (1); the soname follows it (`libeasempe
 2. next to the package: `ease_mpe/libeasempe.so*` (a packager may copy it there; it is package
    data in `pyproject.toml` if present);
 3. the development build of the source tree: `native/build/libeasempe.so`;
-4. the system's: `ctypes.util.find_library("easempe")`, then `libeasempe.so.1`.
+4. the system's: `ctypes.util.find_library("easempe")`, then `libeasempe.so.2`.
 
 A library with another ABI version is skipped. `native.available()`, `native.load_error()`,
 `native.library_path()` tell what happened. Without the library everything runs in Python as
@@ -93,8 +107,8 @@ structs the library fills (`easempe_state` and its touches, `easempe_stats`,
 `easempe_device_info`, `easempe_device_entry`) and the settings and transform carry reserved
 space for later fields. `easempe_sizeof("table")` (and every other struct name without the
 `easempe_` prefix) gives the library's sizes: `native.py` refuses a library whose layouts differ
-from its ctypes structs. The ABI version is 1 (`EASEMPE_ABI_VERSION`, soname
-`libeasempe.so.1`); it was not released before these additions, so it stays 1.
+from its ctypes structs. The ABI version is 2 (`EASEMPE_ABI_VERSION`, soname
+`libeasempe.so.2`; "ABI 2" above lists the changes).
 
 ## Threads
 
@@ -189,6 +203,29 @@ evdev timestamp.
 
 Not in C: `Instrument.velocity_curve` (a Python hook; the native engine doesn't call it), the
 role colours and the lit cells (Python computes those from the touches it polls).
+
+### Pads (drums, the handpan)
+
+With `surface` `EASEMPE_SURFACE_PADS` the touches play the `pads` instead of the cells (the
+keygrid's fields are still filled and checked). Python lays the pads out (`ease_mpe/pads.py`:
+the drum grid, the handpan's ding, ring and bottom fields, the shoulder as a last pad covering
+the pan) in surface units, x `0..aspect`, y `0..1`; C does the rest with the same formulas:
+
+- the hit test: the touch at grid `(x, y)` is at `(x * aspect, y)`; per pad in table order its
+  frame (`lx = cos a dx + sin a dy`, `ly = -sin a dx + cos a dy`) and the shape test (ellipse,
+  rectangle, rounded rectangle); the first pad containing it wins; a silent pad (`note`
+  `EASEMPE_NONE`) takes the touch and plays nothing;
+- the strike: `d = sqrt((lx/rx)^2 + (ly/ry)^2)`, `c = min(1, d)^curve`; CC74 `round(timbre_centre
+  + (timbre_edge - timbre_centre) c)`; the velocity from the distance (`velocity_centre ..
+  velocity_edge`) or as on the keygrid (fixed, pressure, size); the angle `atan2(-ly/ry, lx/rx)`
+  in `[0, 2 pi)` as `round(a / 2 pi * 127)` on `angle_cc`; the Note On's bend is the centre;
+- moves: CC74 and the angle CC from the landing pad's frame (also outside it); the bend
+  (`bend_mode`) from the move since the touch-down in pad radii, clamped to ±1, times
+  `bend_range` semitones: radial `d - d0`, vertical `(ly0 - ly) / ry`, horizontal
+  `(lx - lx0) / rx`.
+
+The angle CC goes out with the expression (after bend, CC74 and pressure, before the Note On;
+repeats left out; no rest value). In channel mode it is channel-wide like the others.
 
 ### Velocity from pressure or contact size (optional)
 
@@ -433,7 +470,9 @@ def hide(self, chain):
   never starts one): unique client names (also the `-2` fallback), the pretty name, a real-time
   replay into a reader client: all events, in order, at one period's latency.
 - `tests/test_native.py` (skipped without the library): **parity** of the MIDI bytes and of the
-  touches between a Python `Instrument` and one with the engine attached: scripted touches,
+  touches between a Python `Instrument` and one with the engine attached: the pads (10 drum and
+  handpan variants: every pad struck at its centre, edge, outside and slid; a fuzz with aspect
+  and settings changes; the app headless and offscreen), scripted touches,
   stealing, channel mode, settings changes, 21 setting variants (in-key, 17-TET,
   Bohlen-Pierce, hidden cells, small grids, notes beyond 127, master none, upper zone, channel
   none, ...) and a seeded fuzz of thousands of touches; the evdev replay against the Python model
@@ -442,10 +481,11 @@ def hide(self, chain):
 
 ## Limits and open points
 
-- The transform on the real Duet (rotation and calibration under the compositor's output
-  transform) is not checked yet; nor the feel of the timing on the device.
-- Only the keygrid element; drum pads, faders and other elements (phase 2) will extend the
-  table.
+- Checked on the Duet (2026-12-20): `--rotation 90` matches under niri's output transform 90
+  (scale 1.5, logical 1280 × 800); the feel of the timing still to judge with realtime
+  priority (started from SSH there was none, see "Starting it from SSH").
+- The keygrid and the pads (drums, handpan); faders and other elements (phase 2) will extend
+  the table.
 - Velocity from pressure or size is optional and only at the landing; aftertouch (Z during the
   touch) is read and kept but not played.
 - A table swap releases every held note. Keeping the voices whose cells still map to the same

@@ -27,10 +27,15 @@ ApplicationWindow {
     // rect on the screen (fullscreen: window coordinates are screen coordinates)
     readonly property bool playing: visible && (active || !ease.nativeInput)
     onPlayingChanged: ease.setScreenActive(playing)
+    // The playing surface: the keygrid, or the pads (drums, handpan)
+    readonly property bool pads: ease.surface !== "keygrid"
+    readonly property Item playing_surface: pads ? padSurface : keyGrid
     function pushGeometry() {
-        var p = keyGrid.mapToItem(null, 0, 0)
-        ease.setGridGeometry(p.x, p.y, keyGrid.width, keyGrid.height, window.width, window.height)
+        var item = playing_surface
+        var p = item.mapToItem(null, 0, 0)
+        ease.setGridGeometry(p.x, p.y, item.width, item.height, window.width, window.height)
     }
+    onPadsChanged: pushGeometry()
     onWidthChanged: pushGeometry()
     onHeightChanged: pushGeometry()
     Component.onCompleted: { ease.setScreenActive(playing); pushGeometry() }
@@ -49,7 +54,8 @@ ApplicationWindow {
 
     // The settings bar lies over the grid while open when pushing the grid down would leave its
     // rows lower than a touch target (small windows, e.g. 480 x 320)
-    readonly property bool overlaySettings: (height - topBar.openHeight - statusBar.height) / Math.max(1, ease.rows)
+    readonly property int surfaceRows: !pads ? ease.rows : ease.surface === "drums" ? ease.settings.drum_rows : 3
+    readonly property bool overlaySettings: (height - topBar.openHeight - statusBar.height) / Math.max(1, surfaceRows)
                                             < easeTheme.touchTarget
 
     TopBar {
@@ -65,9 +71,10 @@ ApplicationWindow {
     KeyGrid {
         id: keyGrid
         objectName: "keyGrid"
+        visible: !window.pads
         engine: ease
         theme: easeTheme
-        inputEnabled: !ease.nativeInput
+        inputEnabled: !ease.nativeInput && visible
         onXChanged: window.pushGeometry()
         onYChanged: window.pushGeometry()
         onWidthChanged: window.pushGeometry()
@@ -77,6 +84,20 @@ ApplicationWindow {
         anchors.top: parent.top
         anchors.topMargin: window.overlaySettings ? topBar.foldedHeight : topBar.height
         anchors.bottom: monitor.visible ? monitor.top : statusBar.top
+    }
+
+    PadSurface {
+        id: padSurface
+        objectName: "padSurface"
+        visible: window.pads
+        engine: ease
+        theme: easeTheme
+        inputEnabled: !ease.nativeInput && visible
+        onXChanged: window.pushGeometry()
+        onYChanged: window.pushGeometry()
+        onWidthChanged: window.pushGeometry()
+        onHeightChanged: window.pushGeometry()
+        anchors.fill: keyGrid
     }
 
     MidiMonitor {
