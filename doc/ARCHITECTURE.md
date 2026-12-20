@@ -7,21 +7,24 @@ touch source        Qt touch points (KeyGrid.qml: MultiPointTouchArea, the mouse
                     | scripted touches (--touch, control socket)   | evdev reader (phase 4)
    │  TouchEvent(kind, id, x, y)   normalised to the grid, y from the top
    ▼
-Instrument          instrument.py: per touch: hit test, voice, expression, MPE
+Instrument          instrument.py: per touch: hit test, expression; settings, state, lock
    ├─ Keygrid       mapper.py: cells (col, row) ↔ musical (row, key), roles, hit test
    │   └─ Scaler    scaler.py: (row, key) → float note (scale with period, tonic, octave, row offset)
-   ├─ VoiceAllocator voices.py: member channel per note, LRU release, stealing
-   └─ MpeOut        mpe_out.py: MCM, bend ranges, note with initial expression, updates
-        │  bytes
+   └─ MpeOut | ChannelOut   mpe_out.py: the output mode ("mpe": member channels by
+        │                   VoiceAllocator (voices.py), MCM and bend ranges, note with initial
+        │                   expression; "channel": one channel, the latest touch's expression)
+        │  semantic calls (note_on, pitch_bend, cc, ..., 0-based channels)
         ▼
-ALSA sequencer      alsa_seq.py: client "ease-mpe", port "MPE out" (or a list in the tests,
-                    --midi-out-file)
+MidiOut             output.py: the host's output (raw bytes or semantic methods): AlsaSeqOut
+                    (alsa_seq.py: client "ease-mpe", port "MPE out"), a lib_zyncore adapter
+                    (examples/), RecordingOut in the tests, --midi-out-file
 feedback:           Instrument.lit() / touch_info() → EaseBridge (qt_bridge.py) → KeyGrid, KeyCell,
                     TouchMarker (QML)
 ```
 
-Everything below the bridge is Qt-free: `--no-gui` and the unit tests drive the same
-`Instrument` the window drives.
+Everything below the bridge is Qt-free (tests/test_no_qt.py imports it with PySide6 blocked):
+`--no-gui`, the unit tests and an embedding host (EMBEDDING.md) drive the same `Instrument` the
+window drives.
 
 ## Modules
 
@@ -29,18 +32,21 @@ Everything below the bridge is Qt-free: `--no-gui` and the unit tests drive the 
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
 | `mapper.py` | `Keygrid`: cells with physical and musical coordinates, notes, roles, shown/hidden out-of-scale cells; `hit(x, y)` → cell and position in the cell (fx from the left, fy from the bottom) |
-| `voices.py` | `VoiceAllocator`: lower zone (members 2..1+N) or upper; free channels by least recent release (never used first, in order); steals the oldest note |
-| `mpe_out.py` | `MpeOut`: RPN 6 (MCM) then RPN 0 on members (±48) and master (±2), each closed with the null RPN; note on = bend, CC74, pressure 0, Note On; updates without repeats; `bend_value` |
-| `settings.py` | `Settings` (frozen dataclass) and its checked `updated(**changes)` for CLI, socket and QML |
-| `instrument.py` | `Instrument`: touches → notes; the expression (below); `lit()`, `dump_state()` |
+| `voices.py` | `VoiceAllocator`: over a given list of member channels; free channels by least recent release (never used first, in order); steals the oldest note |
+| `mpe_out.py` | the output modes: `MpeOut` (RPN 6 (MCM) then RPN 0 on members (±48) and master (±2), each closed with the null RPN, if `send_config`; note on = bend, CC74, pressure, Note On; updates without repeats) and `ChannelOut` (one channel, the latest held touch's expression channel-wide, back to the previous one or the rest values); `bend_value` |
+| `output.py` | `MidiOut`, the output interface (semantic methods with a raw-bytes default), `CallbackOut`, `RecordingOut`, `NullOut`, `TapOut` (the instrument's log of what goes out) |
+| `settings.py` | `Settings` (frozen dataclass; MIDI channels 0-based) and its checked `updated(**changes)` for CLI, socket, QML and hosts; the members of a zone; the versioned state |
+| `instrument.py` | `Instrument`: touches → notes; the expression (below); the output (swappable), settings, `apply_channel_mode`, `to_dict`/`from_dict`, listeners, the lock; `lit()`, `dump_state()` |
 | `touch.py` | `TouchEvent`, `TouchSource` (sinks), the `--touch` script parser |
 | `control.py` | `Controller` (commands), `ControlServer` (Unix socket, JSON lines), `Session` (scripted touches, `--dump`, `--control`) |
 | `loop.py` | `PlainLoop` (no Qt) / `QtLoop`: timers and posted calls on one thread |
-| `alsa_seq.py` | ctypes ALSA sequencer client: output ports, direct sends, connect, port lookup |
-| `qt_bridge.py` | `EaseBridge`, the `ease` object of the QML: cells, lit cells, touches, settings, status, monitor, touch slots |
+| `alsa_seq.py` | ctypes ALSA sequencer client: output ports, direct sends, connect, port lookup; `AlsaSeqOut` |
+| `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
 | `main.py` | the command line, the GUI and headless runs |
-| `qml/Main.qml` | the play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
-| `qml/EaseMpe/` | KeyGrid, KeyCell, TouchMarker, TopBar, StatusBar, MidiMonitor, Palette |
+| `touch_probe.py` | `ease-mpe-touch-probe`: what a touchscreen reports through evdev |
+| `__init__.py` | the public API, `qml_import_path()`, `__version__` |
+| `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
+| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, EaseTheme; TopBar, StatusBar, MidiMonitor (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
 `qt_bridge.py`, StatusBar and MidiMonitor are adapted from drivenbymoss-rust
@@ -77,8 +83,11 @@ The bend is 14-bit relative to the Note On's note with the zone's bend range (±
 `absolute`: the position in the landing cell's row, 0 at the bottom, 127 at the top (clamped
 when the finger leaves the row). X never changes the row: a glide stays in its row.
 
-**Velocity** is fixed; channel pressure is 0 before the Note On and never sent otherwise
-(phase 4 brings Z where a panel has it).
+The bend range is the mode's: ±`bend_range` (48) on MPE members, ±`channel_bend_range` (2) in
+channel mode, where a glide further than that is clamped.
+
+**Velocity** is fixed (`Instrument.velocity_curve` is the hook); channel pressure is 0 before the
+Note On and never sent otherwise (phase 4 brings Z where a panel has it).
 
 ## Touch input
 
@@ -95,10 +104,17 @@ The evdev reader (phase 4) will be another `TouchSource`; the QML touch area mus
 switched off over the playing surface (else every contact arrives twice), and the window must be
 fullscreen on the touch output.
 
+## Embedding
+
+The core, the QML module and the bridge are a library as well: a host (the zynthian Qt6 UI)
+creates an `Instrument` with its own `MidiOut`, adds `qml_import_path()` to its QML engine and
+shows `KeyGrid` with its theme bound to an `EaseTheme`. The API, the output modes, the state, the
+threading rules and the zynthian sketch: [EMBEDDING.md](EMBEDDING.md).
+
 ## Reuse for the touch controllers (phase 3)
 
 `KeyGrid` only needs an engine object with `columns`, `rows`, `cells`, `revision`,
-`cellLit(index)`, `touches` and the three touch slots, and a `Palette`. A Push 3 or JAM touch
+`cellLit(index)`, `touches` and the three touch slots, and an `EaseTheme`. A Push 3 or JAM touch
 controller can give its pad matrix the same interface (cells with its own roles and colours) and
 reuse KeyGrid, KeyCell and TouchMarker; the `Instrument`'s expression code can serve the Push 3's
 MPE pads.

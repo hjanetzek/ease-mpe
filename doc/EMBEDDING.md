@@ -1,0 +1,326 @@
+# Embedding ease-mpe
+
+ease-mpe is an app (`ease-mpe`, `python3 -m ease_mpe`) and a library: a host such as the zynthian
+Qt6 UI creates an `Instrument`, gives it its own MIDI output, and shows the `KeyGrid` of the QML
+module `EaseMpe` in its own QML engine, with its own theme and its own settings UI.
+
+```
+ease_mpe (pure Python, no Qt)                 ease_mpe.qt_bridge + qml/EaseMpe (PySide6, QML)
+  Instrument ── MpeOut | ChannelOut ── MidiOut     EaseBridge (QObject) ── KeyGrid, EaseTheme, ...
+     ▲  settings (Settings), state (to_dict)          │  touchDown/Move/Up ─▶ TouchSource ─▶ Instrument.touch
+     └─ TouchSource (QML, scripted, evdev later)      └─ reads cells, lit cells, touches (16 ms timer)
+```
+
+A complete host in about 200 lines: [`examples/embed_minimal.py`](../examples/embed_minimal.py) (its
+own `QQmlApplicationEngine`, a printing output, KeyGrid with host theme bindings; run offscreen
+by `tests/test_embed_example.py`).
+
+## Quick start
+
+```python
+import ease_mpe
+from ease_mpe import Instrument, Settings, MidiOut
+from ease_mpe.qt_bridge import EaseBridge
+
+class MyOut(MidiOut):
+    def raw(self, data: bytes):          # the simplest output: complete messages as bytes
+        my_midi_port.send(data)
+
+instrument = Instrument(MyOut(), Settings().updated(scale="dorian", tonic="D"))
+instrument.start()                      # the MPE configuration, if send_config
+bridge = EaseBridge(instrument)         # on the Qt thread, after the QGuiApplication
+
+engine.addImportPath(ease_mpe.qml_import_path())
+# QML:  import EaseMpe
+#       KeyGrid { engine: bridge; anchors.fill: parent }
+```
+
+## Conventions
+
+- **MIDI channels are 0-based** in the whole API: settings, `zone()`, the output interface, the
+  dump: 0..15, as in the status byte and in zynthian's `lib_zyncore` and
+  `chain_manager.mpe_input_mode()`. Only what people read is 1-based: the command line
+  (`--channel 1`), the status text (`zoneText`), the MIDI monitor ("ch1").
+- Touch positions are normalised to the grid: x 0..1 from the left, y 0..1 from the top.
+- Note numbers are MIDI notes (C4 = 60); cell notes are floats (microtonal scales).
+
+## The core (Qt-free)
+
+Importable without PySide6; `tests/test_no_qt.py` imports every core module and plays a note with
+PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `instrument`,
+`settings`, `touch`, `control`, `loop`, `state`, `alsa_seq`, `main`, `touch_probe`. Only
+`qt_bridge` needs Qt (and `loop.QtLoop`, which imports it when made).
+
+### `Instrument`
+
+| | |
+|---|---|
+| `Instrument(output=None, settings=None)` | `output`: a `MidiOut`, a function of the bytes, or None (nothing sent until set) |
+| `touch(event)` | a `TouchEvent(kind, id, x, y)`, kind `"down"`, `"move"`, `"up"`, `"cancel"` |
+| `start()` | the MPE configuration (RPN 6, RPN 0) if `send_config`; call after creating it and for a synth connected later |
+| `stop()` / `release_all()` | Note Offs for everything that sounds |
+| `output` | the current `MidiOut`; **assign to swap at runtime**: the held notes end on the old output, the old one's `close()` is called, the new one gets the configuration (if `send_config`) |
+| `apply_settings(**changes)` | several settings at once, checked together (`SettingsError`: nothing changes); held notes are released first; a change of the channels or bend ranges sends the configuration again (if `send_config`) |
+| `apply_channel_mode(info, **more)` | zynthian's `mpe_input_mode(chain)` dict: `{"mode": "mpe"\|"channel", "master": ch, "members": [ch, ...], "channel": ch}` (0-based; missing keys stay; an int `members` is a count); `more`: other settings in the same change, e.g. `send_config=False` |
+| `to_dict()` / `from_dict(state)` | the versioned state (below) |
+| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"` |
+| `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` |
+| `monitor` | `fn(bytes, text)` for every message sent (the bridge uses it for its MIDI monitor) |
+| `zone()` | the channels in use: `{"mode": "mpe", "master", "members", "bend_range", "send_config"}` or `{"mode": "channel", "channel", "bend_range", "send_config"}` |
+| `settings`, `grid` (`mapper.Keygrid`: `cells`, `columns`, `rows`, `hit(x, y)`), `touches_info()`, `lit()`, `dump_state()` | read-only views |
+| `lock` | the instrument's `RLock` (every method above takes it) |
+
+### `Settings` (frozen dataclass; `Settings().updated(**changes)` checks and converts)
+
+| key | default | |
+|---|---|---|
+| `scale` | `"major"` | a name of `scaler.SCALES` (major, minor, modes, pentatonics, blues, whole tone, chromatic, 17-TET, 19-TET, Bohlen-Pierce) |
+| `tonic` | `0.0` | semitones above C; also a name: "D#", "Bb" |
+| `octave` | `3` | the octave of the bottom-left cell (C3 = 48 with tonic C) |
+| `layout` | `"chromatic"` | or `"in-key"` (a column per scale degree) |
+| `row_offset`, `row_unit` | `5.0`, `"semitones"` | the row interval; unit `"semitones"` or `"steps"` (scale degrees) |
+| `columns`, `rows` | `12`, `6` | 1..64, 1..32 |
+| `show_outside` | `True` | out-of-scale cells dimmed (True) or hidden and not playable |
+| `y_mode`, `y_drag_range` | `"drag"`, `1.0` | Y -> CC74: drag (64 at touch-down, ±64 per range cell heights) or `"absolute"` (in the cell) |
+| `snap` | `True` | the note starts in tune; X relative to the touch-down point |
+| `in_tune` | `0.3` | the in-tune band around each cell centre (fraction of the cell width, 0..0.9) |
+| `velocity` | `100` | the fixed velocity (see `velocity_curve`) |
+| `mode` | `"mpe"` | `"mpe"` or `"channel"` (below) |
+| `zone` | `"lower"` | MPE: `"lower"` (master 0, members upwards) or `"upper"` (master 15, members downwards) |
+| `master` | `None` | MPE master channel; None: the zone's (0 / 15) |
+| `member_count` | `15` | members next to the master (as many as fit) |
+| `member_channels` | `()` | explicit members in allocation order (replaces zone / count) |
+| `exclude_channels` | `()` | never used as members (zynthian's global MIDI master channel) |
+| `channel` | `0` | the channel of `"channel"` mode |
+| `send_config` | `True` | send the MCM and bend ranges (MPE) or the channel's bend range (channel mode) |
+| `bend_range`, `master_bend_range`, `channel_bend_range` | `48`, `2`, `2` | semitones |
+
+Lists come as tuples (`as_dict()` gives lists); `member_channels` / `exclude_channels` also take a
+text such as `"1,2,5-9"` (0-based).
+
+## Output modes
+
+**`mpe`**: a member channel per note (MPE v1.0).
+
+- The members: `member_channels` if given, else `member_count` channels next to the master in the
+  zone's direction; `exclude_channels` and the master are skipped. A new note gets the free member
+  released longest ago (never used ones first, in order); with none free the oldest note is stolen
+  (its Note Off first).
+- Before every Note On, on the note's channel: pitch bend, CC74 and channel pressure with the
+  note's initial values (at rest: bend 8192, CC74 64, pressure 0). Always sent, even when equal
+  to the last values: zynthian's MPE expander relies on them.
+- Then per-note pitch bend (±`bend_range`) and CC74 on moves, only when they change; the Note Off
+  leaves the channel's bend (the release tail keeps its pitch).
+- `start()` with `send_config`: the MCM (RPN 6 on the master: the zone's span from the master to
+  the farthest member, excluded channels inside it count), RPN 0 = `bend_range` on every member
+  and `master_bend_range` on the master, each closed with the null RPN. A zone that isn't
+  standard (another master than 0 or 15, or members on the wrong side) gets no MCM, only the bend
+  ranges.
+
+**`channel`**: plain notes on `channel`, for engines without MPE.
+
+- The expression of the **most recently touched** held note goes out channel-wide (bend with
+  ±`channel_bend_range`, CC74, pressure), like a normal keyboard's wheel and aftertouch. Moves of
+  older notes change nothing audible until they are the latest again.
+- When the latest note ends, the expression of the next most recent held note is sent; with no
+  note left the rest values (bend 8192, CC74 64, pressure 0).
+- The same MIDI note from two touches (the same note in two rows) sounds once: one Note On, the
+  Note Off with the last release.
+- `start()` with `send_config`: RPN 0 = `channel_bend_range` on the channel.
+
+Changing the mode (or any channel setting) releases the held notes first, then switches. Poly
+aftertouch is not a mode yet; `MidiOut.poly_pressure` exists for it.
+
+## The MIDI output (`ease_mpe.output`)
+
+```python
+class MidiOut:
+    def raw(self, data: bytes): ...                    # one complete message (no running status)
+    def note_on(self, chan, note, velocity): ...        # default: encodes and calls raw
+    def note_off(self, chan, note, velocity=64): ...
+    def pitch_bend(self, chan, value): ...              # 14 bit, 0..16383, centre 8192
+    def cc(self, chan, controller, value): ...
+    def channel_pressure(self, chan, value): ...
+    def poly_pressure(self, chan, note, value): ...
+    def rpn(self, chan, number, msb, lsb=None): ...     # default: CC101, CC100, CC6 (CC38), null RPN via cc()
+    def close(self): ...                                # when the instrument lets go of it
+```
+
+Override `raw` for a byte sink, or the semantic methods your API has (and `raw` for the rest).
+Ready-made: `CallbackOut(fn)`, `RecordingOut` (`.messages`, `.calls`, for tests), `NullOut`,
+`alsa_seq.AlsaSeqOut(seq, port)` (the standalone default). The instrument wraps the output to
+log every message for its monitor (encoded on the side; the output still gets the semantic
+call).
+
+[`examples/zyncore_midi_out.py`](../examples/zyncore_midi_out.py) is the zynthian adapter as a
+stub (it takes the library object, it doesn't import zynthian; `tests/test_library.py` drives it
+with a fake): `ui_send_note_on/off`, `ui_send_pitchbend_change`, `ui_send_ccontrol_change`,
+`ui_send_chan_press`, and `ui_send_midi_event(buffer, len)` for poly pressure and anything else.
+
+## State
+
+`instrument.to_dict()`:
+
+```json
+{"format": "ease-mpe-settings", "version": 1,
+ "settings": {"scale": "dorian", "tonic": 2.0, ..., "mode": "mpe", "member_channels": [], ...}}
+```
+
+JSON-safe, meant to be stored per chain (zynthian: in the chain's state for snapshots and ZS3).
+`from_dict(state)` checks the format; keys it doesn't know (a state of a newer version) are left
+out, missing keys get the defaults; a bad value raises `SettingsError` and changes nothing. The
+version goes up when the meaning of a key changes; `from_dict` then converts.
+
+A host that derives the channels from elsewhere (zynthian: from the chain's engine) calls
+`apply_channel_mode(...)` after `from_dict`, so the stored channels don't win.
+
+## Threads
+
+- Every `Instrument` method takes its `RLock`: touches can come from the UI thread (QML) or
+  another thread (an evdev reader later), settings from the UI, all at once.
+- The output and the listeners are called on the thread that made the change, with the lock
+  held: keep them short and don't call back into another thread that waits for the instrument.
+  An output that must send on a particular thread queues the messages itself.
+- `EaseBridge` lives on the Qt thread. Its listener only marks what changed (under its own lock);
+  a 16 ms timer reads the instrument and emits the Qt signals. So the instrument may be driven
+  from any thread while the bridge shows it. MIDI goes out at once, not on the timer.
+
+## The QML module `EaseMpe`
+
+`engine.addImportPath(ease_mpe.qml_import_path())`, then `import EaseMpe`. Files:
+`KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `EaseTheme` (the look), and the standalone app's
+`TopBar` (settings), `StatusBar`, `MidiMonitor`. `qml_import_path()` also holds `Main.qml`, the
+standalone window (the same pieces).
+
+### KeyGrid
+
+| property | default | |
+|---|---|---|
+| `engine` | required | the bridge (or an object with the members below) |
+| `theme` | `EaseTheme {}` | colours, type, sizes |
+| `multitouch` | `true` | false: one finger at a time (single-touch screens; bind zynthian's `Theme.multitouch`) |
+| `maximumTouchPoints` | `10` | with multitouch |
+| `mouseEnabled` | `true` | the mouse plays as one finger |
+| `inputEnabled` | `true` | false: show only (e.g. while an evdev reader plays) |
+| `showNames` | `true` | note names on the cells |
+| `showMarkers` | `true` | the touch markers (ring, trail, bend bar, values) |
+| `activeTouches` | read only | fingers down on the grid |
+
+Signals (after the engine got the touch): `touchPressed(int id, real x, real y)`,
+`touchReleased(int id, real x, real y)`.
+
+It fills the size it gets (cells = width / columns × height / rows) and has no chrome of its
+own: the settings bar is not part of it, a host shows its own settings UI and calls
+`bridge.set(key, value)` / `bridge.apply({...})` or the instrument directly.
+
+The engine interface KeyGrid uses: `columns`, `rows`, `cells` (list of maps: col, row, name,
+role "tonic"/"scale"/"outside", visible, note), `revision` (bumped when lit cells or touches
+change), `cellLit(index)` ("", "held", "sounding"), `touches` (maps: id, x, y, x0, y0,
+bend_semitones, timbre, stolen, ...), `touchDown/touchMove/touchUp(id, x, y)`.
+
+### EaseBridge (`ease_mpe.qt_bridge`)
+
+`EaseBridge(instrument, parent=None)`; create it on the Qt thread. Besides the engine interface:
+`settings` (map, 0-based channels), `set(key, value) -> bool`, `apply(map) -> bool` (several
+at once; refused: false and the reason in `statusText`), `zone` (map), `zoneText` ("MPE lower
+zone: master 1, members 2-16, bend ±48", 1-based), `scaleNames`, `tonicNames`, `layoutNames`,
+`yModeNames`, `modeNames`, `zoneNames`, `statusText`, `settingsVisible`, `monitorVisible`,
+`logLines`, `sendConfig()`, `clearLog()`; Python: `source` (its TouchSource), `log(text)`,
+`post_status(text)`, `detach()` (stop following the instrument).
+
+### EaseTheme (every one a property with a default)
+
+| property | default | |
+|---|---|---|
+| `background` | `#121316` | behind the cells |
+| `tonic`, `inScale`, `outside` | `#2f63c8`, `#3a3d47`, `#1d1e23` | cells by role |
+| `held`, `sounding`, `echo` | `#f2c14e`, `#9c7f32`, `#3f8f6a` | a touched cell, cells of a sounding note (any row), incoming notes (phase 2) |
+| `text`, `textDim`, `textOnLit` | `#e4e4ea`, `#7c7d86`, `#1a1a1a` | note names, outside cells' names and labels, names on lit cells |
+| `marker`, `markerStolen` | `#ffffff`, `#808080` | the touch ring, its trail, a held cell's border |
+| `bendUp`, `bendDown` | `#f28c4e`, `#4ec2f2` | the bend bar |
+| `bar` | `#1b1c20` | the settings and status bars |
+| `fontFamily` | `""` (Qt's) | |
+| `fontSize` | `14` | the bars' text (px) |
+| `cellLabelScale`, `cellLabelMin` | `0.2`, `9` | note names: part of the cell's smaller side, least px |
+| `markerTextSize` | `12` | the marker's values |
+| `cellGapScale`, `cellGapMin`, `cellRadius` | `0.03`, `1`, `0.08` | gap and corner radius as parts of the cell's smaller side |
+| `touchTarget` | `44` | the bars' controls (px; bind zynthian's `Theme.fingerPx`) |
+| `markerMin` | `28` | the least touch ring (px) |
+
+```qml
+KeyGrid {
+    engine: screen.bridge
+    multitouch: Theme.multitouch
+    theme: EaseTheme {
+        background: Theme.background; tonic: Theme.select; inScale: Theme.panel
+        held: Theme.marker; marker: Theme.text; text: Theme.text; textDim: Theme.disabled
+        fontFamily: Theme.textFamily; touchTarget: Theme.fingerPx
+    }
+}
+```
+
+### Sizes
+
+Checked offscreen (screenshots) at 800×480 (zynthian V5), 1280×800 (the Duet at scale 1.5) and
+480×320 (V4). The default grid, 12 × 6, filling the screen gives cells of 66 × 80 px at 800×480
+and 40 × 53 px at 480×320 (both ≥ 40 px). A host with a small screen may want fewer columns (`columns=8`). The
+standalone bar wraps its controls into rows (44 px each) and lies over the grid while open where
+pushing the grid down would leave rows lower than `touchTarget`.
+
+## zynthian integration (sketch)
+
+As agreed with the qt6-port and electra-engine sessions; the names on zynthian's side are
+theirs to choose.
+
+```python
+# zynqt/screens/keygrid.py
+import ease_mpe
+from ease_mpe import Instrument, MidiOut
+from ease_mpe.qt_bridge import EaseBridge
+from zyncoder.zyncore import lib_zyncore
+
+class ZynCoreMidiOut(MidiOut):          # examples/zyncore_midi_out.py, copied or imported
+    ...
+
+class KeygridScreen(QObject):
+    def __init__(self, zyngui):
+        self.instrument = Instrument(ZynCoreMidiOut(lib_zyncore))
+        self.bridge = EaseBridge(self.instrument, self)     # exposed as a property for QML
+
+    def show(self, chain):
+        state = chain.get_option("keygrid")                 # wherever zynthian keeps it
+        if state:
+            self.instrument.from_dict(state)
+        # the channels come from the chain's engine, not from the stored state
+        self.instrument.apply_channel_mode(self.chain_manager.mpe_input_mode(chain), send_config=False)
+
+    def hide(self, chain):
+        self.instrument.release_all()
+        chain.set_option("keygrid", self.instrument.to_dict())
+```
+
+- **Import path:** once per QML engine, next to `anton_widget.setup(engine)` in
+  `zynthian_qt_main.py`: `engine.addImportPath(ease_mpe.qml_import_path())` (with an
+  `ImportError` guard: ease-mpe is an optional package).
+- **QML:** a `KeygridScreen.qml` with `KeyGrid` filling the screen, the theme bound as above,
+  `multitouch: Theme.multitouch`, and zynthian's own settings sheet (scale, tonic, layout, rows,
+  octave, Y mode, snap, outside) calling `screen.bridge.set(...)`; no `TopBar`.
+- **Channels:** `apply_channel_mode` with the helper's dict (0-based). `send_config=False`:
+  zynthian configures the synth itself (its MCM / RPN 0 might not reach the synth through the
+  expander anyway). zynthian's global MIDI master channel: in `exclude_channels`, or left out of
+  the helper's `members`.
+- **Output:** `ui_send_*` inject into zynthian's router as UI events, so the chain's MIDI path
+  (the MPE expander, per-note modulation) sees them like a controller's.
+- **Threads:** the screen drives the instrument on the Qt thread (touches from QML); zyncore's
+  send functions are fine there.
+- **Snapshots / ZS3:** `to_dict()` per chain; restore with `from_dict` then `apply_channel_mode`.
+- **Single-touch screens:** `multitouch: Theme.multitouch` lets one finger play (no chords).
+
+## Packaging
+
+`pyproject.toml` (setuptools, no dependencies; PySide6 is the optional extra `gui`, a system
+package in the distributions): the package `ease_mpe` with the QML as package data, console
+scripts `ease-mpe` and `ease-mpe-touch-probe`; `data/ease-mpe.desktop` and `data/ease-mpe.svg`
+for the distribution packages (not installed by the wheel). The tests run from a source tree
+(`QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -t .`) without an ALSA
+sequencer, a config or a writable home.

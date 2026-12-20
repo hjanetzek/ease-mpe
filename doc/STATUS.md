@@ -10,17 +10,32 @@
 - Checked: unit tests, offscreen runs with scripted touches (screenshots looked at), a live ALSA
   run into `aseqdump` (MCM, bend ranges, note with initial expression, bends, CC74, note offs).
   **Not yet checked on a real touchscreen** (the Duet, the X1 Yoga) nor with a synth by ear.
+- **The library split is done** (branch `library-split`, 2026-12-20): the Qt-free core with an
+  injectable MIDI output (`MidiOut`, 0-based channels), the output modes `mpe` and `channel`
+  (zynthian's MPE answer: `send_config`, explicit / excluded member channels, the rest values
+  before every Note On), `apply_channel_mode` for zynthian's `mpe_input_mode` dict, the versioned
+  state (`to_dict` / `from_dict`), listeners, the lock for other threads; the QML module with
+  `EaseTheme` and KeyGrid's documented API; `pyproject.toml` with console scripts, the desktop
+  file and icon; `examples/embed_minimal.py` (run offscreen by a test) and
+  `examples/zyncore_midi_out.py`. API and the zynthian sketch: [EMBEDDING.md](EMBEDDING.md).
+  Checked: unit tests (also in an unpacked sdist with a clean environment), the wheel unpacked
+  into a scratch directory running from outside the checkout (finds its QML), offscreen
+  screenshots at 800×480, 1280×800 and 480×320.
 - **Next:**
-  - packages for Arch and Nura (device-testing session), and the library split so the keygrid can be embedded in the zynthian Qt6 port (with the qt6-port session);
+  - the zynthian screen (`zynqt/screens/keygrid.py`, the qt6-port session) on top of
+    EMBEDDING.md; open there: where the per-chain state lives, the settings sheet, whether the
+    expander takes the grid's notes as UI events as expected;
+  - packages for Arch and Nura (device-testing session) from `pyproject.toml` and `data/`;
   - play it on the Duet / X1 Yoga (Wayland): touch ids and positions from MultiPointTouchArea, the
     feel of the in-tune band (default 0.3 of a cell) with the Duet's 0.7 s touch-down lock, the
     default grid size for 10" (12 × 6), the top bar's size for fingers;
   - with Surge XT / Vital: MPE pickup of the MCM and the ±48 range;
   - phase 2 (PLAN.md §4): elements and layouts (keyboard, drum pads, faders, XY), several layouts,
     the edit mode, the echo of incoming notes (brings back the ALSA reader), Scala `.scl`.
-- Open ideas, not decided: "quantize hold" (LinnStrument: slew to the nearest centre when the
+- Open ideas, not decided: a poly-aftertouch output mode for synths without MPE (the output's
+  `poly_pressure` is there); "quantize hold" (LinnStrument: slew to the nearest centre when the
   finger rests, for narrow vibrato without a band); slide-in of a touch that lands outside the
-  grid; a split (two zones); the upper zone in the settings (the code supports master 16).
+  grid; a split (two zones).
 - **Test devices:**
   - Lenovo Chromebook Duet (Goodix, 10.1" 1200×1920, X/Y fine at about 100 Hz; pressure freezes
     after landing; position held for about 0.7 s after touch-down);

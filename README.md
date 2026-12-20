@@ -4,16 +4,32 @@ A touchscreen MPE instrument and touch controller for Linux (PySide6/QML): isomo
 keyboards and drum pads with visual feedback and Erae-like modes, and touch versions of the
 controllers DrivenByMoss supports.
 
+It is also a library: the Qt-free core (instrument, settings, MIDI output interface) and the QML
+module `EaseMpe` can be embedded in a host such as the zynthian Qt6 UI; see
+[doc/EMBEDDING.md](doc/EMBEDDING.md).
+
 Status: phase 1 (the MPE keygrid) works; see [doc/STATUS.md](doc/STATUS.md),
 [doc/PLAN.md](doc/PLAN.md), [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md) and the research in
 [doc/research/](doc/research/TOUCH_MPE_RESEARCH.md).
 
-Needs python3 (3.10 or newer) and PySide6; MIDI goes through the ALSA sequencer (libasound, via
-ctypes). No other packages.
+Needs python3 (3.10 or newer) and PySide6 (6.5 or newer) for the window; MIDI goes through the
+ALSA sequencer (libasound, via ctypes). No other packages. The core runs without PySide6.
+
+## Installing
+
+From the checkout nothing needs installing (`./run.sh`). As a package (setuptools, see
+`pyproject.toml`):
+
+    python3 -m build --wheel --no-isolation     # then install the wheel with your tool
+    pip install --no-deps .                      # or directly
+
+This installs the package `ease_mpe` with its QML files and the commands `ease-mpe` and
+`ease-mpe-touch-probe`. `data/ease-mpe.desktop` and `data/ease-mpe.svg` are for distribution
+packages (to `share/applications` and `share/icons/hicolor/scalable/apps`).
 
 ## Playing
 
-    ./run.sh                       # or: python3 -m ease_mpe
+    ./run.sh                       # or: python3 -m ease_mpe, or ease-mpe when installed
     ./run.sh --fullscreen --connect "Surge XT"
     ./run.sh --help
 
@@ -35,8 +51,9 @@ line from its touch-down point, a bar for the bend and the bend and CC74 values.
   research).
 
 The bar at the top holds the settings: scale, tonic, layout (chromatic, or in-key: a column per
-scale degree), the row offset in semitones or scale steps, the Y mode, the octave, out-of-scale
-cells shown or hidden, snap. Key **S** (or the gear) folds it, **F2** shows the MIDI monitor,
+scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,
+out-of-scale cells shown or hidden, snap. On narrow windows its controls wrap into more rows; on
+small ones (480×320) it lies over the grid while open. Key **S** (or the gear) folds it, **F2** shows the MIDI monitor,
 **F11** toggles fullscreen, **Ctrl+M** sends the MPE configuration again. The mouse plays as one
 finger.
 
@@ -62,6 +79,15 @@ settings). Both take the bend range from the RPN.
 A synth connected after ease-mpe started has missed the configuration: press Ctrl+M (or send the
 control command `config`). If the pitch is off by a factor, set the synth's MPE bend range to 48
 by hand.
+
+The channels (1-based on the command line):
+
+- `--zone upper` (master 16, members below it), `--master CH`, `--members N`,
+  `--member-channels 2-9,11` (explicit), `--exclude-channels 16` (never a member);
+- `--mode channel --channel CH`: for synths without MPE, plain notes on one channel; the most
+  recently touched note's bend, CC74 and pressure go out channel-wide (±`--channel-bend-range`,
+  default 2), and when it ends the previous held note's;
+- `--no-config`: no MCM / bend range RPNs (the synth is configured otherwise).
 
 ## Automated runs (headless, offscreen)
 
@@ -120,12 +146,16 @@ An optional `"req"` is echoed in the response (`"id"` is the touch id).
     python3 -m unittest discover -s tests -t .
 
 The GUI tests run offscreen (the test sets QT_QPA_PLATFORM=offscreen); the ALSA test is skipped
-without a sequencer.
+without a usable sequencer; `tests/test_no_qt.py` checks that the core imports with PySide6
+blocked. The tests need no config and no writable home.
 
 ## Tools
 
-`tools/touch_probe.py` measures what a touchscreen reports through evdev (rate, pressure, contact
-size, jitter); see its `--help`.
+`ease-mpe-touch-probe` (or `python3 -m ease_mpe.touch_probe`) measures what a touchscreen reports
+through evdev (rate, pressure, contact size, jitter); see its `--help`.
+
+`examples/embed_minimal.py`: a minimal host embedding the keygrid (doc/EMBEDDING.md);
+`examples/zyncore_midi_out.py`: the MIDI output adapter for zynthian's lib_zyncore (a stub).
 
 ## License
 
