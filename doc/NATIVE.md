@@ -107,7 +107,7 @@ from its ctypes structs. The ABI version is 1 (`EASEMPE_ABI_VERSION`, soname
   unit drops it): a limits entry such as `@audio - rtprio 95` in
   `/etc/security/limits.d/`, or `LimitRTPRIO=60` (or more) in the service's systemd unit.
   The app's status bar shows the result. It sleeps in `poll()` on the device and an eventfd.
-- **Control calls** (`set_table`, `set_transform`, `enable`, `touch`, `send_config`,
+- **Control calls** (`set_table`, `set_transform`, `enable`, `set_device_input`, `touch`, `send_config`,
   `release_all`, `reset`, `feed_events`) may come from any thread. They post a command to a
   queue (a mutex with priority inheritance, held only to copy the command) and wake the engine
   thread. Commands run in posting order, between two device frames, so a table swap is atomic
@@ -115,8 +115,14 @@ from its ctypes structs. The ABI version is 1 (`EASEMPE_ABI_VERSION`, soname
 - **Without the engine thread** (before `easempe_start`, after `easempe_stop`) the commands wait
   until `easempe_sync` runs them on the caller's thread. The tests and the parity runs use this:
   no threads, fully deterministic.
-- **The JACK process callback** never takes a lock and never allocates: it reads a lock-free
-  single-producer single-consumer ring (`src/ring.h`) the engine thread fills.
+- **The JACK process callback** is wait-free: no lock, no allocation, no syscall, no logging;
+  it reads a lock-free single-producer single-consumer ring (`src/ring.h`) the engine thread
+  fills and counts in relaxed atomics. Its thread is JACK's: realtime only if the process may use
+  realtime priority (`RLIMIT_RTPRIO`, memlock). `easempe_stats` reports `jack_server_realtime`
+  (`jack_is_realtime()`) and `jack_sched_policy` / `jack_sched_priority` (the process thread's
+  `pthread_getschedparam` via `jack_client_thread_id`); the app's status bar warns when the
+  callback isn't SCHED_FIFO/RR: it then misses cycles (jackd logs "client = ease-mpe was not
+  finished", xruns).
 - **The drawing state** is a sequence lock: the engine thread writes it without waiting, readers
   copy it and retry if it changed meanwhile. `easempe_state_seq` is one atomic load: the UI polls
   it at its frame rate and copies the state only when it moved.
@@ -218,6 +224,64 @@ window's position, so the evdev path needs the window **fullscreen on the touch 
 window coordinates are screen coordinates); zynthian always is. The standalone window sends its
 grid rect from QML (`setGridGeometry`) whenever it changes.
 
+### Fullscreen (the standalone app, `ease_mpe/screenfit.py`)
+
+A compositor may not honour the fullscreen request: niri opened the window as a 640 × 800 tile
+on the Duet's 1280 × 800 output (zynthian's niri session opens other windows floating, and its
+workspace helper toggles fullscreen on new windows, which undoes a fullscreen the app got
+itself). The evdev touches are mapped to the whole screen, so the grid and the touches no longer
+matched. With a touch device the app therefore compares its window with its screen (the size;
+the position where Qt knows it) on every resize, move, screen change and fullscreen toggle,
+after 0.4 s of quiet:
+
+1. **covers the screen**: the device plays (as before);
+2. **doesn't, and should be fullscreen** (`--fullscreen` or F11 on) **under niri**
+   (`NIRI_SOCKET`): the app asks niri over its IPC socket (JSON lines, done in Python):
+   `"Windows"` finds our window by PID (else the app id `ease-mpe`); `"Workspaces"` and
+   `"Outputs"` give its output's logical size; only if niri sees the window smaller than that
+   (niri's `FullscreenWindow` toggles) it sends `{"Action": {"FullscreenWindow": {"id": N}}}`.
+   It checks again after a second, at most twice per mismatch;
+3. meanwhile, and if that fails or isn't possible (another compositor, windowed on purpose):
+   where Qt knows the window's position (X11, eglfs) the touches are **mapped through the
+   window's geometry**; on Wayland the device's touches are switched off
+   (`easempe_set_device_input(engine, 0)`; the engine keeps playing, fed by Qt's touch points
+   through `easempe_touch`) — the **Qt touch fallback**. The status bar says which, e.g. "window
+   not fullscreen (asked niri for fullscreen): Qt touch input, not evdev".
+
+When the window covers the screen again, the device plays again (fingers already down wait
+until they lift). Tests: `tests/test_screenfit.py` (a fake niri socket),
+`tests/test_native.py` `ScreenFitBridgeTest`.
+
+### Starting it from SSH (`ease-mpe-session`)
+
+A program started from an SSH shell dies with the session unless detached, lacks the session's
+Wayland environment, and on Nura gets no realtime priority (the SSH login has `RLIMIT_RTPRIO`
+0, the kiosk session and the user's systemd manager `LimitRTPRIO=95`): JACK's callback and the
+engine then run without SCHED_FIFO and JACK logs xruns. `ease-mpe-session` (also `python3 -m
+ease_mpe.session`) starts ease-mpe in the running session, logs to
+`~/.local/state/ease-mpe/session.log` and keeps a pid file for `--stop` / `--replace`:
+
+```
+ease-mpe-session --status        # the session's sockets, what each way gets (evdev access, RTPRIO)
+ease-mpe-session --jack-connect AMYX_Modal_Synth-01:midi_in -- --native-device auto --rotation 90 --fullscreen
+ease-mpe-session --stop
+```
+
+It finds `XDG_RUNTIME_DIR` (`/run/user/UID`), the Wayland display and niri's socket
+(`niri.<display>.<pid>.sock`), and starts through (`--via`):
+
+- `niri`: niri's IPC `Spawn`: a child of the compositor with its environment and limits;
+- `systemd`: `systemd-run --user --unit=ease-mpe-session -p LimitRTPRIO=95` with the
+  environment passed in;
+- `setsid`: a new session of the calling shell's process (its groups and limits).
+
+`auto` takes niri when it has what is needed, then systemd, then setsid: the first with access
+to the touchscreen (when `--native-device` is given) and realtime, else the first with the access.
+It warns about a missing realtime priority or device access. **Groups are set at login:** on
+the Duet the user was added to `input` after the kiosk session and the user manager started, so
+only the SSH login could read `/dev/input` (and only it had no realtime); a new session (or
+the udev rule below) gives both.
+
 ## Enable, release, reset: what is sent
 
 Evdev bypasses the compositor: the engine also sees touches meant for other screens, menus or
@@ -289,7 +353,7 @@ rt_priority=60)` wraps an engine: `start`, `stop`, `close`, `set_table(grid, set
 size=None)`, `sync`, `seq`,
 `state()`, `read_monitor()`, `stats()`, `device_info()`, `connect(port)`; for the replay
 `set_device_info(native.device_info(...))` and `feed_events([(sec, usec, type, code, value),
-...])`; `native.map_point(transform, info, x, y)` is the C transform; `native.list_devices()`,
+...])`; `set_device_input(on)` (the Qt touch fallback); `native.map_point(transform, info, x, y)` is the C transform; `native.list_devices()`,
 `native.find_device()` the devices; `stats()` adds `sched` ("SCHED_FIFO", "SCHED_OTHER",
 "none") and `rt_error_text`.
 
@@ -305,7 +369,8 @@ with `detach_native()`:
   a host without the bridge calls it at its frame rate;
 - detached (or without the library), everything is the Python path as before.
 
-The QML side (the bridge): `nativeInput` (true while the engine reads a device: bind
+The QML side (the bridge): `nativeInput` (true while the engine reads a device and plays its
+touches, false in the Qt touch fallback: bind
 `KeyGrid.inputEnabled: !bridge.nativeInput`), `setGridGeometry(x, y, w, h, screenW, screenH)`,
 `setScreenActive(bool)` (enables the engine). The standalone window enables it while it is
 visible and active (with a device) or visible (without one).

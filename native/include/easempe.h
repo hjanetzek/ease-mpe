@@ -248,7 +248,11 @@ typedef struct easempe_stats {
     int32_t sched_priority;     /* its priority (0 for SCHED_OTHER) */
     int32_t rt_error;           /* why SCHED_FIFO was refused (an errno, EPERM: no RLIMIT_RTPRIO);
                                    0: granted or not asked */
-    int32_t reserved[9];
+    int32_t jack_server_realtime;  /* jack_is_realtime(): the server runs realtime */
+    int32_t jack_sched_policy;  /* JACK's process thread for our client: as sched_policy (-1 unknown);
+                                   not SCHED_FIFO/RR: the callback misses cycles (xruns) */
+    int32_t jack_sched_priority;
+    int32_t reserved[6];
     char jack_client[64];       /* the client's actual name */
 } easempe_stats;
 
@@ -291,6 +295,12 @@ int easempe_set_transform(easempe *engine, const easempe_transform *transform);
 /* Play only while the grid is visible and on top. Disabling releases every held note
  * (release_all); touches already down when enabled are ignored until they lift. */
 int easempe_enable(easempe *engine, int enabled);
+
+/* Whether the device's touches play (default 1). Off: the device's held touches are released
+ * and its touches ignored, the device stays open; easempe_touch still plays (a host falls back to
+ * its own touch input, e.g. when the window doesn't cover the screen). On again: fingers already
+ * down are ignored until they lift. */
+int easempe_set_device_input(easempe *engine, int on);
 
 /* Python's Instrument.start(): forgets the last expression values sent; if send_config, the MCM
  * (RPN 6 on the master) and the bend ranges (RPN 0), see doc/NATIVE.md "What is sent". */

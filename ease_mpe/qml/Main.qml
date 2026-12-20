@@ -38,7 +38,14 @@ ApplicationWindow {
     Shortcut { sequence: "F2"; onActivated: ease.monitorVisible = !ease.monitorVisible }
     Shortcut { sequence: "S"; onActivated: ease.settingsVisible = !ease.settingsVisible }
     Shortcut { sequence: "Ctrl+M"; onActivated: ease.sendConfig() }
-    Shortcut { sequence: "F11"; onActivated: window.visibility = window.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
+    // F11: the wish is kept in the bridge (the screen fit asks the compositor only while it holds)
+    Shortcut {
+        sequence: "F11"
+        onActivated: {
+            ease.wantFullscreen = !ease.wantFullscreen
+            window.visibility = ease.wantFullscreen ? Window.FullScreen : Window.Windowed
+        }
+    }
 
     // The settings bar lies over the grid while open when pushing the grid down would leave its
     // rows lower than a touch target (small windows, e.g. 480 x 320)

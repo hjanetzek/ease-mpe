@@ -782,6 +782,68 @@ static void test_replay(void)
     easempe_destroy(e);
 }
 
+/* The device input switched off (the Qt touch fallback): the device's touches end and are
+ * ignored, easempe_touch plays; on again, a finger already down waits until it lifts */
+static void test_device_input(void)
+{
+    table_buf b;
+    bytes_log l = {0};
+    easempe *e = replay_engine(&l, &b);
+    easempe_state st;
+    easempe_enable(e, 1);
+    replay r = {.t_us = 1000000};
+    ev(&r, EV_ABS, ABS_MT_SLOT, 0);
+    ev(&r, EV_ABS, ABS_MT_TRACKING_ID, 7);
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 300);
+    ev(&r, EV_ABS, ABS_MT_POSITION_Y, 10560);
+    syn(&r);
+    easempe_feed_events(e, r.ev, r.n);
+    easempe_sync(e);
+    CHECK_EQ(l.count, 4);
+    l.len = 0;
+    l.count = 0;
+    easempe_set_device_input(e, 0);
+    easempe_sync(e);
+    LOG_IS(&l, 0x81, 48, 64);
+    r.n = 0;
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 900);  /* the held finger moves: ignored */
+    syn(&r);
+    ev(&r, EV_ABS, ABS_MT_SLOT, 1);          /* a new finger: ignored */
+    ev(&r, EV_ABS, ABS_MT_TRACKING_ID, 8);
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 300);
+    ev(&r, EV_ABS, ABS_MT_POSITION_Y, 10560);
+    syn(&r);
+    easempe_feed_events(e, r.ev, r.n);
+    easempe_sync(e);
+    LOG_EMPTY(&l);
+    easempe_touch(e, EASEMPE_DOWN, 1, 0.5, 0.5, -1, -1);  /* the host's touches play */
+    easempe_sync(e);
+    CHECK_EQ(l.count, 4);
+    easempe_get_state(e, &st);
+    CHECK_EQ(st.touch_count, 1);
+    CHECK_EQ(st.touches[0].from_device, 0);
+    l.len = 0;
+    l.count = 0;
+    easempe_set_device_input(e, 1);
+    r.n = 0;
+    ev(&r, EV_ABS, ABS_MT_SLOT, 1);
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 600);  /* down since before: still ignored */
+    syn(&r);
+    ev(&r, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    syn(&r);
+    ev(&r, EV_ABS, ABS_MT_TRACKING_ID, 9);   /* a new touch in slot 1 plays */
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 300);
+    ev(&r, EV_ABS, ABS_MT_POSITION_Y, 10560);
+    syn(&r);
+    easempe_feed_events(e, r.ev, r.n);
+    easempe_sync(e);
+    CHECK_EQ(l.count, 4);
+    easempe_get_state(e, &st);
+    CHECK_EQ(st.touch_count, 2);
+    CHECK_EQ(st.touches[1].id, 9);
+    easempe_destroy(e);
+}
+
 /* The engine thread: the same replay with the thread running */
 static void test_replay_threaded(void)
 {
@@ -873,6 +935,7 @@ int main(void)
     test_caps();
     test_list();
     test_replay();
+    test_device_input();
     test_replay_threaded();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

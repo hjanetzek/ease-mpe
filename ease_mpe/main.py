@@ -315,6 +315,10 @@ def main(argv=None) -> int:
         status = f"native: libeasempe {native.library_path()}, thread {sched}, device {args.native_device or 'none'}"
         if args.jack:
             status += f", JACK {stats['jack_client'] + ':mpe_out' if stats['jack_active'] else 'not available'}"
+            if stats["jack_active"]:
+                status += f" ({stats['jack_sched']} {stats['jack_sched_priority']})" if stats["jack_realtime"] else \
+                    (" (WARNING: JACK callback not realtime: xruns likely; start it from the session, e.g. "
+                     "ease-mpe-session, or raise RLIMIT_RTPRIO)")
             for target in args.jack_connect:
                 try:
                     engine.connect(target)
@@ -362,6 +366,41 @@ def run_headless(loop, args, session, cleanup) -> int:
         cleanup()
 
 
+def start_screen_fit(app, window, bridge, loop):
+    """With the native engine reading a touch device: watch that the window covers its screen
+    (screenfit.py; niri's IPC, else the window's geometry or Qt's touches). None otherwise."""
+    engine = bridge.instrument.native
+    if engine is None or not engine.device:
+        return None
+    from .screenfit import Geometry, NiriIpc, ScreenFit
+    position_known = app.platformName() not in ("wayland", "wayland-egl")
+    fit = ScreenFit(bridge.set_fit, loop.call_later, niri=NiriIpc.from_env(), app_id=app.desktopFileName(),
+                    want_fullscreen=lambda: bridge.wantFullscreen, log=bridge.log)
+
+    def changed(*_):
+        screen = window.screen()
+        if screen is None or not window.isVisible():
+            return
+        sg = screen.geometry()
+        fit.update(Geometry((window.x(), window.y(), window.width(), window.height()),
+                            (sg.x(), sg.y(), sg.width(), sg.height()), position_known))
+
+    for signal_ in (window.widthChanged, window.heightChanged, window.xChanged, window.yChanged,
+                    window.visibilityChanged, window.screenChanged):
+        signal_.connect(changed)
+    watched = []
+
+    def watch_screen(*_):
+        screen = window.screen()
+        if screen is not None and screen not in watched:
+            watched.append(screen)
+            screen.geometryChanged.connect(changed)
+        changed()
+    window.screenChanged.connect(watch_screen)
+    watch_screen()
+    return fit
+
+
 def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
     from PySide6.QtCore import QTimer, QUrl
     from PySide6.QtQml import QQmlApplicationEngine
@@ -381,8 +420,10 @@ def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
         w, h = (int(v) for v in args.size.lower().split("x"))
         window.setWidth(w)
         window.setHeight(h)
+    bridge.wantFullscreen = args.fullscreen
     if args.fullscreen:
         window.showFullScreen()
+    fit = start_screen_fit(app, window, bridge, loop)
 
     def grab(path: str) -> None:
         window.grabWindow().save(path)

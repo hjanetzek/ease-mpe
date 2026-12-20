@@ -118,7 +118,9 @@ class Stats(ctypes.Structure):
                 ("device_open", ctypes.c_int32), ("events_read", ctypes.c_uint64), ("syn_dropped", ctypes.c_uint64),
                 ("midi_sent", ctypes.c_uint64), ("jack_dropped", ctypes.c_uint64), ("jack_late", ctypes.c_uint64),
                 ("jack_clock", ctypes.c_uint64), ("sched_policy", ctypes.c_int32), ("sched_priority", ctypes.c_int32),
-                ("rt_error", ctypes.c_int32), ("reserved", ctypes.c_int32 * 9), ("jack_client", ctypes.c_char * 64)]
+                ("rt_error", ctypes.c_int32), ("jack_server_realtime", ctypes.c_int32),
+                ("jack_sched_policy", ctypes.c_int32), ("jack_sched_priority", ctypes.c_int32),
+                ("reserved", ctypes.c_int32 * 6), ("jack_client", ctypes.c_char * 64)]
 
 
 class MidiMessage(ctypes.Structure):
@@ -169,6 +171,7 @@ def _bind(lib) -> None:
         "easempe_set_table": (c.c_int, [eng, c.POINTER(Table)]),
         "easempe_set_transform": (c.c_int, [eng, c.POINTER(Transform)]),
         "easempe_enable": (c.c_int, [eng, c.c_int]),
+        "easempe_set_device_input": (c.c_int, [eng, c.c_int]),
         "easempe_send_config": (c.c_int, [eng]),
         "easempe_release_all": (c.c_int, [eng]),
         "easempe_reset": (c.c_int, [eng]),
@@ -410,6 +413,7 @@ class NativeEngine:
         if not self._handle:
             raise NativeError("easempe_create failed")
         self.device = device
+        self.device_input = True
         self._state = State()
         self._table_keep = None
         self._lock = threading.Lock()
@@ -451,6 +455,12 @@ class NativeEngine:
 
     def enable(self, enabled: bool) -> None:
         self._lib.easempe_enable(self.handle, int(bool(enabled)))
+
+    def set_device_input(self, on: bool) -> None:
+        """Whether the device's touches play (default on); off: its held touches end, touches
+        given to ``touch`` still play (the Qt touch fallback, screenfit.py)."""
+        self.device_input = bool(on)
+        self._lib.easempe_set_device_input(self.handle, int(bool(on)))
 
     def send_config(self) -> None:
         self._lib.easempe_send_config(self.handle)
@@ -510,6 +520,8 @@ class NativeEngine:
         result["jack_client"] = s.jack_client.decode()
         result["sched"] = {1: "SCHED_FIFO", 2: "SCHED_RR", 0: "SCHED_OTHER"}.get(s.sched_policy, "none")
         result["rt_error_text"] = os.strerror(s.rt_error) if s.rt_error else ""
+        result["jack_sched"] = {1: "SCHED_FIFO", 2: "SCHED_RR", 0: "SCHED_OTHER"}.get(s.jack_sched_policy, "unknown")
+        result["jack_realtime"] = s.jack_sched_policy in (1, 2)
         return result
 
     def device_info(self) -> dict | None:

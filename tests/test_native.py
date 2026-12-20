@@ -386,6 +386,53 @@ class EngineTest(unittest.TestCase):
 
 
 @unittest.skipUnless(available(), "libeasempe not available")
+class ScreenFitBridgeTest(unittest.TestCase):
+    """The bridge applies the screen fit: the Qt fallback switches the device's touches off and
+    the grid's own input on; the mapped mode offsets the transform by the window's position."""
+
+    def test_fallback(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PySide6.QtGui import QGuiApplication
+        except ImportError:
+            self.skipTest("no PySide6")
+        from ease_mpe.qt_bridge import EaseBridge
+        from ease_mpe.screenfit import MODE_DEVICE, MODE_MAPPED, MODE_QT, Geometry
+        QGuiApplication.instance() or QGuiApplication([])
+        got = []
+        engine = native.NativeEngine(device="/nonexistent/event99", sink=lambda t, data: got.append(data))
+        try:
+            inst = Instrument(None, Settings())
+            inst.attach_native(engine, send_config=False)
+            bridge = EaseBridge(inst)
+            bridge._tick()
+            self.assertTrue(bridge.nativeInput)
+            bridge.set_fit(MODE_QT, Geometry((0, 0, 640, 800), (0, 0, 1280, 800)), "window not fullscreen")
+            self.assertFalse(bridge.nativeInput)
+            self.assertFalse(engine.device_input)
+            self.assertIn("window not fullscreen", bridge.statusText)
+            # Qt's touches play through the engine
+            engine.enable(True)
+            bridge.touchDown(1, 0.5, 0.5)
+            engine.sync()
+            self.assertEqual(len(got), 4)
+            calls = []
+            engine.set_transform = lambda **kw: calls.append(kw)
+            bridge.setGridGeometry(0, 50, 640, 700, 640, 800)
+            bridge.set_fit(MODE_MAPPED, Geometry((100, 20, 640, 800), (0, 0, 1280, 800), True), "mapped")
+            self.assertTrue(engine.device_input)
+            self.assertEqual(calls[-1]["screen"], (1280, 800))
+            self.assertEqual(calls[-1]["grid_rect"], (100, 70, 640, 700))
+            bridge.set_fit(MODE_DEVICE, Geometry((0, 0, 1280, 800), (0, 0, 1280, 800)), "")
+            self.assertTrue(bridge.nativeInput)
+            self.assertEqual(calls[-1]["screen"], (640, 800))
+            bridge.detach()
+        finally:
+            engine.close()
+
+
+@unittest.skipUnless(available(), "libeasempe not available")
 class AppTest(unittest.TestCase):
     """The standalone app with and without the native engine: the same scripted touches give the
     same MIDI and the same touches in the dump (headless, and offscreen with the window)."""

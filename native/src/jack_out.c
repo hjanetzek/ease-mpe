@@ -6,6 +6,8 @@
 #include "jack_out.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +61,8 @@ struct jack_out {
     _Atomic int active;
 };
 
+/* The process callback runs on JACK's thread: wait-free (no locks, no allocation, no syscalls,
+ * no logging): the SPSC ring's atomics, JACK's buffer calls and relaxed counters only. */
 static int process(jack_nframes_t nframes, void *arg)
 {
     jack_out *j = arg;
@@ -76,12 +80,12 @@ static int process(jack_nframes_t nframes, void *arg)
         if (jack_midi_event_write(buf, off, m->data, m->len) != 0) {
             if (jack_midi_get_event_count(buf) > 0)
                 break;  /* the buffer is full: the rest in the next cycle */
-            atomic_fetch_add(&j->stats->dropped, 1);
+            atomic_fetch_add_explicit(&j->stats->dropped, 1, memory_order_relaxed);
         } else {
             if (late)
-                atomic_fetch_add(&j->stats->late, 1);
+                atomic_fetch_add_explicit(&j->stats->late, 1, memory_order_relaxed);
             if (clock)
-                atomic_fetch_add(&j->stats->clock, 1);
+                atomic_fetch_add_explicit(&j->stats->clock, 1, memory_order_relaxed);
             prev = off;
         }
         spsc_drop(&j->ring);
@@ -179,6 +183,19 @@ void jack_out_drain(jack_out *j, int timeout_ms)
 int jack_out_active(jack_out *j)
 {
     return j != NULL && atomic_load(&j->active);
+}
+
+void jack_out_realtime(jack_out *j, int *server_rt, int *policy, int *priority)
+{
+    *server_rt = jack_is_realtime(j->client);
+    *policy = -1;
+    *priority = 0;
+    struct sched_param sp;
+    int pol;
+    if (pthread_getschedparam(jack_client_thread_id(j->client), &pol, &sp) == 0) {
+        *policy = pol;
+        *priority = sp.sched_priority;
+    }
 }
 
 const char *jack_out_name(jack_out *j)

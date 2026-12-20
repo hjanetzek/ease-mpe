@@ -90,6 +90,11 @@ class EaseBridge(QObject):
         """The native engine's transform settings besides the geometry (native.make_transform's
         rotation, flip_x, flip_y, matrix)."""
         self._geometry = None
+        self._fit_mode = None
+        self._fit_offset = (0.0, 0.0)
+        self._fit_screen = None
+        self._fit_note = ""
+        self._want_fullscreen = False
         instrument.add_listener(self._on_change)
         instrument.monitor = self._on_midi
         self._rebuild_cells()
@@ -204,9 +209,44 @@ class EaseBridge(QObject):
 
     @Property(bool, notify=nativeChanged)
     def nativeInput(self):
-        """True while the native engine reads a touch device: KeyGrid's own input goes off."""
+        """True while the native engine reads a touch device and plays its touches: KeyGrid's own
+        input goes off (false in the Qt touch fallback, screenfit.MODE_QT)."""
         engine = self.instrument.native
-        return engine is not None and bool(engine.device)
+        return engine is not None and bool(engine.device) and engine.device_input
+
+    def set_fit(self, mode: str, geometry, note: str) -> None:
+        """The screen fit's decision (screenfit.ScreenFit): MODE_DEVICE (the window covers the
+        screen), MODE_MAPPED (the device plays through the window's geometry), MODE_QT (the
+        device's touches off, Qt's play); the note goes to the status line."""
+        from .screenfit import MODE_MAPPED, MODE_QT
+        self._fit_mode = mode
+        self._fit_note = note
+        if mode == MODE_MAPPED and geometry is not None:
+            self._fit_offset = geometry.offset()
+            self._fit_screen = (geometry.screen[2], geometry.screen[3])
+        else:
+            self._fit_offset = (0.0, 0.0)
+            self._fit_screen = None
+        engine = self.instrument.native
+        if engine is not None and engine.device:
+            engine.set_device_input(mode != MODE_QT)
+        self._push_transform()
+        if note:
+            self.log(note)
+        self.nativeChanged.emit()
+        self.statusChanged.emit()
+
+    def _get_want_fullscreen(self):
+        return self._want_fullscreen
+
+    def _set_want_fullscreen(self, on):
+        if on != self._want_fullscreen:
+            self._want_fullscreen = bool(on)
+            self.wantFullscreenChanged.emit()
+
+    wantFullscreenChanged = Signal()
+    wantFullscreen = Property(bool, _get_want_fullscreen, _set_want_fullscreen, notify=wantFullscreenChanged)
+    """The window should be fullscreen (--fullscreen, F11): the screen fit asks the compositor."""
 
     @Slot(float, float, float, float, float, float)
     def setGridGeometry(self, x, y, width, height, screen_width, screen_height):
@@ -219,6 +259,9 @@ class EaseBridge(QObject):
         if engine is None or self._geometry is None:
             return
         x, y, w, h, sw, sh = self._geometry
+        if self._fit_screen is not None:  # the window's geometry on its screen (MODE_MAPPED)
+            x, y = x + self._fit_offset[0], y + self._fit_offset[1]
+            sw, sh = self._fit_screen
         if w > 0 and h > 0 and sw > 0 and sh > 0:
             engine.set_transform(screen=(sw, sh), grid_rect=(x, y, w, h), **self.native_transform)
 
@@ -299,6 +342,8 @@ class EaseBridge(QObject):
     @Property(str, notify=statusChanged)
     def statusText(self):
         parts = [self._midi_status, self.zoneText]
+        if self._fit_note:
+            parts.append(self._fit_note)
         if self._message:
             parts.append(self._message)
         return "   |   ".join(parts)

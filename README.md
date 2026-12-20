@@ -180,6 +180,18 @@ blocked. The tests need no config and no writable home.
 
 ## Tools
 
+`ease-mpe-session` (or `python3 -m ease_mpe.session`) starts ease-mpe in the running graphical
+session from another shell (SSH): detached, with the session's Wayland/niri environment, through
+niri's spawn, a `systemd-run --user` unit or setsid, logging to a file; `--status` shows which
+way gets the touchscreen and realtime priority, `--stop` ends it (doc/NATIVE.md "Starting it
+from SSH"):
+
+    ease-mpe-session --jack-connect "Surge XT:midi_in" -- --native-device auto --rotation 90 --fullscreen
+
+With `--native-device` the window must cover the screen: if the compositor didn't make it
+fullscreen, the app asks niri (its IPC), else maps the touches through the window or falls back
+to Qt's touch input, with a note in the status line (doc/NATIVE.md "Fullscreen").
+
 `ease-mpe-touch-probe` (or `python3 -m ease_mpe.touch_probe`) measures what a touchscreen reports
 through evdev (rate, pressure, contact size, jitter); see its `--help`.
 

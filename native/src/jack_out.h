@@ -36,6 +36,8 @@ int jack_out_push(jack_out *j, const easempe_midi_message *msg);
 /* Wait (up to timeout_ms) until the process callback took everything queued. */
 void jack_out_drain(jack_out *j, int timeout_ms);
 int jack_out_active(jack_out *j);
+/* Whether the server runs realtime, and the process thread's scheduling (policy -1: unknown). */
+void jack_out_realtime(jack_out *j, int *server_rt, int *policy, int *priority);
 const char *jack_out_name(jack_out *j);
 int jack_out_connect(jack_out *j, const char *destination);
 #endif

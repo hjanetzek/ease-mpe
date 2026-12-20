@@ -144,6 +144,7 @@ int main(void)
     char expect[96];
     snprintf(expect, sizeof expect, "ease-mpe-%s", suffix);
     CHECK(st.jack_active && strcmp(st.jack_client, expect) == 0);
+    CHECK(st.jack_sched_policy >= 0);  /* the process thread's scheduling is known */
     snprintf(expect, sizeof expect, "ease-mpe-%s-2", suffix);
     CHECK(st2.jack_active && strcmp(st2.jack_client, expect) == 0);
     easempe_destroy(e2);

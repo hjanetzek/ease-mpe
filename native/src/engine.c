@@ -36,7 +36,7 @@
 
 enum {
     CMD_TOUCH, CMD_EVENT, CMD_DEVINFO, CMD_TABLE, CMD_TRANSFORM, CMD_ENABLE, CMD_CONFIG, CMD_RELEASE,
-    CMD_RESET,
+    CMD_RESET, CMD_DEVICE_INPUT,
 };
 
 typedef struct command {
@@ -83,6 +83,7 @@ struct easempe {
     int fd;
     uint64_t retry_at;
     int enabled;
+    int device_input;           /* the device's touches play (easempe_set_device_input) */
     int32_t ignored[MAX_IGNORED];
     int nignored;
     uint64_t now_us;
@@ -244,7 +245,7 @@ static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_
     }
     if (i >= 0)
         return;
-    if (!e->enabled) {
+    if (!e->enabled || !e->device_input) {
         if (kind == EASEMPE_DOWN)
             ignore(e, id);  /* down while disabled: ignored until it lifts */
         return;
@@ -400,6 +401,21 @@ static void execute(easempe *e, command *c)
         e->enabled = c->u.enabled != 0;
         publish(e);
         break;
+    case CMD_DEVICE_INPUT:
+        if (c->u.enabled && !e->device_input) {
+            /* As enabling: the fingers down now are ignored until they lift */
+            for (int i = 0; i < e->parser.nslots; i++)
+                if (e->parser.slots[i].reported != -1)
+                    ignore(e, e->parser.slots[i].reported);
+        } else if (!c->u.enabled && e->device_input) {
+            drop_device_touches(e);
+            for (int i = 0; i < e->parser.nslots; i++)
+                if (e->parser.slots[i].reported != -1)
+                    ignore(e, e->parser.slots[i].reported);
+        }
+        e->device_input = c->u.enabled != 0;
+        publish(e);
+        break;
     case CMD_CONFIG:
         model_start(&e->m);
         break;
@@ -539,6 +555,7 @@ easempe *easempe_create(const easempe_config *config)
         snprintf(e->suffix, sizeof e->suffix, "%s", config->jack_suffix);
     e->cfg.device = NULL;
     e->cfg.jack_suffix = NULL;
+    e->device_input = 1;
     e->queue = calloc(QUEUE_SIZE, sizeof(command));
     e->wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (e->queue == NULL || e->wakefd < 0 || spsc_init(&e->monitor, MONITOR_SIZE, sizeof(easempe_midi_message)) != 0) {
@@ -676,6 +693,13 @@ int easempe_enable(easempe *e, int enabled)
     return post(e, &c);
 }
 
+int easempe_set_device_input(easempe *e, int on)
+{
+    command c = {.type = CMD_DEVICE_INPUT};
+    c.u.enabled = on != 0;
+    return post(e, &c);
+}
+
 int easempe_send_config(easempe *e)
 {
     command c = {.type = CMD_CONFIG};
@@ -745,6 +769,7 @@ int easempe_get_stats(easempe *e, easempe_stats *s)
     s->realtime = e->realtime;
     s->rt_error = e->rt_error;
     s->sched_policy = -1;
+    s->jack_sched_policy = -1;
     if (s->running) {
         int policy;
         struct sched_param sp;
@@ -764,6 +789,13 @@ int easempe_get_stats(easempe *e, easempe_stats *s)
     s->jack_active = jack_out_active(e->jack);
     if (e->jack != NULL)
         snprintf(s->jack_client, sizeof s->jack_client, "%s", jack_out_name(e->jack));
+    if (s->jack_active) {
+        int server_rt, policy, priority;
+        jack_out_realtime(e->jack, &server_rt, &policy, &priority);
+        s->jack_server_realtime = server_rt;
+        s->jack_sched_policy = policy < 0 ? -1 : policy == SCHED_FIFO ? 1 : policy == SCHED_RR ? 2 : 0;
+        s->jack_sched_priority = priority;
+    }
 #endif
     return 0;
 }
