@@ -1,0 +1,292 @@
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+
+"""The command line and the run: ``python3 -m ease_mpe`` or ``run.sh`` (see ``--help``).
+
+The run scaffolding (the ALSA client with ``--connect``, the QML engine, ``--quit-after`` /
+``--screenshot`` for offscreen runs, ``--no-gui`` on a plain loop, the session with the scripted
+touches, ``--dump`` and ``--control``) is adapted from drivenbymoss-rust
+support/controller_simulator/sim_common/app.py and midi_simulator/main.py.
+"""
+
+import argparse
+import os
+import signal
+import sys
+import time
+
+from . import QML_DIR
+from .control import Controller, Session
+from .instrument import Instrument
+from .scaler import SCALES
+from .settings import LAYOUTS, Settings, SettingsError, Y_MODES
+from .touch import ScriptError, parse_touch
+
+DEFAULT_CLIENT = "ease-mpe"
+DEFAULT_PORT = "MPE out"
+
+
+class _AppendTouch(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            action = parse_touch(values)
+        except ScriptError as ex:
+            raise argparse.ArgumentError(self, str(ex)) from None
+        touches = list(getattr(namespace, "touches", None) or [])
+        touches.append(action)
+        setattr(namespace, "touches", touches)
+
+
+class _Formatter(argparse.ArgumentDefaultsHelpFormatter):
+    """The defaults in the help, except for flags and empty ones."""
+
+    def _get_help_string(self, action):
+        if action.default is None or isinstance(action.default, bool) or action.default == [] \
+                or action.default is argparse.SUPPRESS:
+            return action.help
+        return super()._get_help_string(action)
+
+
+SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", "columns", "rows", "y_mode",
+                "y_drag_range", "in_tune", "velocity", "members", "bend_range")
+
+
+def parse_args(argv=None):
+    d = Settings()
+    p = argparse.ArgumentParser(
+        prog="ease-mpe", description="A touchscreen MPE instrument: an isomorphic keygrid that sends MPE "
+        "(lower zone) through the ALSA sequencer. X bends (glide), Y sends CC74.",
+        formatter_class=_Formatter)
+    g = p.add_argument_group("the grid")
+    g.add_argument("--scale", default=d.scale, choices=tuple(SCALES), metavar="NAME",
+                   help="the scale: " + ", ".join(SCALES))
+    g.add_argument("--tonic", default="C", help="the tonic: a note name (C, F#, Bb) or semitones above C")
+    g.add_argument("--octave", type=int, default=d.octave, help="the octave of the bottom-left cell (3: C3 = 48)")
+    g.add_argument("--layout", default=d.layout, choices=LAYOUTS,
+                   help="chromatic: a column is a semitone; in-key: a column is a scale degree")
+    g.add_argument("--row-offset", type=float, default=d.row_offset, help="the interval from row to row")
+    g.add_argument("--row-unit", default=d.row_unit, choices=("semitones", "steps"),
+                   help="the unit of --row-offset (steps: scale degrees)")
+    g.add_argument("--columns", type=int, default=d.columns, help="cells per row")
+    g.add_argument("--rows", type=int, default=d.rows, help="rows (row 0 at the bottom)")
+    g.add_argument("--hide-outside", action="store_true", help="hide out-of-scale cells (else dimmed)")
+    e = p.add_argument_group("expression")
+    e.add_argument("--y-mode", default=d.y_mode, choices=Y_MODES,
+                   help="Y -> CC74: drag (64 at touch-down, up/down from there) or absolute (in the cell)")
+    e.add_argument("--y-drag-range", type=float, default=d.y_drag_range, help="drag: cell heights for 64 steps of CC74")
+    e.add_argument("--no-snap", action="store_true",
+                   help="the pitch follows the absolute X from the start (default: the note starts in tune, X relative "
+                        "to the touch-down point)")
+    e.add_argument("--in-tune", type=float, default=d.in_tune,
+                   help="the in-tune band around each cell centre (fraction of the cell width, 0..0.9)")
+    e.add_argument("--velocity", type=int, default=d.velocity, help="the fixed Note On velocity")
+    m = p.add_argument_group("MIDI")
+    m.add_argument("--members", type=int, default=d.members, help="member channels of the lower zone (2 .. 1+N)")
+    m.add_argument("--bend-range", type=int, default=d.bend_range, help="member pitch bend range in semitones")
+    m.add_argument("--client-name", default=DEFAULT_CLIENT, help="the ALSA client name")
+    m.add_argument("--port-name", default=DEFAULT_PORT, help="the ALSA output port's name")
+    m.add_argument("--connect", action="append", default=[], metavar="PORT",
+                   help="connect the output to this ALSA port (client:port or a name, e.g. \"Surge XT\"); repeatable")
+    m.add_argument("--no-alsa", action="store_true", help="no ALSA client")
+    m.add_argument("--midi-out-file", default=None, metavar="PATH",
+                   help="also write every message sent as a hex line to PATH (for tests)")
+    r = p.add_argument_group("runs and tests")
+    r.add_argument("--no-gui", action="store_true", help="no window and no Qt: the MIDI, --touch, --dump and --control")
+    r.add_argument("--fullscreen", action="store_true", help="start fullscreen (F11 toggles)")
+    r.add_argument("--size", default=None, help="window size WxH")
+    r.add_argument("--monitor", action="store_true", help="show the MIDI monitor (with --no-gui: print the messages)")
+    r.add_argument("--hide-settings", action="store_true", help="start with the settings bar folded (key S)")
+    r.add_argument("--touch", action=_AppendTouch, metavar="ACTION", dest="touches", default=[],
+                   help="a scripted touch, repeatable, run in order: \"down id=1 x=0.3 y=0.5\", \"move id=1 cell=3,2 "
+                        "fx=0.7\", \"glide id=1 x=0.5 y=0.5 ms=300 steps=10\", \"up id=1\", \"tap cell=0,0\", "
+                        "\"wait 200\" (x/y normalised, y from the top; cell=C,R 0-based, row 0 at the bottom)")
+    r.add_argument("--touch-delay", type=float, default=0.5, help="seconds before the first --touch")
+    r.add_argument("--touch-gap", type=float, default=0.05, help="seconds between the --touch actions")
+    r.add_argument("--quit-when-done", action="store_true",
+                   help="quit (after --screenshot) once the --touch actions have run")
+    r.add_argument("--quit-after", type=float, default=0.0, help="quit after this many seconds")
+    r.add_argument("--screenshot", default=None, metavar="PNG", help="grab the window to this PNG before quitting")
+    r.add_argument("--dump", default=None, metavar="PATH",
+                   help="write the state as JSON to PATH at the end and on SIGUSR1 (README \"State dump\")")
+    r.add_argument("--control", default=None, metavar="SOCKET",
+                   help="listen for commands (JSON lines) on this Unix socket (README \"Control socket\")")
+    return p.parse_args(argv)
+
+
+def settings_from_args(args) -> Settings:
+    values = {key: getattr(args, key) for key in SETTING_ARGS}
+    values["show_outside"] = not args.hide_outside
+    values["snap"] = not args.no_snap
+    return Settings().updated(**values)
+
+
+def open_alsa(args, log):
+    """The ALSA client with the output port, connected to the --connect targets: (seq, port) or
+    (None, None)."""
+    from . import alsa_seq
+    if args.no_alsa:
+        return None, None
+    try:
+        seq = alsa_seq.AlsaSeq(args.client_name, [args.port_name])
+    except alsa_seq.AlsaError as ex:
+        log(f"MIDI: no ALSA sequencer ({ex})")
+        return None, None
+    port = seq.ports[args.port_name]
+    log(f"MIDI: ALSA {seq.client_id}:{port} '{args.client_name}' / '{args.port_name}'")
+    for name in args.connect:
+        target = seq.resolve(name)
+        if target is None:
+            log(f"MIDI: port {name!r} not found")
+            continue
+        try:
+            seq.connect_to(port, target)
+            log(f"MIDI: connected to {target[0]}:{target[1]} ({name})")
+        except alsa_seq.AlsaError as ex:
+            log(f"MIDI: {ex}")
+    return seq, port
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    try:
+        settings = settings_from_args(args)
+    except SettingsError as ex:
+        print(f"ease-mpe: {ex}", file=sys.stderr)
+        return 2
+
+    seq = None
+    port = None
+    out_file = open(args.midi_out_file, "w", encoding="ascii") if args.midi_out_file else None
+
+    def send(data: bytes) -> None:
+        if out_file is not None:
+            out_file.write(data.hex(" ").upper() + "\n")
+            out_file.flush()
+        if seq is not None:
+            try:
+                seq.send(data, port)
+            except Exception as ex:  # noqa: BLE001 - logged, the instrument goes on
+                log(f"MIDI send failed: {ex}")
+
+    instrument = Instrument(send, settings)
+    start = time.monotonic()
+
+    if args.no_gui:
+        from .loop import PlainLoop
+        loop = PlainLoop()
+        bridge = None
+
+        def log(line: str) -> None:
+            if args.monitor or not line.startswith("control:"):
+                print(f"{time.monotonic() - start:8.3f}  {line}", flush=True)
+        if args.monitor:
+            instrument.monitor = lambda data, text: log(f"-> {data.hex(' ').upper():24s} {text}")
+    else:
+        os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Fusion")
+        from PySide6.QtGui import QGuiApplication
+
+        from .loop import QtLoop
+        from .qt_bridge import EaseBridge
+        app = QGuiApplication(sys.argv[:1])
+        app.setApplicationName("ease-mpe")
+        app.setDesktopFileName("ease-mpe")
+        loop = QtLoop(app)
+        bridge = EaseBridge(instrument)
+        bridge.monitorVisible = args.monitor
+        bridge.settingsVisible = not args.hide_settings
+        log = bridge.log
+
+    controller = Controller(instrument, loop, log=log, quit=loop.quit)
+    session = Session(controller, args)
+    try:
+        session.check()
+    except ScriptError as ex:
+        print(f"ease-mpe: {ex}", file=sys.stderr)
+        return 2
+
+    seq, port = open_alsa(args, bridge.post_status if bridge is not None else log)
+    instrument.start()
+
+    def cleanup() -> None:
+        instrument.stop()
+        if seq is not None:
+            seq.close()
+        if out_file is not None:
+            out_file.close()
+
+    if args.no_gui:
+        return run_headless(loop, args, session, cleanup)
+    return run_gui(app, loop, bridge, controller, session, args, cleanup)
+
+
+def run_headless(loop, args, session, cleanup) -> int:
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: loop.quit())
+    if args.screenshot:
+        print("--screenshot: no window with --no-gui", file=sys.stderr)
+    if args.quit_after > 0:
+        loop.call_later(args.quit_after, loop.quit)
+    if args.quit_when_done:
+        session.on_script_done = lambda: loop.call_later(0.05, loop.quit)
+    try:
+        session.start()
+        return loop.run()
+    finally:
+        session.finish()
+        cleanup()
+
+
+def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
+    from PySide6.QtCore import QTimer, QUrl
+    from PySide6.QtQml import QQmlApplicationEngine
+    # Imported so that the root object comes as a QQuickWindow (with grabWindow)
+    from PySide6 import QtQuick  # noqa: F401
+
+    engine = QQmlApplicationEngine()
+    engine.addImportPath(QML_DIR)
+    engine.rootContext().setContextProperty("ease", bridge)
+    engine.load(QUrl.fromLocalFile(os.path.join(QML_DIR, "Main.qml")))
+    if not engine.rootObjects():
+        print("ease-mpe: can't load the QML", file=sys.stderr)
+        cleanup()
+        return 1
+    window = engine.rootObjects()[0]
+    if args.size:
+        w, h = (int(v) for v in args.size.lower().split("x"))
+        window.setWidth(w)
+        window.setHeight(h)
+    if args.fullscreen:
+        window.showFullScreen()
+
+    def grab(path: str) -> None:
+        window.grabWindow().save(path)
+
+    controller.screenshot = grab
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    # Let Python handle signals while Qt runs
+    keepalive = QTimer()
+    keepalive.start(200)
+    keepalive.timeout.connect(lambda: None)
+
+    def finish() -> None:
+        if args.screenshot:
+            grab(args.screenshot)
+            print(f"screenshot: {args.screenshot}")
+        app.quit()
+
+    if args.quit_after > 0:
+        QTimer.singleShot(int(args.quit_after * 1000), finish)
+    if args.quit_when_done:
+        # A few frames later, so that the last touch is drawn
+        session.on_script_done = lambda: QTimer.singleShot(150, finish)
+    try:
+        session.start()
+        return app.exec()
+    finally:
+        session.finish()
+        cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

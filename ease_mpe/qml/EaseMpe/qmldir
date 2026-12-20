@@ -1,0 +1,8 @@
+module EaseMpe
+KeyGrid 1.0 KeyGrid.qml
+KeyCell 1.0 KeyCell.qml
+TouchMarker 1.0 TouchMarker.qml
+TopBar 1.0 TopBar.qml
+StatusBar 1.0 StatusBar.qml
+MidiMonitor 1.0 MidiMonitor.qml
+Palette 1.0 Palette.qml

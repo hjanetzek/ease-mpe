@@ -1,0 +1,387 @@
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+
+"""Remote control and scripted runs, without Qt (README "Control socket"): the commands
+(``Controller``), the Unix socket with JSON lines (``ControlServer``) and what a run does besides
+the GUI (``Session``: the ``--touch`` actions, ``--dump`` at the end and on SIGUSR1,
+``--control``).
+
+Adapted from drivenbymoss-rust support/controller_simulator/sim_common/control.py: the same
+protocol (one JSON request per line, e.g. ``{"cmd": "down", "id": 1, "x": 0.3, "y": 0.5}``; one
+JSON response line, ``{"ok": true, "cmd": ...}`` or ``{"ok": false, "error": ...}``; a command
+answers when it is done), with touch commands instead of the controllers' buttons. An optional
+request id to echo is ``"req"`` here, as ``"id"`` is the touch id.
+"""
+
+import json
+import os
+import signal
+import socket
+import threading
+from typing import Callable
+
+from . import state as ease_state
+from .settings import SettingsError
+from .touch import ScriptError, TouchSource
+
+Reply = Callable[[dict], None]
+
+COMMANDS = {
+    "down": "down id=N (x, y | cell=[C, R], fx, fy): a finger lands",
+    "move": "move id=N (x, y | cell, fx, fy): it moves",
+    "up": "up id=N [x, y | cell]: it lifts",
+    "glide": "glide id=N (x, y | cell) [ms=300] [steps=10]: move there in steps; answers at the end",
+    "tap": "tap (x, y | cell) [id=N] [ms=200]: down, hold, up",
+    "wait": "wait ms=MS: answers after MS",
+    "release_all": "release_all: lift every finger",
+    "config": "config: send the MPE configuration again (for a synth connected after the start)",
+    "set": "set KEY=VALUE ...: change settings (e.g. {\"cmd\": \"set\", \"scale\": \"minor\", \"tonic\": \"D\"})",
+    "settings": "settings: the current settings",
+    "dump": "dump: the state (the --dump JSON)",
+    "screenshot": "screenshot path=PATH: grab the window to a PNG (not with --no-gui)",
+    "help": "help: the commands",
+    "quit": "quit: end the program",
+}
+
+
+def _number(request: dict, key: str, default=None) -> float:
+    value = request.get(key, default)
+    if value is None:
+        raise ScriptError(f"missing {key!r}")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ScriptError(f"{key!r} must be a number, got {value!r}") from None
+
+
+class Controller:
+    """The commands on an instrument; runs on the loop's thread (``loop``: loop.py). Touches go
+    through its own TouchSource into ``instrument.touch``."""
+
+    def __init__(self, instrument, loop, log: Callable[[str], None] | None = None,
+                 screenshot: Callable[[str], None] | None = None, quit: Callable[[], None] | None = None):
+        self.instrument = instrument
+        self.loop = loop
+        self.log = log
+        self.screenshot = screenshot
+        self.quit_hook = quit
+        self.source = TouchSource()
+        self.source.connect(instrument.touch)
+        self._last: dict[int, tuple[float, float]] = {}
+
+    # Positions
+
+    def position(self, request: dict, required: bool = True) -> tuple[float, float] | None:
+        """(x, y) normalised (y from the top) of x/y or cell=[C, R] with fx/fy (0..1, fy from the
+        bottom)."""
+        if "cell" in request:
+            cell = request["cell"]
+            if isinstance(cell, str):
+                cell = cell.split(",")
+            try:
+                col, row = (int(v) for v in cell)
+            except (TypeError, ValueError):
+                raise ScriptError(f"cell must be [C, R], got {request['cell']!r}") from None
+            grid = self.instrument.grid
+            if not (0 <= col < grid.columns and 0 <= row < grid.rows):
+                raise ScriptError(f"no cell {col},{row}: columns 0..{grid.columns - 1}, rows 0..{grid.rows - 1}")
+            fx, fy = _number(request, "fx", 0.5), _number(request, "fy", 0.5)
+            return (col + fx) / grid.columns, 1 - (row + fy) / grid.rows
+        if "x" in request or "y" in request:
+            return _number(request, "x"), _number(request, "y")
+        if required:
+            raise ScriptError("a position: x and y, or cell [C, R]")
+        return None
+
+    def _id(self, request: dict, default=None) -> int:
+        value = request.get("id", default)
+        if value is None:
+            raise ScriptError("missing 'id' (the touch id)")
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ScriptError(f"'id' must be an integer, got {value!r}") from None
+
+    def _ms(self, request: dict, default: float) -> float:
+        ms = _number(request, "ms", default)
+        if ms < 0:
+            raise ScriptError("'ms' must be >= 0")
+        return ms / 1000.0
+
+    # Commands
+
+    def check(self, request: dict) -> None:
+        self._prepare(request)
+
+    def handle(self, request: dict, reply: Reply) -> None:
+        """Run a request, ``reply`` gets the response (maybe later, e.g. after a glide)."""
+        cmd = request.get("cmd") if isinstance(request, dict) else None
+        base = {"cmd": cmd}
+        if isinstance(request, dict) and "req" in request:
+            base["req"] = request["req"]
+
+        def answer(data: dict | None = None, error: str | None = None) -> None:
+            response = dict(base)
+            response["ok"] = error is None
+            if error is not None:
+                response["error"] = error
+            response.update(data or {})
+            reply(response)
+
+        try:
+            run = self._prepare(request)
+        except (ScriptError, SettingsError) as ex:
+            answer(error=str(ex))
+            return
+        if self.log:
+            self.log("control: " + json.dumps(request, ensure_ascii=False))
+        try:
+            run(answer)
+        except (ScriptError, SettingsError) as ex:
+            answer(error=str(ex))
+
+    def _later(self, seconds: float, fn: Callable[[], None]) -> None:
+        if seconds > 0:
+            self.loop.call_later(seconds, fn)
+        else:
+            fn()
+
+    def _down(self, touch_id: int, pos: tuple[float, float]) -> None:
+        self._last[touch_id] = pos
+        self.source.down(touch_id, *pos)
+
+    def _move(self, touch_id: int, pos: tuple[float, float]) -> None:
+        self._last[touch_id] = pos
+        self.source.move(touch_id, *pos)
+
+    def _up(self, touch_id: int, pos: tuple[float, float] | None) -> None:
+        pos = pos or self._last.get(touch_id, (0.0, 0.0))
+        self._last.pop(touch_id, None)
+        self.source.up(touch_id, *pos)
+
+    def _prepare(self, request) -> Callable[[Callable], None]:
+        if not isinstance(request, dict):
+            raise ScriptError("a request is a JSON object with \"cmd\"")
+        cmd = request.get("cmd")
+        if cmd == "down":
+            touch_id, pos = self._id(request), self.position(request)
+            return lambda answer: (self._down(touch_id, pos), answer())
+        if cmd == "move":
+            touch_id, pos = self._id(request), self.position(request)
+            return lambda answer: (self._move(touch_id, pos), answer())
+        if cmd == "up":
+            touch_id, pos = self._id(request), self.position(request, required=False)
+            return lambda answer: (self._up(touch_id, pos), answer())
+        if cmd == "glide":
+            touch_id, pos = self._id(request), self.position(request)
+            seconds = self._ms(request, 300)
+            steps = max(1, int(_number(request, "steps", 10)))
+
+            def glide(answer):
+                start = self._last.get(touch_id)
+                if start is None:
+                    answer(error=f"touch {touch_id} is not down")
+                    return
+
+                def step(i):
+                    t = i / steps
+                    self._move(touch_id, (start[0] + (pos[0] - start[0]) * t, start[1] + (pos[1] - start[1]) * t))
+                    if i < steps:
+                        self._later(seconds / steps, lambda: step(i + 1))
+                    else:
+                        answer()
+                self._later(seconds / steps, lambda: step(1))
+            return glide
+        if cmd == "tap":
+            touch_id, pos = self._id(request, 1), self.position(request)
+            seconds = self._ms(request, 200)
+
+            def tap(answer):
+                self._down(touch_id, pos)
+                self._later(seconds, lambda: (self._up(touch_id, None), answer()))
+            return tap
+        if cmd == "wait":
+            seconds = self._ms(request, 0)
+            return lambda answer: self._later(seconds, answer)
+        if cmd == "release_all":
+            def release(answer):
+                for touch_id in list(self._last):
+                    self._up(touch_id, None)
+                self.instrument.release_all()
+                answer()
+            return release
+        if cmd == "config":
+            return lambda answer: (self.instrument.start(), answer())
+        if cmd == "set":
+            changes = {k: v for k, v in request.items() if k not in ("cmd", "req")}
+            if not changes:
+                raise ScriptError("set: at least one KEY=VALUE")
+            self.instrument.settings.updated(**changes)  # check before running
+
+            def apply(answer):
+                self._last.clear()
+                answer({"settings": self.instrument.apply_settings(**changes).as_dict()})
+            return apply
+        if cmd == "settings":
+            return lambda answer: answer({"settings": self.instrument.settings.as_dict()})
+        if cmd == "dump":
+            return lambda answer: answer({"state": ease_state.full_state(self.instrument)})
+        if cmd == "screenshot":
+            path = request.get("path")
+            if not path:
+                raise ScriptError("missing 'path'")
+            if self.screenshot is None:
+                raise ScriptError("no screenshot without the GUI (--no-gui)")
+            return lambda answer: (self.screenshot(path), answer({"path": path}))
+        if cmd == "help":
+            return lambda answer: answer({"commands": COMMANDS})
+        if cmd == "quit":
+            def quit_it(answer):
+                answer()
+                if self.quit_hook:
+                    self.loop.post(self.quit_hook)
+            return quit_it
+        raise ScriptError(f"unknown command {cmd!r}; commands: {', '.join(COMMANDS)}")
+
+
+class ControlServer:
+    """The Unix socket: one thread per connection reads the lines, the loop runs each request,
+    the connection waits for its response before it reads the next line."""
+
+    def __init__(self, path: str, loop, controller: Controller):
+        self.path = path
+        self.loop = loop
+        self.controller = controller
+        self._sock: socket.socket | None = None
+        self._stopped = False
+
+    def start(self) -> None:
+        if os.path.exists(self.path):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.5)
+            try:
+                probe.connect(self.path)
+                raise OSError(f"{self.path} is in use by another program")
+            except (ConnectionRefusedError, FileNotFoundError):
+                os.unlink(self.path)
+            finally:
+                probe.close()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(self.path)
+        self._sock.listen(4)
+        threading.Thread(target=self._accept, name="control-accept", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._sock.close()
+            self._sock = None
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+    def _accept(self) -> None:
+        sock = self._sock
+        while not self._stopped and sock is not None:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), name="control-conn", daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        lock = threading.Lock()
+
+        def send(response: dict) -> None:
+            with lock:
+                try:
+                    conn.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode())
+                except OSError:
+                    pass
+
+        with conn, conn.makefile("r", encoding="utf-8") as lines:
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    request = json.loads(line)
+                except ValueError as ex:
+                    send({"ok": False, "error": f"not JSON: {ex}"})
+                    continue
+                done = threading.Event()
+
+                def reply(response: dict, done=done) -> None:
+                    send(response)
+                    done.set()
+                self.loop.post(lambda request=request, reply=reply: self.controller.handle(request, reply))
+                while not done.wait(0.5):
+                    if self._stopped:
+                        return
+
+
+class Session:
+    """What a run does besides the window: the scripted touches (``args.touches``), the ``--dump``
+    file (at the end and on SIGUSR1), the ``--control`` socket."""
+
+    def __init__(self, controller: Controller, args):
+        self.controller = controller
+        self.args = args
+        self.server: ControlServer | None = None
+        self.requests = [a.request() for a in getattr(args, "touches", None) or []]
+        self.on_script_done: Callable[[], None] | None = None
+
+    def check(self) -> None:
+        """Raise ScriptError for an action which can't run (before anything runs)."""
+        for request in self.requests:
+            try:
+                self.controller.check(request)
+            except ScriptError as ex:
+                raise ScriptError(f"--touch {request.get('cmd')}: {ex}") from None
+
+    def start(self) -> None:
+        loop = self.controller.loop
+        if getattr(self.args, "dump", None):
+            signal.signal(signal.SIGUSR1, lambda *_: loop.post(self.write_dump))
+        if getattr(self.args, "control", None):
+            self.server = ControlServer(self.args.control, loop, self.controller)
+            try:
+                self.server.start()
+            except OSError as ex:
+                self.server = None
+                raise SystemExit(f"--control {self.args.control}: {ex}") from None
+            if self.controller.log:
+                self.controller.log(f"control: listening on {self.args.control}")
+        if self.requests or self.on_script_done:
+            loop.call_later(getattr(self.args, "touch_delay", 0.0), lambda: self._run(0))
+
+    def _run(self, index: int) -> None:
+        if index >= len(self.requests):
+            if self.on_script_done:
+                self.on_script_done()
+            return
+        log = self.controller.log
+
+        def done(response: dict) -> None:
+            if not response.get("ok") and log:
+                log(f"touch failed: {response.get('error')}")
+            self.controller.loop.call_later(getattr(self.args, "touch_gap", 0.05), lambda: self._run(index + 1))
+        self.controller.handle(self.requests[index], done)
+
+    def write_dump(self) -> None:
+        path = getattr(self.args, "dump", None)
+        if path:
+            ease_state.write_dump(path, ease_state.full_state(self.controller.instrument))
+
+    def finish(self) -> None:
+        """At the end (before the notes are released): the dump file, the socket closed."""
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+        if getattr(self.args, "dump", None):
+            self.write_dump()
+            print(f"dump: {self.args.dump}")

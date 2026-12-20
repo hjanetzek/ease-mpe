@@ -1,0 +1,136 @@
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+
+"""The QML surface offscreen: the window loads, real touch and mouse events on the KeyGrid's
+MultiPointTouchArea reach the instrument, a scripted run writes a screenshot."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Fusion")
+
+try:
+    from PySide6.QtCore import QPoint, Qt, QUrl
+    from PySide6.QtGui import QGuiApplication, QImage
+    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtTest import QTest
+    from PySide6 import QtQuick  # noqa: F401
+    HAVE_QT = True
+except ImportError:  # pragma: no cover
+    HAVE_QT = False
+
+from ease_mpe import QML_DIR
+from ease_mpe.instrument import Instrument
+from ease_mpe.settings import Settings
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 missing")
+class SurfaceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QGuiApplication.instance() or QGuiApplication([])
+
+    def setUp(self):
+        from ease_mpe.qt_bridge import EaseBridge
+        self.sent: list[bytes] = []
+        self.instrument = Instrument(self.sent.append, Settings().updated(columns=8, rows=4))
+        self.bridge = EaseBridge(self.instrument)
+        self.engine = QQmlApplicationEngine()
+        self.engine.addImportPath(QML_DIR)
+        self.engine.rootContext().setContextProperty("ease", self.bridge)
+        self.engine.load(QUrl.fromLocalFile(os.path.join(QML_DIR, "Main.qml")))
+        self.assertTrue(self.engine.rootObjects(), "the QML did not load")
+        self.window = self.engine.rootObjects()[0]
+        self.window.setWidth(1000)
+        self.window.setHeight(600)
+        QTest.qWaitForWindowExposed(self.window)
+        QTest.qWait(50)
+        self.grid = self.window.findChild(QtQuick.QQuickItem, "keyGrid")
+        self.assertIsNotNone(self.grid)
+
+    def tearDown(self):
+        self.window.close()
+        self.engine.deleteLater()
+        QTest.qWait(10)
+
+    def cell_point(self, col: int, row: int, fx=0.5, fy=0.5) -> QPoint:
+        """The window position of a point in a cell (fy from the bottom)."""
+        g = self.grid
+        cw = g.width() / 8
+        ch = g.height() / 4
+        local = g.mapToScene(g.boundingRect().topLeft())
+        return QPoint(round(local.x() + (col + fx) * cw), round(local.y() + (4 - 1 - row + 1 - fy) * ch))
+
+    def notes_on(self):
+        return [(m[0] & 0x0F, m[1]) for m in self.sent if m[0] & 0xF0 == 0x90]
+
+    def test_cells(self):
+        self.assertEqual(self.bridge.columns, 8)
+        self.assertEqual(len(self.bridge.cells), 32)
+
+    def test_mouse_plays(self):
+        QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, self.cell_point(2, 0))
+        QTest.qWait(20)
+        self.assertEqual(self.notes_on(), [(1, 50)])
+        QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.cell_point(2, 0))
+        QTest.qWait(20)
+        self.assertEqual(self.sent[-1], bytes.fromhex("81 32 40"))
+
+    def test_two_touches(self):
+        device = QTest.createTouchDevice()
+        a, b = self.cell_point(0, 0), self.cell_point(4, 1)
+        QTest.touchEvent(self.window, device).press(0, a).press(1, b).commit()
+        QTest.qWait(20)
+        self.assertEqual(sorted(n for _, n in self.notes_on()), [48, 57])
+        self.assertEqual(len({ch for ch, _ in self.notes_on()}), 2)
+        # The first finger slides one cell right: one semitone up on its channel
+        moved = self.cell_point(1, 0)
+        QTest.touchEvent(self.window, device).move(0, moved).stationary(1).commit()
+        QTest.qWait(20)
+        touch = next(t for t in self.instrument.touches.values() if t.note == 48)
+        self.assertEqual(touch.bend, 8363)
+        QTest.qWait(40)
+        self.assertEqual(self.bridge.cellLit(0), "held")
+        self.assertEqual(len(self.bridge.touches), 2)
+        QTest.touchEvent(self.window, device).release(0, moved).release(1, b).commit()
+        QTest.qWait(20)
+        self.assertEqual(self.instrument.touches, {})
+        self.assertEqual(len([m for m in self.sent if m[0] & 0xF0 == 0x80]), 2)
+
+    def test_settings_from_qml(self):
+        self.assertTrue(self.bridge.set("tonic", 2))
+        self.assertFalse(self.bridge.set("in_tune", 3))
+        QTest.qWait(40)
+        self.assertEqual(self.bridge.cells[0]["name"], "D3")
+        self.assertIn("in_tune", self.bridge.statusText)
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 missing")
+class ScreenshotRunTest(unittest.TestCase):
+    def test_scripted_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = os.path.join(tmp, "shot.png")
+            midi = os.path.join(tmp, "midi.txt")
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            result = subprocess.run(
+                [sys.executable, "-m", "ease_mpe", "--no-alsa", "--size", "800x500", "--touch-delay", "0.2",
+                 "--quit-when-done", "--screenshot", png, "--midi-out-file", midi,
+                 "--touch", "down id=1 cell=2,1", "--touch", "glide id=1 cell=3,1 ms=60 steps=3"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            image = QImage(png)
+            self.assertEqual((image.width(), image.height()), (800, 500))
+            with open(midi) as f:
+                lines = f.read().splitlines()
+        self.assertIn("91 37 64", lines)  # G3 (row 1 = F3, column 2)
+        self.assertIn("E1 2B 41", lines)
+
+
+if __name__ == "__main__":
+    unittest.main()
