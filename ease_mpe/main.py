@@ -138,6 +138,23 @@ def parse_args(argv=None):
     m.add_argument("--no-alsa", action="store_true", help="no ALSA client")
     m.add_argument("--midi-out-file", default=None, metavar="PATH",
                    help="also write every message sent as a hex line to PATH (for tests)")
+    n = p.add_argument_group("the native realtime path (libeasempe, doc/NATIVE.md)")
+    n.add_argument("--native", action="store_true",
+                   help="play through libeasempe (its own thread; the MIDI through ALSA unless --jack)")
+    n.add_argument("--native-device", default=None, metavar="PATH",
+                   help="read this evdev touchscreen (or auto: the first direct multitouch device); implies "
+                        "--native; run fullscreen on the touch output")
+    n.add_argument("--jack", action="store_true",
+                   help="MIDI out on the JACK port ease-mpe:mpe_out (frame-stamped) instead of ALSA; implies --native")
+    n.add_argument("--jack-suffix", default=None, metavar="S", help="the JACK client ease-mpe-S")
+    n.add_argument("--jack-connect", action="append", default=[], metavar="PORT",
+                   help="connect the JACK port to PORT (repeatable)")
+    n.add_argument("--rotation", type=int, default=0, choices=(0, 90, 180, 270),
+                   help="the touch panel's rotation relative to the screen, clockwise")
+    n.add_argument("--flip-x", action="store_true", help="mirror the touch X")
+    n.add_argument("--flip-y", action="store_true", help="mirror the touch Y")
+    n.add_argument("--calibration", default=None, metavar="'A B C D E F'",
+                   help="a libinput calibration matrix (LIBINPUT_CALIBRATION_MATRIX)")
     r = p.add_argument_group("runs and tests")
     r.add_argument("--no-gui", action="store_true", help="no window and no Qt: the MIDI, --touch, --dump and --control")
     r.add_argument("--fullscreen", action="store_true", help="start fullscreen (F11 toggles)")
@@ -227,6 +244,27 @@ def main(argv=None) -> int:
 
     instrument = Instrument(send, settings)
     start = time.monotonic()
+    engine = None
+    if args.native or args.native_device or args.jack:
+        from . import native
+        if not native.available():
+            print(f"ease-mpe: --native: libeasempe not available ({native.load_error()})", file=sys.stderr)
+            return 2
+        if args.jack:
+            args.no_alsa = True
+
+            def native_sink(time_us, data):
+                if out_file is not None:
+                    out_file.write(data.hex(" ").upper() + "\n")
+                    out_file.flush()
+        else:
+            def native_sink(time_us, data):
+                send(data)
+        engine = native.NativeEngine(jack=args.jack, jack_suffix=args.jack_suffix, device=args.native_device,
+                                     sink=native_sink)
+        transform = {"rotation": args.rotation, "flip_x": args.flip_x, "flip_y": args.flip_y,
+                     "matrix": [float(v) for v in args.calibration.split()] if args.calibration else None}
+        engine.set_transform(**transform)
 
     if args.no_gui:
         from .loop import PlainLoop
@@ -249,6 +287,8 @@ def main(argv=None) -> int:
         app.setDesktopFileName("ease-mpe")
         loop = QtLoop(app)
         bridge = EaseBridge(instrument)
+        if engine is not None:
+            bridge.native_transform = transform
         bridge.monitorVisible = args.monitor
         bridge.settingsVisible = not args.hide_settings
         log = bridge.log
@@ -262,10 +302,34 @@ def main(argv=None) -> int:
         return 2
 
     seq, port = open_alsa(args, bridge.post_status if bridge is not None else log)
+    if engine is not None:
+        engine.start()
+        instrument.attach_native(engine, send_config=False)
+        stats = engine.stats()
+        status = (f"native: libeasempe {native.library_path()}, thread {'SCHED_FIFO' if stats['realtime'] else 'normal'}"
+                  f", device {args.native_device or 'none'}")
+        if args.jack:
+            status += f", JACK {stats['jack_client'] + ':mpe_out' if stats['jack_active'] else 'not available'}"
+            for target in args.jack_connect:
+                try:
+                    engine.connect(target)
+                except native.NativeError as ex:
+                    status += f" ({ex})"
+        (bridge.post_status if bridge is not None else log)(status)
+        if args.no_gui:
+            engine.enable(True)
+
+            def poll() -> None:
+                instrument.poll()
+                loop.call_later(0.016, poll)
+            loop.call_later(0.016, poll)
     instrument.start()
 
     def cleanup() -> None:
         instrument.stop()
+        if engine is not None:
+            instrument.detach_native()
+            engine.close()
         if seq is not None:
             seq.close()
         if out_file is not None:
@@ -330,6 +394,10 @@ def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
         if args.screenshot:
             grab(args.screenshot)
             print(f"screenshot: {args.screenshot}")
+        if args.dump:
+            # Now, while the window still shows (the native engine releases when it hides)
+            session.finish()
+            session.dump_written = True
         app.quit()
 
     if args.quit_after > 0:

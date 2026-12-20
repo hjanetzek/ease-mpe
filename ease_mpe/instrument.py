@@ -30,7 +30,9 @@ The host's API (doc/EMBEDDING.md): ``Instrument(output, settings)``; ``touch(eve
 ``TouchSource`` connected to it); ``apply_settings(**changes)``, ``apply_channel_mode(dict)``;
 ``output`` (swappable at runtime); ``to_dict()`` / ``from_dict()``; ``add_listener(fn)`` for
 change notifications ("cells", "touches", "settings", "midi", "output", "playable"); ``playable``
-(False: no engine takes the notes, the grid plays silently). Every public method takes
+(False: no engine takes the notes, the grid plays silently); ``attach_native(engine)``: the native
+realtime path (native.py, doc/NATIVE.md) plays instead, fed with this instrument's table. Every
+public method takes
 the instrument's lock, so the instrument may be driven from the UI thread or another one; the
 listeners and the output are called on the thread that made the change, with the lock held.
 """
@@ -115,6 +117,10 @@ class Instrument:
         """A hook: (the touch-down event, the fixed velocity) -> the Note On velocity."""
         self.midi_log: deque[tuple[str, str]] = deque(maxlen=MIDI_LOG)
         self.touches: dict[int, ActiveTouch] = {}
+        self.native = None
+        """The native engine (native.NativeEngine) while attached: it plays, this computes its
+        table and shows its touches."""
+        self._native_seq = -1
         self._output = as_output(output)
         self._tap = TapOut(self._output, self._sent)
         self._build()
@@ -128,12 +134,68 @@ class Instrument:
                            sc.STEPS if in_key else sc.SEMITONES)
         self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside)
         self.midi = make_out(self._tap, s)
+        if self.native is not None:
+            self.native.set_table(self.grid, s)
 
     def start(self) -> None:
         """The MPE zone configuration (at the start, after the zone changed, and for a synth
-        connected later); nothing if ``send_config`` is off."""
+        connected later); nothing if ``send_config`` is off. With the native engine attached it
+        goes out there."""
         with self.lock:
-            self.midi.start()
+            if self.native is not None:
+                self.native.send_config()
+                self.native.sync()
+                self.poll()
+            else:
+                self.midi.start()
+
+    # The native realtime path (native.py, doc/NATIVE.md)
+
+    def attach_native(self, engine, send_config: bool = True) -> None:
+        """Play through a native engine: held notes end here first, the engine gets the table
+        (and on every settings change again), touches given to ``touch`` go to it, its touches
+        come back through ``poll`` (``touches_info``, ``lit``, the MIDI log). ``send_config``:
+        the configuration on the engine's output now (as ``start``)."""
+        with self.lock:
+            self.detach_native()
+            self.release_all()
+            self.native = engine
+            self._native_seq = -1
+            engine.set_table(self.grid, self.settings)
+            if send_config:
+                self.start()
+            engine.sync()
+            self._changed("output")
+
+    def detach_native(self):
+        """Back to the Python path; the engine's held notes are released. Returns the engine."""
+        with self.lock:
+            engine = self.native
+            if engine is None:
+                return None
+            engine.release_all()
+            engine.sync()
+            self.poll()
+            self.native = None
+            self._changed("touches")
+            self._changed("output")
+            return engine
+
+    def poll(self) -> bool:
+        """With the native engine: take its changes (the touches, the MIDI log); listeners get
+        "touches" / "midi". Call it at the frame rate (the bridge's timer does). True if the
+        touches changed."""
+        with self.lock:
+            if self.native is None:
+                return False
+            for _, data in self.native.read_monitor():
+                self._sent(data)
+            seq = self.native.seq
+            if seq == self._native_seq:
+                return False
+            self._native_seq = seq
+            self._changed("touches")
+            return True
 
     def stop(self) -> None:
         """Note Offs for everything that sounds."""
@@ -155,7 +217,8 @@ class Instrument:
             self._build()
             if old is not self._output:
                 old.close()
-            self.midi.start()
+            if self.native is None:
+                self.midi.start()
             self._changed("output")
 
     def add_listener(self, listener: Listener) -> None:
@@ -180,7 +243,7 @@ class Instrument:
             self.settings = new
             self._build()
             if any(getattr(old, k) != getattr(new, k) for k in CHANNEL_KEYS):
-                self.midi.start()
+                self.start()
             self._changed("cells")
             self._changed("settings")
             if old.playable != new.playable:
@@ -257,6 +320,9 @@ class Instrument:
 
     def touch(self, event: TouchEvent) -> None:
         with self.lock:
+            if self.native is not None:
+                self.native.touch(event.kind, event.id, event.x, event.y)
+                return
             if event.kind == DOWN:
                 self._down(event)
             elif event.kind == MOVE:
@@ -330,6 +396,11 @@ class Instrument:
         value sent there. Used when the screen hides, on settings changes, an output swap and
         stop (doc/NATIVE.md "What is sent")."""
         with self.lock:
+            if self.native is not None:
+                self.native.release_all()
+                self.native.sync()
+                self.poll()
+                return
             channels = self.midi.sounding_channels()
             for touch_id in list(self.touches):
                 t = self.touches[touch_id]
@@ -341,6 +412,11 @@ class Instrument:
         """release_all, then CC123 (All Notes Off) on every channel notes play on (the MPE
         members, or the channel)."""
         with self.lock:
+            if self.native is not None:
+                self.native.reset()
+                self.native.sync()
+                self.poll()
+                return
             self.release_all()
             self.midi.notes_off()
 
@@ -351,14 +427,18 @@ class Instrument:
         pitch is on the cell's note, in any row)."""
         with self.lock:
             result: dict[tuple[int, int], str] = {}
-            pitches = [t.pitch for t in self.touches.values() if not t.stolen]
+            if self.native is not None:
+                touches = [((t["cell"][0], t["cell"][1]), t["pitch"]) for t in self.touches_info()
+                           if not t["stolen"]]
+            else:
+                touches = [((t.cell.col, t.cell.row), t.pitch) for t in self.touches.values() if not t.stolen]
+            pitches = [p for _, p in touches]
             if pitches:
                 for cell in self.grid.cells:
                     if cell.visible and any(abs(cell.note - p) <= LIT_TOLERANCE for p in pitches):
                         result[(cell.col, cell.row)] = "sounding"
-            for t in self.touches.values():
-                if not t.stolen:
-                    result[(t.cell.col, t.cell.row)] = "held"
+            for cell, _ in touches:
+                result[cell] = "held"
             return result
 
     def touch_info(self, t: ActiveTouch) -> dict:
@@ -371,7 +451,19 @@ class Instrument:
 
     def touches_info(self) -> list[dict]:
         with self.lock:
+            if self.native is not None:
+                return [self._native_touch_info(t) for t in self.native.state()["touches"]]
             return [self.touch_info(t) for t in self.touches.values()]
+
+    def _native_touch_info(self, t: dict) -> dict:
+        """A touch of the native engine's state as touch_info gives it."""
+        return {"id": t["id"], "cell": [t["col"], t["row"]],
+                "channel": None if t["channel"] < 0 else t["channel"], "note": t["note"],
+                "pitch": round(t["pitch"], 3), "bend": t["bend"],
+                "bend_semitones": round(bend_semitones(t["bend"], self.midi.bend_range), 3),
+                "timbre": t["timbre"], "pressure": t["pressure"], "velocity": t["velocity"],
+                "x": round(t["x"], 4), "y": round(t["y"], 4), "x0": round(t["x0"], 4),
+                "y0": round(t["y0"], 4), "stolen": bool(t["stolen"])}
 
     def zone(self) -> dict:
         """The MIDI channels in use (0-based): mode "mpe" with master and members, or "channel"
@@ -384,6 +476,9 @@ class Instrument:
         top first, "NAME:role" with "*" for held and "+" for sounding, "" for a hidden cell), the
         touches and the last MIDI messages."""
         with self.lock:
+            if self.native is not None:
+                self.native.sync()
+                self.poll()
             lit = self.lit()
             marks = {"held": "*", "sounding": "+"}
             rows = []

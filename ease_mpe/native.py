@@ -1,0 +1,466 @@
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+
+"""The native realtime path (doc/NATIVE.md): ``libeasempe`` through ctypes.
+
+The library reads the touchscreen through evdev on its own high-priority thread and runs the
+playing model in C on a flat cell table computed here from the Python ``Instrument`` (its grid and
+settings), so no musical logic is duplicated. MIDI goes to a JACK MIDI port (frame-stamped) and/or
+a byte sink. ``Instrument.attach_native(engine)`` makes the instrument use it; without the library
+everything stays in Python (``available()`` is False).
+
+The library is looked for, in this order:
+
+1. ``EASE_MPE_LIBRARY`` (a path);
+2. next to the package (``ease_mpe/libeasempe.so*``);
+3. the development build of the source tree (``native/build/libeasempe.so``);
+4. the system's (``ctypes.util.find_library("easempe")``, then ``libeasempe.so.1``).
+"""
+
+import ctypes
+import ctypes.util
+import glob
+import os
+import threading
+
+from .settings import MODE_CHANNEL, Y_ABSOLUTE
+
+ABI_VERSION = 1
+NONE = -1
+MAX_TOUCHES = 32
+DOWN, MOVE, UP, CANCEL = 0, 1, 2, 3
+KINDS = {"down": DOWN, "move": MOVE, "up": UP, "cancel": CANCEL}
+# The glide window: virtual columns [-columns - MARGIN, 2 * columns + MARGIN)
+MARGIN = 2
+
+
+class NativeError(RuntimeError):
+    pass
+
+
+# ---- The C structs (easempe.h) -----------------------------------------------------------
+
+class Settings(ctypes.Structure):
+    _fields_ = [("mode", ctypes.c_int32), ("master", ctypes.c_int32), ("members", ctypes.c_int32 * 16),
+                ("member_count", ctypes.c_int32), ("mcm_size", ctypes.c_int32), ("channel", ctypes.c_int32),
+                ("send_config", ctypes.c_int32), ("bend_range", ctypes.c_int32),
+                ("master_bend_range", ctypes.c_int32), ("channel_bend_range", ctypes.c_int32),
+                ("velocity", ctypes.c_int32), ("snap", ctypes.c_int32), ("in_tune", ctypes.c_double),
+                ("y_mode", ctypes.c_int32), ("reserved0", ctypes.c_int32), ("y_drag_range", ctypes.c_double)]
+
+
+class Cell(ctypes.Structure):
+    _fields_ = [("note", ctypes.c_double), ("playable", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+
+
+class Table(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("columns", ctypes.c_int32), ("rows", ctypes.c_int32),
+                ("key_min", ctypes.c_int32), ("key_count", ctypes.c_int32), ("period_keys", ctypes.c_int32),
+                ("period", ctypes.c_double), ("cells", ctypes.POINTER(Cell)),
+                ("row_notes", ctypes.POINTER(ctypes.c_double)), ("settings", Settings)]
+
+
+class Transform(ctypes.Structure):
+    _fields_ = [("rotation", ctypes.c_int32), ("flip_x", ctypes.c_int32), ("flip_y", ctypes.c_int32),
+                ("use_matrix", ctypes.c_int32), ("matrix", ctypes.c_double * 6),
+                ("screen_width", ctypes.c_double), ("screen_height", ctypes.c_double),
+                ("grid_x", ctypes.c_double), ("grid_y", ctypes.c_double),
+                ("grid_width", ctypes.c_double), ("grid_height", ctypes.c_double)]
+
+
+class DeviceInfo(ctypes.Structure):
+    _fields_ = [("x_min", ctypes.c_int32), ("x_max", ctypes.c_int32), ("y_min", ctypes.c_int32),
+                ("y_max", ctypes.c_int32), ("x_resolution", ctypes.c_int32), ("y_resolution", ctypes.c_int32),
+                ("slots", ctypes.c_int32), ("pressure_min", ctypes.c_int32), ("pressure_max", ctypes.c_int32),
+                ("major_max", ctypes.c_int32), ("minor_max", ctypes.c_int32), ("reserved", ctypes.c_int32),
+                ("path", ctypes.c_char * 256), ("name", ctypes.c_char * 128)]
+
+
+class InputEvent(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_int64), ("usec", ctypes.c_int64), ("type", ctypes.c_uint16),
+                ("code", ctypes.c_uint16), ("value", ctypes.c_int32)]
+
+
+SinkFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
+
+
+class Config(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("jack", ctypes.c_int32), ("jack_suffix", ctypes.c_char_p),
+                ("device", ctypes.c_char_p), ("sink", SinkFn), ("sink_user", ctypes.c_void_p),
+                ("rt_priority", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+
+
+class TouchState(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int32) for name in (
+        "id", "col", "row", "channel", "note", "velocity", "bend", "timbre", "pressure", "stolen", "from_device",
+        "raw_pressure", "raw_major", "raw_minor")] + \
+        [(name, ctypes.c_double) for name in ("pitch", "x", "y", "x0", "y0")] + [("down_time_us", ctypes.c_uint64)]
+
+
+class State(ctypes.Structure):
+    _fields_ = [("seq", ctypes.c_uint64), ("enabled", ctypes.c_int32), ("playable", ctypes.c_int32),
+                ("device_open", ctypes.c_int32), ("touch_count", ctypes.c_int32),
+                ("touches", TouchState * MAX_TOUCHES)]
+
+
+class Stats(ctypes.Structure):
+    _fields_ = [("running", ctypes.c_int32), ("realtime", ctypes.c_int32), ("jack_active", ctypes.c_int32),
+                ("device_open", ctypes.c_int32), ("events_read", ctypes.c_uint64), ("syn_dropped", ctypes.c_uint64),
+                ("midi_sent", ctypes.c_uint64), ("jack_dropped", ctypes.c_uint64), ("jack_late", ctypes.c_uint64),
+                ("jack_clock", ctypes.c_uint64), ("jack_client", ctypes.c_char * 64)]
+
+
+class MidiMessage(ctypes.Structure):
+    _fields_ = [("time_us", ctypes.c_uint64), ("len", ctypes.c_uint32), ("data", ctypes.c_uint8 * 4)]
+
+
+# ---- Loading -------------------------------------------------------------------------------
+
+_lib = None
+_lib_error: str | None = None
+_lib_lock = threading.Lock()
+
+
+def candidates() -> list[str]:
+    """The paths tried, in order (doc/NATIVE.md "Loading")."""
+    result = []
+    env = os.environ.get("EASE_MPE_LIBRARY")
+    if env:
+        result.append(env)
+    here = os.path.dirname(os.path.abspath(__file__))
+    result += sorted(glob.glob(os.path.join(here, "libeasempe.so*")))
+    result.append(os.path.join(os.path.dirname(here), "native", "build", "libeasempe.so"))
+    found = ctypes.util.find_library("easempe")
+    if found:
+        result.append(found)
+    result.append("libeasempe.so.1")
+    return result
+
+
+def _bind(lib) -> None:
+    c = ctypes
+    eng = c.c_void_p
+    sigs = {
+        "easempe_abi_version": (c.c_uint32, []),
+        "easempe_version": (c.c_char_p, []),
+        "easempe_config_init": (None, [c.POINTER(Config)]),
+        "easempe_transform_init": (None, [c.POINTER(Transform)]),
+        "easempe_create": (eng, [c.POINTER(Config)]),
+        "easempe_destroy": (None, [eng]),
+        "easempe_start": (c.c_int, [eng]),
+        "easempe_stop": (None, [eng]),
+        "easempe_set_table": (c.c_int, [eng, c.POINTER(Table)]),
+        "easempe_set_transform": (c.c_int, [eng, c.POINTER(Transform)]),
+        "easempe_enable": (c.c_int, [eng, c.c_int]),
+        "easempe_send_config": (c.c_int, [eng]),
+        "easempe_release_all": (c.c_int, [eng]),
+        "easempe_reset": (c.c_int, [eng]),
+        "easempe_touch": (c.c_int, [eng, c.c_int, c.c_int32, c.c_double, c.c_double]),
+        "easempe_set_device_info": (c.c_int, [eng, c.POINTER(DeviceInfo)]),
+        "easempe_feed_events": (c.c_int, [eng, c.POINTER(InputEvent), c.c_size_t]),
+        "easempe_sync": (c.c_int, [eng]),
+        "easempe_state_seq": (c.c_uint64, [eng]),
+        "easempe_get_state": (c.c_int, [eng, c.POINTER(State)]),
+        "easempe_read_monitor": (c.c_size_t, [eng, c.POINTER(MidiMessage), c.c_size_t]),
+        "easempe_get_stats": (c.c_int, [eng, c.POINTER(Stats)]),
+        "easempe_get_device_info": (c.c_int, [eng, c.POINTER(DeviceInfo)]),
+        "easempe_connect": (c.c_int, [eng, c.c_char_p]),
+        "easempe_map_point": (c.c_int, [c.POINTER(Transform), c.POINTER(DeviceInfo), c.c_double, c.c_double,
+                                        c.POINTER(c.c_double), c.POINTER(c.c_double)]),
+        "easempe_find_device": (c.c_int, [c.c_char_p, c.c_size_t]),
+    }
+    for name, (restype, argtypes) in sigs.items():
+        fn = getattr(lib, name)
+        fn.restype = restype
+        fn.argtypes = argtypes
+
+
+def load():
+    """The library (ctypes.CDLL), or None if there is none usable (``load_error()`` says why)."""
+    global _lib, _lib_error
+    with _lib_lock:
+        if _lib is not None or _lib_error is not None:
+            return _lib
+        errors = []
+        for path in candidates():
+            if os.sep in path and not os.path.exists(path):
+                continue
+            try:
+                lib = ctypes.CDLL(path)
+                _bind(lib)
+            except (OSError, AttributeError) as ex:
+                errors.append(f"{path}: {ex}")
+                continue
+            abi = lib.easempe_abi_version()
+            if abi != ABI_VERSION:
+                errors.append(f"{path}: ABI {abi}, this module needs {ABI_VERSION}")
+                continue
+            _lib = lib
+            _lib.path = path
+            return _lib
+        _lib_error = "; ".join(errors) or "libeasempe not found"
+        return None
+
+
+def available() -> bool:
+    return load() is not None
+
+
+def load_error() -> str | None:
+    load()
+    return _lib_error
+
+
+def library_path() -> str | None:
+    lib = load()
+    return lib.path if lib is not None else None
+
+
+def _check(result: int, what: str) -> int:
+    if result < 0:
+        raise NativeError(f"{what}: {os.strerror(-result)}")
+    return result
+
+
+# ---- The table from the Python model -----------------------------------------------------
+
+def build_table(grid, settings) -> tuple[Table, tuple]:
+    """The C table of a ``mapper.Keygrid`` and its ``Settings``: (the struct, the arrays it points
+    to, to be kept alive while it is used)."""
+    from . import scaler as sc
+    columns, rows = grid.columns, grid.rows
+    cells = (Cell * (columns * rows))()
+    for i, cell in enumerate(grid.cells):
+        cells[i].note = cell.note
+        cells[i].playable = 1 if cell.playable else 0
+    key_min = -columns - MARGIN
+    key_count = 3 * columns + 2 * MARGIN + 1
+    notes = (ctypes.c_double * (rows * key_count))()
+    for row in range(rows):
+        for i in range(key_count):
+            notes[row * key_count + i] = grid.note_at(row, key_min + i)
+    scaler = grid.scaler
+    t = Table()
+    t.size = ctypes.sizeof(Table)
+    t.columns, t.rows = columns, rows
+    t.key_min, t.key_count = key_min, key_count
+    if scaler.key_unit == sc.STEPS:
+        t.period_keys, t.period = scaler.scale.degrees, scaler.scale.period
+    else:
+        t.period_keys, t.period = 1, 1.0
+    t.cells = cells
+    t.row_notes = notes
+    s = t.settings
+    s.mode = 1 if settings.mode == MODE_CHANNEL else 0
+    s.master = NONE if settings.master is None else settings.master
+    members = settings.members()
+    for i, ch in enumerate(members[:16]):
+        s.members[i] = ch
+    s.member_count = len(members[:16])
+    size = settings.mcm_size() if members else None
+    s.mcm_size = NONE if size is None else size
+    s.channel = NONE if settings.channel is None else settings.channel
+    s.send_config = int(settings.send_config)
+    s.bend_range = settings.bend_range
+    s.master_bend_range = settings.master_bend_range
+    s.channel_bend_range = settings.channel_bend_range
+    s.velocity = settings.velocity
+    s.snap = int(settings.snap)
+    s.in_tune = settings.in_tune
+    s.y_mode = 1 if settings.y_mode == Y_ABSOLUTE else 0
+    s.y_drag_range = settings.y_drag_range
+    return t, (cells, notes)
+
+
+def make_transform(rotation: int = 0, flip_x: bool = False, flip_y: bool = False, matrix=None,
+                   screen: tuple[float, float] | None = None,
+                   grid_rect: tuple[float, float, float, float] | None = None) -> Transform:
+    """A transform (easempe.h): rotation 0/90/180/270 clockwise, flips, a libinput calibration
+    matrix (6 numbers), the screen size in pixels and the grid's rect on it (x, y, w, h)."""
+    t = Transform()
+    lib = load()
+    if lib is not None:
+        lib.easempe_transform_init(ctypes.byref(t))
+    t.rotation = int(rotation)
+    t.flip_x = int(bool(flip_x))
+    t.flip_y = int(bool(flip_y))
+    if matrix is not None:
+        values = [float(v) for v in matrix]
+        if len(values) != 6:
+            raise ValueError("a calibration matrix has 6 numbers")
+        t.use_matrix = 1
+        for i, v in enumerate(values):
+            t.matrix[i] = v
+    if screen is not None:
+        t.screen_width, t.screen_height = screen
+    if grid_rect is not None:
+        t.grid_x, t.grid_y, t.grid_width, t.grid_height = grid_rect
+    return t
+
+
+def device_info(x_max: int, y_max: int, x_min: int = 0, y_min: int = 0, slots: int = 10, resolution: int = 0,
+                pressure_max: int = 0, major_max: int = 0, minor_max: int = 0, name: str = "") -> DeviceInfo:
+    d = DeviceInfo()
+    d.x_min, d.x_max, d.y_min, d.y_max = x_min, x_max, y_min, y_max
+    d.x_resolution = d.y_resolution = resolution
+    d.slots = slots
+    d.pressure_max = pressure_max
+    d.major_max, d.minor_max = major_max, minor_max
+    d.name = name.encode()[:127]
+    return d
+
+
+def map_point(transform: Transform, info: DeviceInfo, raw_x: float, raw_y: float) -> tuple[float, float]:
+    """The grid position of a raw device position (the C transform)."""
+    lib = load()
+    x, y = ctypes.c_double(), ctypes.c_double()
+    _check(lib.easempe_map_point(ctypes.byref(transform), ctypes.byref(info), raw_x, raw_y, ctypes.byref(x),
+                                 ctypes.byref(y)), "map_point")
+    return x.value, y.value
+
+
+def find_device() -> str | None:
+    """The device "auto" would open (opens each /dev/input/event* read-only for its capabilities)."""
+    lib = load()
+    buf = ctypes.create_string_buffer(256)
+    return buf.value.decode() if lib.easempe_find_device(buf, 256) == 0 else None
+
+
+# ---- The engine --------------------------------------------------------------------------
+
+class NativeEngine:
+    """A libeasempe engine (one JACK client if ``jack``).
+
+    ``sink``: a function ``(time_us, data: bytes)`` called with every message, on the engine
+    thread (or the caller of ``sync`` before ``start``), e.g. the standalone's ALSA send or a
+    host's raw MIDI function. ``device``: None (touches only through ``touch``/``feed_events``),
+    "auto" or an evdev path. ``jack_suffix``: the client is "ease-mpe-<suffix>" (default
+    "ease-mpe"); the port is "mpe_out"."""
+
+    def __init__(self, jack: bool = False, jack_suffix: str | None = None, device: str | None = None,
+                 sink=None, rt_priority: int = 60):
+        lib = load()
+        if lib is None:
+            raise NativeError(f"libeasempe not available: {load_error()}")
+        self._lib = lib
+        self._sink_fn = sink
+        self._sink = SinkFn(self._on_sink) if sink is not None else SinkFn()
+        config = Config()
+        lib.easempe_config_init(ctypes.byref(config))
+        config.jack = int(jack)
+        config.jack_suffix = jack_suffix.encode() if jack_suffix else None
+        config.device = device.encode() if device else None
+        config.sink = self._sink
+        config.rt_priority = rt_priority
+        self._handle = lib.easempe_create(ctypes.byref(config))
+        if not self._handle:
+            raise NativeError("easempe_create failed")
+        self.device = device
+        self._state = State()
+        self._table_keep = None
+        self._lock = threading.Lock()
+
+    def _on_sink(self, user, time_us, data, length):
+        self._sink_fn(time_us, ctypes.string_at(data, length))
+
+    @property
+    def handle(self):
+        if not self._handle:
+            raise NativeError("the engine is closed")
+        return self._handle
+
+    def start(self) -> None:
+        _check(self._lib.easempe_start(self.handle), "start")
+
+    def stop(self) -> None:
+        self._lib.easempe_stop(self.handle)
+
+    def close(self) -> None:
+        """Release the held notes, stop, free (idempotent)."""
+        if self._handle:
+            self._lib.easempe_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001 - interpreter shutdown
+            pass
+
+    def set_table(self, grid, settings) -> None:
+        table, keep = build_table(grid, settings)
+        _check(self._lib.easempe_set_table(self.handle, ctypes.byref(table)), "set_table")
+
+    def set_transform(self, transform: Transform | None = None, **kwargs) -> None:
+        t = transform if transform is not None else make_transform(**kwargs)
+        _check(self._lib.easempe_set_transform(self.handle, ctypes.byref(t)), "set_transform")
+
+    def enable(self, enabled: bool) -> None:
+        self._lib.easempe_enable(self.handle, int(bool(enabled)))
+
+    def send_config(self) -> None:
+        self._lib.easempe_send_config(self.handle)
+
+    def release_all(self) -> None:
+        self._lib.easempe_release_all(self.handle)
+
+    def reset(self) -> None:
+        self._lib.easempe_reset(self.handle)
+
+    def touch(self, kind, touch_id: int, x: float, y: float) -> None:
+        kind = KINDS.get(kind, kind)
+        _check(self._lib.easempe_touch(self.handle, kind, int(touch_id), float(x), float(y)), "touch")
+
+    def set_device_info(self, info: DeviceInfo) -> None:
+        _check(self._lib.easempe_set_device_info(self.handle, ctypes.byref(info)), "set_device_info")
+
+    def feed_events(self, events) -> None:
+        """evdev events for the replay: (sec, usec, type, code, value) tuples or InputEvents."""
+        events = list(events)
+        array = (InputEvent * len(events))()
+        for i, e in enumerate(events):
+            array[i] = e if isinstance(e, InputEvent) else InputEvent(*e)
+        self._lib.easempe_feed_events(self.handle, array, len(events))
+
+    def sync(self) -> None:
+        self._lib.easempe_sync(self.handle)
+
+    @property
+    def seq(self) -> int:
+        return self._lib.easempe_state_seq(self.handle)
+
+    def state(self) -> dict:
+        """The drawing state: enabled, playable, device_open, seq and the touches (dicts)."""
+        with self._lock:
+            st = self._state
+            self._lib.easempe_get_state(self.handle, ctypes.byref(st))
+            touches = []
+            for i in range(st.touch_count):
+                t = st.touches[i]
+                touches.append({name: getattr(t, name) for name, _ in TouchState._fields_})
+            return {"seq": st.seq, "enabled": bool(st.enabled), "playable": bool(st.playable),
+                    "device_open": bool(st.device_open), "touches": touches}
+
+    def read_monitor(self, max_count: int = 256) -> list[tuple[int, bytes]]:
+        buf = (MidiMessage * max_count)()
+        n = self._lib.easempe_read_monitor(self.handle, buf, max_count)
+        return [(buf[i].time_us, bytes(buf[i].data[:buf[i].len])) for i in range(n)]
+
+    def stats(self) -> dict:
+        s = Stats()
+        self._lib.easempe_get_stats(self.handle, ctypes.byref(s))
+        result = {name: getattr(s, name) for name, _ in Stats._fields_}
+        result["jack_client"] = s.jack_client.decode()
+        return result
+
+    def device_info(self) -> dict | None:
+        d = DeviceInfo()
+        if self._lib.easempe_get_device_info(self.handle, ctypes.byref(d)) != 0:
+            return None
+        result = {name: getattr(d, name) for name, _ in DeviceInfo._fields_ if name != "reserved"}
+        result["path"] = d.path.decode()
+        result["name"] = d.name.decode(errors="replace")
+        return result
+
+    def connect(self, port: str) -> None:
+        _check(self._lib.easempe_connect(self.handle, port.encode()), f"connect to {port}")

@@ -382,6 +382,6 @@ class Session:
         if self.server is not None:
             self.server.stop()
             self.server = None
-        if getattr(self.args, "dump", None):
+        if getattr(self.args, "dump", None) and not getattr(self, "dump_written", False):
             self.write_dump()
             print(f"dump: {self.args.dump}")

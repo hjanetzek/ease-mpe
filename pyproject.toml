@@ -37,7 +37,8 @@ packages = ["ease_mpe"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-ease_mpe = ["qml/*.qml", "qml/EaseMpe/*.qml", "qml/EaseMpe/qmldir"]
+# libeasempe.so*: only if a packager copies the built library next to the package (else the system one)
+ease_mpe = ["qml/*.qml", "qml/EaseMpe/*.qml", "qml/EaseMpe/qmldir", "libeasempe.so*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "ease_mpe.__version__" }

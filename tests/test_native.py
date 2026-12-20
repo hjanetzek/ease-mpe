@@ -1,0 +1,422 @@
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+
+"""The native realtime path (libeasempe) against the Python model: the same scripted touches and
+settings changes through a plain ``Instrument`` (RecordingOut) and through an ``Instrument`` with
+the native engine attached (its byte sink) must give identical MIDI bytes and the same touches.
+Also the evdev replay (the Duet's characteristics) against the Python model fed with the C
+transform's positions. Skipped without the library (build it: native/README or doc/NATIVE.md)."""
+
+import random
+import unittest
+
+from ease_mpe import native
+from ease_mpe.instrument import Instrument
+from ease_mpe.output import RecordingOut
+from ease_mpe.settings import Settings
+from ease_mpe.touch import TouchEvent
+
+EV_SYN, EV_ABS = 0, 3
+SYN_REPORT, SYN_DROPPED = 0, 3
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x2F, 0x35, 0x36
+ABS_MT_TRACKING_ID, ABS_MT_PRESSURE, ABS_MT_TOUCH_MAJOR = 0x39, 0x3A, 0x30
+
+# Settings the fuzz switches between (each a change on top of the defaults)
+VARIANTS = [
+    {},
+    {"in_tune": 0.0},
+    {"in_tune": 0.9, "y_mode": "absolute"},
+    {"snap": False},
+    {"snap": False, "in_tune": 0.0, "y_drag_range": 0.37},
+    {"layout": "in-key", "scale": "dorian", "tonic": "D", "row_offset": 3, "row_unit": "steps"},
+    {"layout": "in-key", "scale": "major pentatonic", "row_offset": 2.5, "row_unit": "steps", "in_tune": 0.1},
+    {"scale": "17-TET", "layout": "in-key", "row_offset": 4, "row_unit": "steps"},
+    {"scale": "Bohlen-Pierce", "layout": "in-key", "octave": 2},
+    {"scale": "blues", "show_outside": False},
+    {"columns": 5, "rows": 3, "row_offset": 7},
+    {"columns": 64, "rows": 32, "octave": -1},
+    {"member_count": 2},
+    {"member_count": 3, "master": 15},
+    {"master": None, "member_channels": "3,1,5"},
+    {"master": 4, "exclude_channels": "6,7"},
+    {"mode": "channel", "channel": 9},
+    {"mode": "channel", "channel": 0, "channel_bend_range": 12, "send_config": False},
+    {"mode": "channel", "channel": None},
+    {"velocity": 1, "bend_range": 24, "master_bend_range": 12},
+    {"octave": 9, "rows": 8},  # notes above 127: not playable
+]
+
+
+def available():
+    return native.available()
+
+
+class Pair:
+    """The same Instrument twice: Python, and with the native engine attached."""
+
+    def __init__(self, settings: Settings | None = None):
+        settings = settings or Settings()
+        self.rec = RecordingOut()
+        self.py = Instrument(self.rec, settings)
+        self.bytes = []
+        self.engine = native.NativeEngine(sink=lambda t, data: self.bytes.append(data))
+        self.nat = Instrument(None, settings)
+        self.nat.attach_native(self.engine, send_config=False)
+        self.engine.enable(True)
+
+    def both(self, fn):
+        fn(self.py)
+        fn(self.nat)
+
+    def touch(self, kind, touch_id, x, y):
+        event = TouchEvent(kind, touch_id, x, y)
+        self.py.touch(event)
+        self.nat.touch(event)
+
+    def native_messages(self) -> list[bytes]:
+        self.engine.sync()
+        return list(self.bytes)
+
+    def close(self):
+        self.engine.close()
+
+
+@unittest.skipUnless(available(), f"libeasempe not available ({native.load_error()})")
+class ParityTest(unittest.TestCase):
+    def setUp(self):
+        self.pairs = []
+
+    def tearDown(self):
+        for p in self.pairs:
+            p.close()
+
+    def pair(self, **changes) -> Pair:
+        p = Pair(Settings().updated(**changes))
+        self.pairs.append(p)
+        return p
+
+    def assertSame(self, p: Pair, where=""):
+        got = p.native_messages()
+        want = p.rec.messages
+        if got != want:
+            for i, (a, b) in enumerate(zip(want, got)):
+                if a != b:
+                    break
+            else:
+                i = min(len(want), len(got))
+            self.fail(f"{where}: MIDI differs at message {i} of {len(want)} (python) / {len(got)} (native):\n"
+                      f"  python: {[m.hex(' ') for m in want[max(0, i - 3):i + 4]]}\n"
+                      f"  native: {[m.hex(' ') for m in got[max(0, i - 3):i + 4]]}")
+        self.assertEqual(p.nat.touches_info(), p.py.touches_info(), where)
+        self.assertEqual(p.nat.lit(), p.py.lit(), where)
+
+    def test_script(self):
+        p = self.pair()
+        p.both(lambda i: i.start())
+        p.touch("down", 1, 0.04, 0.9)
+        for k in range(1, 30):
+            p.touch("move", 1, 0.04 + k * 0.01, 0.9 - k * 0.003)
+        p.touch("down", 2, 0.5, 0.5)
+        p.touch("move", 2, 0.52, 0.48)
+        p.touch("up", 1, 0, 0)
+        p.touch("down", 2, 0.3, 0.2)  # a down for a held id
+        p.both(lambda i: i.release_all())
+        p.touch("down", 3, 0.99, 0.01)
+        p.both(lambda i: i.reset())
+        self.assertSame(p, "script")
+        self.assertGreater(len(p.rec.messages), 60)
+
+    def test_stealing(self):
+        p = self.pair(member_count=2)
+        for k in range(6):
+            p.touch("down", k, 0.1 + 0.1 * k, 0.5)
+            p.touch("move", k - 2, 0.3, 0.3)  # a stolen touch moves: silent
+        for k in range(6):
+            p.touch("up", k, 0, 0)
+        self.assertSame(p, "stealing")
+
+    def test_channel_mode(self):
+        p = self.pair(mode="channel", channel=3)
+        p.touch("down", 1, 0.05, 0.95)
+        p.touch("down", 2, 0.45, 0.95)  # F3
+        p.touch("down", 3, 0.05, 0.75)  # F3 again (row 1)
+        p.touch("move", 1, 0.2, 0.8)
+        p.touch("move", 3, 0.3, 0.7)
+        p.touch("up", 3, 0, 0)
+        p.touch("up", 2, 0, 0)
+        p.touch("move", 1, 0.25, 0.85)
+        p.both(lambda i: i.release_all())
+        self.assertSame(p, "channel")
+
+    def test_settings_changes_release(self):
+        p = self.pair()
+        p.both(lambda i: i.start())
+        p.touch("down", 1, 0.3, 0.3)
+        p.touch("move", 1, 0.33, 0.25)
+        p.both(lambda i: i.apply_settings(scale="minor", layout="in-key"))
+        p.touch("down", 2, 0.3, 0.3)
+        p.both(lambda i: i.apply_settings(mode="channel", channel=5))
+        p.touch("down", 3, 0.6, 0.3)
+        p.touch("move", 3, 0.7, 0.2)
+        p.both(lambda i: i.apply_channel_mode({"mode": "mpe", "master": None, "members": [1, 2, 3],
+                                               "channel": None, "shared": {"2": [7]}}))
+        p.touch("down", 4, 0.6, 0.3)
+        self.assertSame(p, "settings")
+
+    def test_fuzz(self):
+        """Random touches (also off the grid, re-downs, lost ups) and settings changes."""
+        for seed in range(12):
+            rng = random.Random(seed)
+            p = self.pair(**VARIANTS[seed % len(VARIANTS)])
+            p.both(lambda i: i.start())
+            held: dict[int, tuple[float, float]] = {}
+            for step in range(400):
+                r = rng.random()
+                if r < 0.02:
+                    changes = rng.choice(VARIANTS)
+                    p.both(lambda i: i.apply_settings(**Settings().updated(**changes).as_dict()))
+                    held.clear()
+                elif r < 0.03:
+                    p.both(lambda i: i.release_all())
+                    held.clear()
+                elif r < 0.035:
+                    p.both(lambda i: i.start())
+                elif r < 0.25 or not held:
+                    tid = rng.randrange(1, 14)
+                    x, y = rng.uniform(-0.05, 1.05), rng.uniform(-0.05, 1.05)
+                    p.touch("down", tid, x, y)
+                    held[tid] = (x, y)
+                elif r < 0.4:
+                    tid = rng.choice(list(held))
+                    p.touch(rng.choice(("up", "cancel")), tid, *held.pop(tid))
+                else:
+                    tid = rng.choice(list(held))
+                    x, y = held[tid]
+                    if rng.random() < 0.3:  # a glide over cells, maybe off the grid
+                        x, y = x + rng.uniform(-0.4, 0.4), y + rng.uniform(-0.2, 0.2)
+                    else:  # vibrato size
+                        x, y = x + rng.gauss(0, 0.01), y + rng.gauss(0, 0.01)
+                    p.touch("move", tid, x, y)
+                    held[tid] = (x, y)
+                if step % 50 == 0:
+                    self.assertSame(p, f"seed {seed} step {step}")
+            p.both(lambda i: i.reset())
+            self.assertSame(p, f"seed {seed} end")
+
+    def test_every_variant(self):
+        rng = random.Random(99)
+        for changes in VARIANTS:
+            p = self.pair(**changes)
+            p.both(lambda i: i.start())
+            for k in range(8):
+                x, y = rng.random(), rng.random()
+                p.touch("down", k, x, y)
+                for _ in range(10):
+                    x, y = x + rng.uniform(-0.05, 0.05), y + rng.uniform(-0.05, 0.05)
+                    p.touch("move", k, x, y)
+            p.both(lambda i: i.release_all())
+            self.assertSame(p, str(changes))
+
+
+@unittest.skipUnless(available(), "libeasempe not available")
+class ReplayTest(unittest.TestCase):
+    """evdev events (the Duet: 10 slots, 7200 x 11520 at 53/mm, pressure 0..127) through the C
+    reader against the Python model fed with the C transform's positions, frame by frame (the ups
+    first, then the downs and moves in slot order, as the reader reports them)."""
+
+    def run_replay(self, transform, seed):
+        rng = random.Random(seed)
+        info = native.device_info(7200, 11520, slots=10, resolution=53, pressure_max=127, major_max=255)
+        rec = RecordingOut()
+        py = Instrument(rec, Settings())
+        got = []
+        engine = native.NativeEngine(sink=lambda t, data: got.append(data))
+        try:
+            nat = Instrument(None, Settings())
+            nat.attach_native(engine, send_config=False)
+            engine.set_device_info(info)
+            engine.set_transform(transform)
+            engine.enable(True)
+            slots: dict[int, list] = {}  # slot -> [tid, x, y]
+            next_tid = 100
+            t_us = 10_000_000
+            events = []
+            for frame in range(300):
+                changed = {}
+                for slot in range(10):
+                    if slot in slots:
+                        r = rng.random()
+                        if r < 0.05:
+                            changed[slot] = "up"
+                        elif r < 0.6:
+                            changed[slot] = "move"
+                    elif rng.random() < 0.03:
+                        changed[slot] = "down"
+                if not changed:
+                    continue
+                evs = []
+                for slot, what in changed.items():
+                    evs.append((ABS_MT_SLOT, slot))
+                    if what == "up":
+                        evs.append((ABS_MT_TRACKING_ID, -1))
+                    elif what == "down":
+                        x, y = rng.randrange(0, 7201), rng.randrange(0, 11521)
+                        slots[slot] = [next_tid, x, y]
+                        evs += [(ABS_MT_TRACKING_ID, next_tid), (ABS_MT_POSITION_X, x), (ABS_MT_POSITION_Y, y),
+                                (ABS_MT_PRESSURE, rng.randrange(0, 128))]
+                        next_tid += 1
+                    else:
+                        s = slots[slot]
+                        s[1] = min(7200, max(0, s[1] + rng.randrange(-120, 121)))
+                        s[2] = min(11520, max(0, s[2] + rng.randrange(-60, 61)))
+                        evs += [(ABS_MT_POSITION_X, s[1]), (ABS_MT_POSITION_Y, s[2])]
+                for code, value in evs:
+                    events.append((t_us // 1_000_000, t_us % 1_000_000, EV_ABS, code, value))
+                events.append((t_us // 1_000_000, t_us % 1_000_000, EV_SYN, SYN_REPORT, 0))
+                t_us += 10_000
+                # The Python side: ups first, then downs and moves, in slot order
+                for slot in sorted(changed):
+                    if changed[slot] == "up":
+                        tid = slots.pop(slot)[0]
+                        py.touch(TouchEvent("up", tid, 0, 0))
+                for slot in sorted(changed):
+                    if changed[slot] in ("down", "move"):
+                        tid, x, y = slots[slot]
+                        gx, gy = native.map_point(transform, info, x, y)
+                        py.touch(TouchEvent(changed[slot], tid, gx, gy))
+            engine.feed_events(events)
+            engine.sync()
+            self.assertGreater(len(rec.messages), 100)
+            self.assertEqual(got, rec.messages)
+            self.assertEqual(nat.touches_info(), py.touches_info())
+            state = engine.state()
+            self.assertTrue(all(t["from_device"] for t in state["touches"]))
+        finally:
+            engine.close()
+
+    def test_portrait(self):
+        self.run_replay(native.make_transform(), 1)
+
+    def test_landscape_with_bar(self):
+        # The Duet in landscape (1920 x 1200), the grid under a 100 px bar
+        self.run_replay(native.make_transform(rotation=90, screen=(1920, 1200), grid_rect=(0, 100, 1920, 1100)), 2)
+
+    def test_flipped_calibrated(self):
+        self.run_replay(native.make_transform(rotation=270, flip_x=True, matrix=(1.02, 0, -0.01, 0, 0.98, 0.01)), 3)
+
+
+@unittest.skipUnless(available(), "libeasempe not available")
+class EngineTest(unittest.TestCase):
+    def test_enable_and_state(self):
+        got = []
+        engine = native.NativeEngine(sink=lambda t, data: got.append(data))
+        try:
+            inst = Instrument(None, Settings())
+            inst.attach_native(engine, send_config=False)
+            inst.touch(TouchEvent("down", 1, 0.5, 0.5))
+            engine.sync()
+            self.assertEqual(got, [])  # disabled: ignored
+            engine.enable(True)
+            inst.touch(TouchEvent("down", 1, 0.5, 0.5))
+            engine.sync()
+            self.assertEqual(len(got), 4)
+            self.assertTrue(inst.poll())
+            self.assertEqual([t["id"] for t in inst.touches_info()], [1])
+            self.assertEqual(len(inst.midi_log), 4)
+            engine.enable(False)  # releases
+            engine.sync()
+            self.assertEqual(got[-1][0] & 0xF0, 0x80)
+            self.assertEqual(inst.touches_info(), [])
+            self.assertEqual(inst.detach_native(), engine)
+            self.assertIsNone(inst.native)
+        finally:
+            engine.close()
+
+    def test_threaded(self):
+        got = []
+        engine = native.NativeEngine(sink=lambda t, data: got.append(data))
+        try:
+            engine.start()
+            inst = Instrument(None, Settings())
+            inst.attach_native(engine)
+            engine.enable(True)
+            for k in range(50):
+                inst.touch(TouchEvent("down", k % 5, 0.1 * (k % 9), 0.5))
+            engine.sync()
+            stats = engine.stats()
+            self.assertTrue(stats["running"])
+            self.assertEqual(stats["midi_sent"], len(got))
+            inst.stop()
+            engine.stop()
+            self.assertFalse(engine.stats()["running"])
+        finally:
+            engine.close()
+
+    def test_bad_table(self):
+        engine = native.NativeEngine()
+        try:
+            table, keep = native.build_table(Instrument().grid, Settings())
+            table.size = 3
+            with self.assertRaises(native.NativeError):
+                native._check(native.load().easempe_set_table(engine.handle, table), "set_table")
+            with self.assertRaises(native.NativeError):
+                engine.set_transform(rotation=45)
+        finally:
+            engine.close()
+
+
+@unittest.skipUnless(available(), "libeasempe not available")
+class AppTest(unittest.TestCase):
+    """The standalone app with and without the native engine: the same scripted touches give the
+    same MIDI and the same touches in the dump (headless, and offscreen with the window)."""
+
+    TOUCHES = ["--touch", "down id=1 cell=2,1", "--touch", "glide id=1 cell=3,1 fx=0.3 ms=60 steps=4",
+               "--touch", "down id=2 cell=5,3", "--touch", "move id=2 cell=5,3 fy=0.9"]
+
+    def run_app(self, extra, tmp, name):
+        import json
+        import os
+        import subprocess
+        import sys
+        midi = os.path.join(tmp, f"{name}.txt")
+        dump = os.path.join(tmp, f"{name}.json")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        result = subprocess.run([sys.executable, "-m", "ease_mpe", "--no-alsa", "--touch-delay", "0.2",
+                                 "--touch-gap", "0.02", "--quit-when-done", "--midi-out-file", midi, "--dump", dump,
+                                 *self.TOUCHES, *extra], cwd=root, env=env, capture_output=True, text=True,
+                                timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(midi) as f, open(dump) as g:
+            return f.read().splitlines(), json.load(g)["touches"]
+
+    def compare(self, extra):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            py_midi, py_touches = self.run_app(extra, tmp, "py")
+            nat_midi, nat_touches = self.run_app(extra + ["--native"], tmp, "native")
+        self.assertGreater(len(py_midi), 80)
+        self.assertEqual(nat_midi, py_midi)
+        self.assertEqual(nat_touches, py_touches)
+        self.assertEqual(len(nat_touches), 2)
+
+    def test_headless(self):
+        self.compare(["--no-gui"])
+
+    def test_offscreen_window(self):
+        try:
+            import PySide6  # noqa: F401
+        except ImportError:
+            self.skipTest("no PySide6")
+        self.compare(["--size", "800x480"])
+
+
+class LoaderTest(unittest.TestCase):
+    def test_candidates(self):
+        paths = native.candidates()
+        self.assertTrue(any(p.endswith("native/build/libeasempe.so") for p in paths))
+        self.assertEqual(paths[-1], "libeasempe.so.1")
+
+
+if __name__ == "__main__":
+    unittest.main()

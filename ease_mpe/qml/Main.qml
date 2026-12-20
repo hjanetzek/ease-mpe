@@ -22,6 +22,19 @@ ApplicationWindow {
 
     EaseTheme { id: easeTheme }
 
+    // The native engine (doc/NATIVE.md): it plays while the window is shown and on top (with a
+    // touch device; without one, touches come from here and the scripts), and needs the grid's
+    // rect on the screen (fullscreen: window coordinates are screen coordinates)
+    readonly property bool playing: visible && (active || !ease.nativeInput)
+    onPlayingChanged: ease.setScreenActive(playing)
+    function pushGeometry() {
+        var p = keyGrid.mapToItem(null, 0, 0)
+        ease.setGridGeometry(p.x, p.y, keyGrid.width, keyGrid.height, window.width, window.height)
+    }
+    onWidthChanged: pushGeometry()
+    onHeightChanged: pushGeometry()
+    Component.onCompleted: { ease.setScreenActive(playing); pushGeometry() }
+
     Shortcut { sequence: "F2"; onActivated: ease.monitorVisible = !ease.monitorVisible }
     Shortcut { sequence: "S"; onActivated: ease.settingsVisible = !ease.settingsVisible }
     Shortcut { sequence: "Ctrl+M"; onActivated: ease.sendConfig() }
@@ -47,6 +60,11 @@ ApplicationWindow {
         objectName: "keyGrid"
         engine: ease
         theme: easeTheme
+        inputEnabled: !ease.nativeInput
+        onXChanged: window.pushGeometry()
+        onYChanged: window.pushGeometry()
+        onWidthChanged: window.pushGeometry()
+        onHeightChanged: window.pushGeometry()
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top

@@ -16,6 +16,11 @@ role, visible; ``layoutRevision``), ``revision`` (bumped when the lit cells or t
 timbre, ...), ``touchDown/touchMove/touchUp(id, x, y)`` (normalised: x from the left, y from the
 top of the grid).
 
+With the native engine attached to the instrument (doc/NATIVE.md), the timer polls it
+(``Instrument.poll``); ``nativeInput`` is true while it reads a touch device (the QML touch area
+must then be off over the grid), ``setGridGeometry`` gives it the grid's rect on the screen and
+``setScreenActive`` enables it while the screen is shown and on top.
+
 The base idea (a device model behind a QObject, changes collected and signalled on a timer, the
 status text and the MIDI monitor's lines) is drivenbymoss-rust's
 support/controller_simulator/sim_common/qt_base.py, reduced to what ease-mpe needs.
@@ -60,6 +65,7 @@ class EaseBridge(QObject):
     logChanged = Signal()
     monitorVisibleChanged = Signal()
     settingsVisibleChanged = Signal()
+    nativeChanged = Signal()
 
     def __init__(self, instrument, parent=None):
         super().__init__(parent)
@@ -80,6 +86,10 @@ class EaseBridge(QObject):
         self._settings_visible = True
         self._midi_status = "MIDI: off"
         self._message = ""
+        self.native_transform: dict = {}
+        """The native engine's transform settings besides the geometry (native.make_transform's
+        rotation, flip_x, flip_y, matrix)."""
+        self._geometry = None
         instrument.add_listener(self._on_change)
         instrument.monitor = self._on_midi
         self._rebuild_cells()
@@ -116,8 +126,12 @@ class EaseBridge(QObject):
         self._touches = self.instrument.touches_info()
 
     def _tick(self) -> None:
+        self.instrument.poll()  # the native engine's touches and MIDI (nothing without it)
         with self._dirty_lock:
             dirty, self._dirty = self._dirty, set()
+        if "output" in dirty:
+            self._push_transform()
+            self.nativeChanged.emit()
         if "cells" in dirty:
             self._rebuild_cells()
             self.layoutChanged.emit()
@@ -185,6 +199,35 @@ class EaseBridge(QObject):
     @Slot(int, float, float)
     def touchUp(self, touch_id, x, y):
         self.source.up(touch_id, x, y)
+
+    # The native engine
+
+    @Property(bool, notify=nativeChanged)
+    def nativeInput(self):
+        """True while the native engine reads a touch device: KeyGrid's own input goes off."""
+        engine = self.instrument.native
+        return engine is not None and bool(engine.device)
+
+    @Slot(float, float, float, float, float, float)
+    def setGridGeometry(self, x, y, width, height, screen_width, screen_height):
+        """The grid's rect on the screen (fullscreen: in the window), for the native transform."""
+        self._geometry = (x, y, width, height, screen_width, screen_height)
+        self._push_transform()
+
+    def _push_transform(self) -> None:
+        engine = self.instrument.native
+        if engine is None or self._geometry is None:
+            return
+        x, y, w, h, sw, sh = self._geometry
+        if w > 0 and h > 0 and sw > 0 and sh > 0:
+            engine.set_transform(screen=(sw, sh), grid_rect=(x, y, w, h), **self.native_transform)
+
+    @Slot(bool)
+    def setScreenActive(self, active):
+        """The grid is shown and on top: the native engine plays (else it releases and ignores
+        touches; evdev bypasses the compositor)."""
+        if self.instrument.native is not None:
+            self.instrument.native.enable(active)
 
     # Settings (TopBar.qml)
 
