@@ -82,9 +82,10 @@ by hand.
 
 The channels (1-based on the command line):
 
-- `--zone upper` (master 16, members below it), `--master CH`, `--members N`,
-  `--member-channels 2-9,11` (explicit), `--exclude-channels 16` (never a member);
-- `--mode channel --channel CH`: for synths without MPE, plain notes on one channel; the most
+- `--zone upper` (master 16, members below it), `--master CH` (or `none`: no master channel,
+  nothing sent on one), `--members N`, `--member-channels 2-9,11` (explicit),
+  `--exclude-channels 16` (never a member);
+- `--mode channel --channel CH` (`none`: nothing playable, no MIDI): for synths without MPE, plain notes on one channel; the most
   recently touched note's bend, CC74 and pressure go out channel-wide (±`--channel-bend-range`,
   default 2), and when it ends the previous held note's;
 - `--no-config`: no MCM / bend range RPNs (the synth is configured otherwise).

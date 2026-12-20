@@ -61,12 +61,13 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `stop()` / `release_all()` | Note Offs for everything that sounds |
 | `output` | the current `MidiOut`; **assign to swap at runtime**: the held notes end on the old output, the old one's `close()` is called, the new one gets the configuration (if `send_config`) |
 | `apply_settings(**changes)` | several settings at once, checked together (`SettingsError`: nothing changes); held notes are released first; a change of the channels or bend ranges sends the configuration again (if `send_config`) |
-| `apply_channel_mode(info, **more)` | zynthian's `mpe_input_mode(chain)` dict: `{"mode": "mpe"\|"channel", "master": ch, "members": [ch, ...], "channel": ch}` (0-based; missing keys stay; an int `members` is a count); `more`: other settings in the same change, e.g. `send_config=False` |
+| `apply_channel_mode(info, avoid_shared=True, **more)` | zynthian's `mpe_input_mode(chain)` dict as it is ("zynthian's channel modes" below); `more`: other settings in the same change, e.g. `send_config=False` |
+| `playable` | False when no MIDI goes out (channel mode with `channel` None: no engine takes the notes); the grid still plays and lights; listeners get `"playable"` when it changes |
 | `to_dict()` / `from_dict(state)` | the versioned state (below) |
-| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"` |
+| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"` |
 | `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` |
 | `monitor` | `fn(bytes, text)` for every message sent (the bridge uses it for its MIDI monitor) |
-| `zone()` | the channels in use: `{"mode": "mpe", "master", "members", "bend_range", "send_config"}` or `{"mode": "channel", "channel", "bend_range", "send_config"}` |
+| `zone()` | the channels in use: `{"mode": "mpe", "master", "members", "bend_range", "send_config", "playable"}` or `{"mode": "channel", "channel", "bend_range", "send_config", "playable"}` (`master` / `channel` may be None) |
 | `settings`, `grid` (`mapper.Keygrid`: `cells`, `columns`, `rows`, `hit(x, y)`), `touches_info()`, `lit()`, `dump_state()` | read-only views |
 | `lock` | the instrument's `RLock` (every method above takes it) |
 
@@ -86,12 +87,11 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `in_tune` | `0.3` | the in-tune band around each cell centre (fraction of the cell width, 0..0.9) |
 | `velocity` | `100` | the fixed velocity (see `velocity_curve`) |
 | `mode` | `"mpe"` | `"mpe"` or `"channel"` (below) |
-| `zone` | `"lower"` | MPE: `"lower"` (master 0, members upwards) or `"upper"` (master 15, members downwards) |
-| `master` | `None` | MPE master channel; None: the zone's (0 / 15) |
+| `master` | `0` | MPE master channel: 0 (lower zone, members upwards), 15 (upper zone, members downwards), another (members upwards, no MCM), or **None: no master channel**, nothing is ever sent on one (members as for 0) |
 | `member_count` | `15` | members next to the master (as many as fit) |
-| `member_channels` | `()` | explicit members in allocation order (replaces zone / count) |
-| `exclude_channels` | `()` | never used as members (zynthian's global MIDI master channel) |
-| `channel` | `0` | the channel of `"channel"` mode |
+| `member_channels` | `()` | explicit members in allocation order (used as given; replaces master / count) |
+| `exclude_channels` | `()` | never used as members |
+| `channel` | `0` | the channel of `"channel"` mode; **None: nothing playable** (`playable` False, no MIDI) |
 | `send_config` | `True` | send the MCM and bend ranges (MPE) or the channel's bend range (channel mode) |
 | `bend_range`, `master_bend_range`, `channel_bend_range` | `48`, `2`, `2` | semitones |
 
@@ -102,8 +102,8 @@ text such as `"1,2,5-9"` (0-based).
 
 **`mpe`**: a member channel per note (MPE v1.0).
 
-- The members: `member_channels` if given, else `member_count` channels next to the master in the
-  zone's direction; `exclude_channels` and the master are skipped. A new note gets the free member
+- The members: `member_channels` if given, else `member_count` channels next to the master (up
+  from 0 or from None, down from 15); `exclude_channels` and the master are skipped. A new note gets the free member
   released longest ago (never used ones first, in order); with none free the oldest note is stolen
   (its Note Off first).
 - Before every Note On, on the note's channel: pitch bend, CC74 and channel pressure with the
@@ -115,7 +115,8 @@ text such as `"1,2,5-9"` (0-based).
   the farthest member, excluded channels inside it count), RPN 0 = `bend_range` on every member
   and `master_bend_range` on the master, each closed with the null RPN. A zone that isn't
   standard (another master than 0 or 15, or members on the wrong side) gets no MCM, only the bend
-  ranges.
+  ranges. Without a master (`master` None) neither the MCM nor the master's bend range: only the
+  members' bend ranges.
 
 **`channel`**: plain notes on `channel`, for engines without MPE.
 
@@ -127,9 +128,28 @@ text such as `"1,2,5-9"` (0-based).
 - The same MIDI note from two touches (the same note in two rows) sounds once: one Note On, the
   Note Off with the last release.
 - `start()` with `send_config`: RPN 0 = `channel_bend_range` on the channel.
+- `channel` None: nothing playable. Touches still light the grid and show their markers, no MIDI
+  goes out (not even the configuration); `playable` is False and listeners get `"playable"`.
 
 Changing the mode (or any channel setting) releases the held notes first, then switches. Poly
 aftertouch is not a mode yet; `MidiOut.poly_pressure` exists for it.
+
+### zynthian's channel modes
+
+`chain_manager.mpe_input_mode(chain)` (zynthian-ui `docs/modulation.md` "Screens that send MPE")
+gives one of these, 0-based, and `apply_channel_mode` takes it as it is:
+
+| zynthian gives | ease-mpe does |
+|---|---|
+| `{"mode": "mpe", "master": 0, "members": [1, ..., 15], "channel": None, "shared": {...}}` | MPE, master 0, exactly these members (`member_channels`) |
+| `"master": None` | no master channel: zynthian's global MIDI master channel is 0 and its router drops it, so nothing is sent there (no MCM, no master bend range); all 15 given members are used |
+| `"shared": {ch: [chain_id, ...]}` | the members other chains would hear too (the UI input reaches every chain listening on that channel, also inactive ones) are left out with `avoid_shared=True` (the default), unless that leaves no member (then all are kept); keys may be ints or strings |
+| `{"mode": "channel", "master": None, "members": [], "channel": ch, "shared": {}}` | channel mode on `ch` |
+| `"channel": None` (channel mode) | nothing playable: `playable` False, no MIDI; the screen shows a hint (e.g. "no chain takes the notes") |
+
+In MPE mode the dict's `channel` None is not applied (the channel-mode channel stays); in channel
+mode its `master` None is not applied either. The router passes the UI input's member channels
+unchanged (checked by the electra-engine session in a VM), so no translation is needed.
 
 ## The MIDI output (`ease_mpe.output`)
 
@@ -223,8 +243,9 @@ bend_semitones, timbre, stolen, ...), `touchDown/touchMove/touchUp(id, x, y)`.
 `EaseBridge(instrument, parent=None)`; create it on the Qt thread. Besides the engine interface:
 `settings` (map, 0-based channels), `set(key, value) -> bool`, `apply(map) -> bool` (several
 at once; refused: false and the reason in `statusText`), `zone` (map), `zoneText` ("MPE lower
-zone: master 1, members 2-16, bend ±48", 1-based), `scaleNames`, `tonicNames`, `layoutNames`,
-`yModeNames`, `modeNames`, `zoneNames`, `statusText`, `settingsVisible`, `monitorVisible`,
+zone: master 1, members 2-16, bend ±48", "MPE, no master, members 2-16, ...", "No channel:
+nothing playable"; 1-based), `scaleNames`, `tonicNames`, `layoutNames`,
+`yModeNames`, `modeNames`, `playable`, `statusText`, `settingsVisible`, `monitorVisible`,
 `logLines`, `sendConfig()`, `clearLog()`; Python: `source` (its TouchSource), `log(text)`,
 `post_status(text)`, `detach()` (stop following the instrument).
 
@@ -305,10 +326,13 @@ class KeygridScreen(QObject):
 - **QML:** a `KeygridScreen.qml` with `KeyGrid` filling the screen, the theme bound as above,
   `multitouch: Theme.multitouch`, and zynthian's own settings sheet (scale, tonic, layout, rows,
   octave, Y mode, snap, outside) calling `screen.bridge.set(...)`; no `TopBar`.
-- **Channels:** `apply_channel_mode` with the helper's dict (0-based). `send_config=False`:
-  zynthian configures the synth itself (its MCM / RPN 0 might not reach the synth through the
-  expander anyway). zynthian's global MIDI master channel: in `exclude_channels`, or left out of
-  the helper's `members`.
+- **Channels:** `apply_channel_mode` with the helper's dict as it is (0-based; the table above).
+  `send_config=False`: zynthian configures the synth itself (its MCM / RPN 0 might not reach the
+  synth through the expander anyway). The global MIDI master channel is already left out of the
+  helper's `members` (and `master` None when it is 0); `shared` members are avoided by default.
+- **Nothing playable:** with `channel` None the screen shows a hint; follow
+  `instrument.playable` (a listener on `"playable"`, called on the thread of the change) or the
+  bridge's `playable` property in QML.
 - **Output:** `ui_send_*` inject into zynthian's router as UI events, so the chain's MIDI path
   (the MPE expander, per-note modulation) sees them like a controller's.
 - **Threads:** the screen drives the instrument on the Qt thread (touches from QML); zyncore's

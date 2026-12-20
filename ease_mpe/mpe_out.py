@@ -11,7 +11,8 @@ CC74 "timbre", channel pressure) and decide the channels and messages:
   the zone size as data MSB), then the pitch bend range (RPN 0) on every member (±48 semitones
   by default) and on the master (±2), each closed with the null RPN (127/127). The MCM comes
   first: receivers reset the bend ranges to the MPE defaults when they get it. A zone that isn't
-  standard (another master than 0 / 15) gets no MCM, only the bend ranges.
+  standard (another master than 0 / 15) gets no MCM, only the bend ranges. Without a master
+  channel (``master`` None) nothing is sent on one: only the members' bend ranges.
 - ``note_on``: a member channel (voices.py: least recently released; the oldest note stolen when
   all are busy), then pitch bend, CC74 and channel pressure on it, then the Note On (the spec: the
   initial expression before the note; zynthian's MPE expander relies on it).
@@ -23,6 +24,9 @@ expression of the most recently touched held note goes out channel-wide; when th
 the next most recent held note's expression is sent, and with none left the rest values (bend
 centre, CC74 64, pressure 0). The same note from two touches sounds once (one Note On, the Note
 Off with the last release). If ``send_config``, ``start()`` sends the channel's bend range.
+
+``MuteOut`` (channel mode without a channel: nothing playable): keeps the notes' keys, sends
+nothing.
 """
 
 from .output import MidiOut
@@ -55,8 +59,10 @@ def split_note(note: float) -> tuple[int, float]:
     return midi, note - midi
 
 
-def make_out(out: MidiOut, settings: Settings) -> "MpeOut | ChannelOut":
+def make_out(out: MidiOut, settings: Settings) -> "MpeOut | ChannelOut | MuteOut":
     """The output mode of the settings."""
+    if not settings.playable:
+        return MuteOut(settings)
     return ChannelOut(out, settings) if settings.mode == MODE_CHANNEL else MpeOut(out, settings)
 
 
@@ -90,7 +96,7 @@ class MpeOut:
     def __init__(self, out: MidiOut, settings: Settings):
         self.out = out
         self.settings = settings
-        self.master = settings.master_channel
+        self.master = settings.master
         self.member_channels = settings.members()
         self.bend_range = settings.bend_range
         self.voices = VoiceAllocator(self.member_channels)
@@ -109,7 +115,8 @@ class MpeOut:
             self.out.rpn(self.master, RPN_MCM, size)
         for ch in self.member_channels:
             self.out.rpn(ch, RPN_BEND_RANGE, s.bend_range, 0)
-        self.out.rpn(self.master, RPN_BEND_RANGE, s.master_bend_range, 0)
+        if self.master is not None:
+            self.out.rpn(self.master, RPN_BEND_RANGE, s.master_bend_range, 0)
 
     def note_on(self, key, note: int, velocity: int, bend: int = BEND_CENTRE, timbre: int = TIMBRE_REST,
                 pressure: int = 0):
@@ -142,7 +149,7 @@ class MpeOut:
 
     def zone(self) -> dict:
         return {"mode": self.mode, "master": self.master, "members": list(self.member_channels),
-                "bend_range": self.bend_range, "send_config": self.settings.send_config}
+                "bend_range": self.bend_range, "send_config": self.settings.send_config, "playable": True}
 
 
 class ChannelOut:
@@ -214,4 +221,35 @@ class ChannelOut:
 
     def zone(self) -> dict:
         return {"mode": self.mode, "channel": self.chan, "bend_range": self.bend_range,
-                "send_config": self.settings.send_config}
+                "send_config": self.settings.send_config, "playable": True}
+
+
+class MuteOut:
+    """Nothing playable (channel mode without a channel): the touches still play the grid, no
+    MIDI goes out."""
+
+    mode = "channel"
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.bend_range = settings.channel_bend_range
+        self.sounding: dict[object, tuple[int, int]] = {}
+
+    def start(self) -> None:
+        pass
+
+    def note_on(self, key, note, velocity, bend=BEND_CENTRE, timbre=TIMBRE_REST, pressure=0):
+        return None, None
+
+    def update(self, key, bend=None, timbre=None, pressure=None) -> None:
+        pass
+
+    def note_off(self, key, velocity: int = 64) -> None:
+        pass
+
+    def all_off(self) -> None:
+        pass
+
+    def zone(self) -> dict:
+        return {"mode": self.mode, "channel": None, "bend_range": self.bend_range,
+                "send_config": self.settings.send_config, "playable": False}

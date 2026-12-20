@@ -73,7 +73,8 @@ class ModesTest(unittest.TestCase):
         self.assertEqual(out.calls[0], ("note_off", 2, 52, 64))
         self.assertEqual(out.calls[1][0:2], ("pitch_bend", 2))
         self.assertGreater(out.calls[1][2], 8192)
-        self.assertEqual(inst.zone(), {"mode": "channel", "channel": 2, "bend_range": 2, "send_config": False})
+        self.assertEqual(inst.zone(), {"mode": "channel", "channel": 2, "bend_range": 2, "send_config": False,
+                                       "playable": True})
 
     def test_apply_channel_mode_with_zynthians_dict(self):
         out = RecordingOut()
@@ -106,6 +107,72 @@ class ModesTest(unittest.TestCase):
         with self.assertRaises(SettingsError):
             inst.apply_settings(mode="channel", channel=16)
         self.assertEqual(inst.settings.mode, "mpe")
+
+
+class ZynthianModesTest(unittest.TestCase):
+    """The three cases of zynthian's mpe_input_mode (docs/modulation.md "Screens that send MPE")."""
+
+    def test_mpe_without_master_15_members(self):
+        out = RecordingOut()
+        inst = Instrument(out)
+        inst.apply_channel_mode({"mode": "mpe", "master": None, "members": list(range(1, 16)), "channel": None,
+                                 "shared": {}})
+        self.assertEqual(inst.zone()["master"], None)
+        self.assertEqual(inst.zone()["members"], list(range(1, 16)))
+        # The configuration again (send_config on): only the members' bend ranges, nothing on 0
+        self.assertTrue(out.messages)
+        for i in range(15):
+            down(inst, i, i % 12, i // 12)
+        for i in range(15):
+            up(inst, i)
+        self.assertNotIn(0, {m[0] & 0x0F for m in out.messages})
+        self.assertEqual(sorted(t[1] for t in out.calls if t[0] == "note_on"), list(range(1, 16)))
+        self.assertTrue(inst.playable)
+
+    def test_shared_members_left_out(self):
+        inst = Instrument(RecordingOut())
+        info = {"mode": "mpe", "master": 0, "members": list(range(1, 16)), "channel": None,
+                "shared": {"3": [7], 5: [2, 9], 6: []}}
+        inst.apply_channel_mode(info, send_config=False)
+        members = inst.zone()["members"]
+        self.assertNotIn(3, members)
+        self.assertNotIn(5, members)
+        self.assertIn(6, members)  # no other chain
+        self.assertEqual(len(members), 13)
+        inst.apply_channel_mode(info, avoid_shared=False)
+        self.assertEqual(inst.zone()["members"], list(range(1, 16)))
+        # Every member shared: they're kept (rather nothing to play)
+        inst.apply_channel_mode({"mode": "mpe", "master": 0, "members": [1, 2], "shared": {1: [4], 2: [4]}})
+        self.assertEqual(inst.zone()["members"], [1, 2])
+
+    def test_channel_none_is_not_playable(self):
+        out = RecordingOut()
+        inst = Instrument(out)
+        seen = []
+        inst.add_listener(seen.append)
+        inst.apply_channel_mode({"mode": "channel", "master": None, "members": [], "channel": None, "shared": {}})
+        self.assertFalse(inst.playable)
+        self.assertIn("playable", seen)
+        self.assertEqual(inst.zone(), {"mode": "channel", "channel": None, "bend_range": 2, "send_config": True,
+                                       "playable": False})
+        out.clear()
+        down(inst, 1, 2, 1)
+        x, y = cell_xy(inst, 3, 1)
+        inst.touch(TouchEvent("move", 1, x, y))
+        # The grid plays (lit, touches), no MIDI goes out
+        self.assertEqual(inst.lit()[(2, 1)], "held")
+        self.assertIsNone(inst.touches[1].channel)
+        up(inst, 1)
+        inst.start()
+        self.assertEqual(out.calls, [])
+        self.assertEqual(out.messages, [])
+        # A chain takes the notes again
+        seen.clear()
+        inst.apply_channel_mode({"mode": "channel", "master": None, "members": [], "channel": 4, "shared": {}})
+        self.assertTrue(inst.playable)
+        self.assertIn("playable", seen)
+        down(inst, 2, 0, 0)
+        self.assertEqual(out.calls[-1], ("note_on", 4, 48, 100))
 
 
 class StateTest(unittest.TestCase):

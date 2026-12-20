@@ -19,7 +19,7 @@ from . import qml_import_path
 from .control import Controller, Session
 from .instrument import Instrument
 from .scaler import SCALES
-from .settings import LAYOUTS, MODES, Settings, SettingsError, Y_MODES, ZONES, parse_channels
+from .settings import LAYOUTS, MODES, Settings, SettingsError, Y_MODES, parse_channels
 from .touch import ScriptError, parse_touch
 
 DEFAULT_CLIENT = "ease-mpe"
@@ -48,13 +48,21 @@ class _Formatter(argparse.ArgumentDefaultsHelpFormatter):
 
 
 SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", "columns", "rows", "y_mode",
-                "y_drag_range", "in_tune", "velocity", "mode", "zone", "member_count", "bend_range", "master_bend_range",
+                "y_drag_range", "in_tune", "velocity", "mode", "member_count", "bend_range", "master_bend_range",
                 "channel_bend_range")
 
 
+NO_CHANNEL = -1
+
+
 def channel_arg(text: str) -> int:
-    """A channel on the command line: 1..16 (the settings' are 0-based)."""
-    value = int(text)
+    """A channel on the command line: 1..16 as 0-based, or "none" as NO_CHANNEL."""
+    if text.strip().lower() == "none":
+        return NO_CHANNEL
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("a MIDI channel 1..16 or none") from None
     if not 1 <= value <= 16:
         raise argparse.ArgumentTypeError("a MIDI channel 1..16")
     return value - 1
@@ -104,9 +112,10 @@ def parse_args(argv=None):
     m.add_argument("--mode", default=d.mode, choices=MODES,
                    help="mpe: a member channel per note; channel: plain notes on --channel, the latest touch's "
                         "expression channel-wide (synths without MPE)")
-    m.add_argument("--zone", default=d.zone, choices=ZONES, help="the MPE zone: lower (master 1) or upper (master 16)")
+    m.add_argument("--zone", default="lower", choices=("lower", "upper"),
+                   help="the MPE zone: lower (master 1, members above) or upper (master 16, members below)")
     m.add_argument("--master", type=channel_arg, default=None, metavar="CH",
-                   help="the MPE master channel, 1..16 (default: the zone's)")
+                   help="the MPE master channel, 1..16, or none (nothing sent on a master channel; default: the zone's)")
     m.add_argument("--members", dest="member_count", type=int, default=d.member_count,
                    help="member channels next to the master")
     m.add_argument("--member-channels", type=channels_arg, default=(), metavar="LIST",
@@ -114,7 +123,7 @@ def parse_args(argv=None):
     m.add_argument("--exclude-channels", type=channels_arg, default=(), metavar="LIST",
                    help="channels never used as members, 1-based (e.g. 16)")
     m.add_argument("--channel", type=channel_arg, default=None, metavar="CH",
-                   help="the channel of --mode channel, 1..16 (default 1)")
+                   help="the channel of --mode channel, 1..16, or none (nothing playable; default 1)")
     m.add_argument("--no-config", action="store_true",
                    help="don't send the MPE configuration and bend ranges (the synth is set up otherwise)")
     m.add_argument("--bend-range", type=int, default=d.bend_range, help="member pitch bend range in semitones")
@@ -157,11 +166,14 @@ def settings_from_args(args) -> Settings:
     values["show_outside"] = not args.hide_outside
     values["snap"] = not args.no_snap
     values["send_config"] = not args.no_config
-    values["master"] = args.master
+    if args.master is None:
+        values["master"] = 15 if args.zone == "upper" else 0
+    else:
+        values["master"] = None if args.master == NO_CHANNEL else args.master
     values["member_channels"] = args.member_channels
     values["exclude_channels"] = args.exclude_channels
     if args.channel is not None:
-        values["channel"] = args.channel
+        values["channel"] = None if args.channel == NO_CHANNEL else args.channel
     return Settings().updated(**values)
 
 

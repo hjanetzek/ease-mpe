@@ -110,6 +110,20 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(self.bridge.cells[0]["name"], "D3")
         self.assertIn("in_tune", self.bridge.statusText)
 
+    def test_zone_text_and_playable(self):
+        self.assertIn("MPE lower zone: master 1, members 2-16", self.bridge.zoneText)
+        self.assertTrue(self.bridge.apply({"master": None, "member_channels": [1, 2, 3]}))
+        self.assertTrue(self.bridge.zoneText.startswith("MPE, no master, members 2-4"))
+        self.assertTrue(self.bridge.apply({"mode": "channel", "channel": None}))
+        self.assertFalse(self.bridge.playable)
+        self.assertIn("nothing playable", self.bridge.zoneText)
+        self.sent.clear()
+        QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, self.cell_point(2, 0))
+        QTest.qWait(40)
+        self.assertEqual(self.bridge.cellLit(2), "held")
+        QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.cell_point(2, 0))
+        self.assertEqual(self.sent, [])
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class ScreenshotRunTest(unittest.TestCase):

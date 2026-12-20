@@ -13,7 +13,8 @@
 - **The library split is done** (branch `library-split`, 2026-12-20): the Qt-free core with an
   injectable MIDI output (`MidiOut`, 0-based channels), the output modes `mpe` and `channel`
   (zynthian's MPE answer: `send_config`, explicit / excluded member channels, the rest values
-  before every Note On), `apply_channel_mode` for zynthian's `mpe_input_mode` dict, the versioned
+  before every Note On), `apply_channel_mode` for zynthian's final `mpe_input_mode` dict (master
+  None: no master channel; `shared` members avoided; channel None: `playable` False), the versioned
   state (`to_dict` / `from_dict`), listeners, the lock for other threads; the QML module with
   `EaseTheme` and KeyGrid's documented API; `pyproject.toml` with console scripts, the desktop
   file and icon; `examples/embed_minimal.py` (run offscreen by a test) and

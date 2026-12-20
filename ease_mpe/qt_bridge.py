@@ -28,7 +28,7 @@ from collections import deque
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from .scaler import NOTE_NAMES, SCALES
-from .settings import LAYOUTS, MODE_CHANNEL, MODES, SettingsError, Y_MODES, ZONES
+from .settings import LAYOUTS, MODE_CHANNEL, MODES, SettingsError, Y_MODES
 from .touch import TouchSource
 
 LOG_LINES = 400
@@ -208,9 +208,6 @@ class EaseBridge(QObject):
     def modeNames(self):
         return list(MODES)
 
-    @Property("QStringList", constant=True)
-    def zoneNames(self):
-        return list(ZONES)
 
     @Property("QVariantMap", notify=settingsChanged)
     def settings(self):
@@ -221,6 +218,11 @@ class EaseBridge(QObject):
     def zone(self):
         """The channels in use (Instrument.zone(), 0-based)."""
         return self.instrument.zone()
+
+    @Property(bool, notify=settingsChanged)
+    def playable(self):
+        """False: no MIDI goes out (channel mode without a channel); the grid still plays."""
+        return self.instrument.playable
 
     @Slot("QVariantMap", result=bool)
     def apply(self, changes):
@@ -262,13 +264,17 @@ class EaseBridge(QObject):
     def zoneText(self):
         """The channels for people (1-based): "MPE lower zone: master 1, members 2-16, bend ±48"."""
         z = self.instrument.zone()
+        if not z["playable"]:
+            return "No channel: nothing playable"
         if z["mode"] == MODE_CHANNEL:
             return f"Channel {z['channel'] + 1}, bend ±{z['bend_range']}"
         members = z["members"]
         span = ", ".join(_ranges([ch + 1 for ch in members]))
-        kind = {0: "lower zone", 15: "upper zone"}.get(z["master"], "zone")
+        master = z["master"]
+        kind = {0: "lower zone", 15: "upper zone"}.get(master, "zone")
+        head = f"MPE {kind}: master {master + 1}" if master is not None else "MPE, no master"
         config = "" if z["send_config"] else ", no config sent"
-        return f"MPE {kind}: master {z['master'] + 1}, members {span}, bend ±{z['bend_range']}{config}"
+        return f"{head}, members {span}, bend ±{z['bend_range']}{config}"
 
     @Property("QStringList", notify=logChanged)
     def logLines(self):

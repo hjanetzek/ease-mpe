@@ -10,12 +10,14 @@ command line and the QML show them 1-based and convert at that edge.
 
 The MIDI output modes (doc/EMBEDDING.md "Output modes"):
 
-- ``mpe``: a member channel per note. The zone: ``zone`` lower (master 0, members upwards) or
-  upper (master 15, members downwards), ``master`` (None: the zone's), ``member_count`` member
-  channels next to the master, skipping ``exclude_channels``; or ``member_channels`` given
-  explicitly (then zone/count are not used for the members).
+- ``mpe``: a member channel per note. ``master``: 0 (the lower zone, members upwards), 15 (the
+  upper zone, members downwards), another channel (members upwards, no MCM), or None: **no master
+  channel** (nothing is ever sent on one: zynthian drops its global MIDI master channel; the
+  members as for master 0, channel 0 not used). The members: ``member_channels`` if given (as
+  they are), else ``member_count`` channels next to the master; ``exclude_channels`` are skipped.
 - ``channel``: plain notes on ``channel``; the most recently touched note's expression goes out
-  channel-wide (for engines without MPE).
+  channel-wide (for engines without MPE). ``channel`` None: **nothing playable** (no engine
+  takes the notes): touches light the grid, no MIDI goes out.
 
 ``send_config``: the MPE Configuration Message and the pitch bend ranges (RPN 6, RPN 0) at the
 start and after a zone change; off when the host configures the synth itself."""
@@ -34,9 +36,6 @@ Y_MODES = (Y_DRAG, Y_ABSOLUTE)
 MODE_MPE = "mpe"
 MODE_CHANNEL = "channel"
 MODES = (MODE_MPE, MODE_CHANNEL)
-ZONE_LOWER = "lower"
-ZONE_UPPER = "upper"
-ZONES = (ZONE_LOWER, ZONE_UPPER)
 STATE_FORMAT = "ease-mpe-settings"
 STATE_VERSION = 1
 
@@ -75,18 +74,18 @@ class Settings:
     """The fixed Note On velocity (Instrument.velocity_curve can shape it)."""
     mode: str = MODE_MPE
     """MODE_MPE (a member channel per note) or MODE_CHANNEL (plain notes on ``channel``)."""
-    zone: str = ZONE_LOWER
-    """MPE: ZONE_LOWER (master 0, members above it) or ZONE_UPPER (master 15, members below)."""
-    master: int | None = None
-    """MPE: the master channel, 0-based; None: the zone's (0 lower, 15 upper)."""
+    master: int | None = 0
+    """MPE: the master channel, 0-based: 0 lower zone, 15 upper zone; None: no master channel
+    (nothing sent on one: no MCM, no master bend range)."""
     member_count: int = 15
     """MPE: member channels next to the master (as many as there are, without the excluded)."""
     member_channels: tuple[int, ...] = ()
-    """MPE: explicit member channels, 0-based, in allocation order; empty: from the zone."""
+    """MPE: explicit member channels, 0-based, in allocation order; empty: from the master and
+    member_count."""
     exclude_channels: tuple[int, ...] = ()
     """Channels never used as members (e.g. zynthian's global MIDI master channel)."""
-    channel: int = 0
-    """MODE_CHANNEL: the channel of the notes, 0-based."""
+    channel: int | None = 0
+    """MODE_CHANNEL: the channel of the notes, 0-based; None: nothing playable (no MIDI)."""
     send_config: bool = True
     """Send the MPE configuration (RPN 6) and the bend ranges (RPN 0) at the start and after a
     zone change; in channel mode the channel's bend range."""
@@ -100,21 +99,21 @@ class Settings:
     # The channels
 
     @property
-    def master_channel(self) -> int:
-        """The MPE master channel (0-based)."""
-        if self.master is not None:
-            return self.master
-        return 15 if self.zone == ZONE_UPPER else 0
+    def playable(self) -> bool:
+        """False when no MIDI can go out (channel mode without a channel)."""
+        return not (self.mode == MODE_CHANNEL and self.channel is None)
 
     def members(self) -> list[int]:
         """The MPE member channels (0-based) in allocation order."""
-        master = self.master_channel
-        excluded = set(self.exclude_channels) | {master}
+        excluded = set(self.exclude_channels)
+        if self.master is not None:
+            excluded.add(self.master)
         if self.member_channels:
             return [ch for ch in self.member_channels if ch not in excluded]
-        step = -1 if self.zone == ZONE_UPPER else 1
+        base = 0 if self.master is None else self.master
+        step = -1 if base == 15 else 1
         result = []
-        ch = master + step
+        ch = base + step
         while 0 <= ch <= 15 and len(result) < self.member_count:
             if ch not in excluded:
                 result.append(ch)
@@ -123,9 +122,9 @@ class Settings:
 
     def mcm_size(self) -> int | None:
         """The member count of the MPE Configuration Message: the zone's span from the master to
-        the farthest member (excluded channels inside it count); None if the zone isn't a
-        standard one (master 0 with members above, or 15 with members below)."""
-        master = self.master_channel
+        the farthest member (excluded channels inside it count); None without a master or if the
+        zone isn't a standard one (master 0 with members above, or 15 with members below)."""
+        master = self.master
         members = self.members()
         if master == 0 and all(ch > 0 for ch in members):
             return max(members)
@@ -182,8 +181,6 @@ class Settings:
             raise SettingsError("velocity: 1..127")
         if self.mode not in MODES:
             raise SettingsError(f"mode: {' or '.join(MODES)}")
-        if self.zone not in ZONES:
-            raise SettingsError(f"zone: {' or '.join(ZONES)}")
         for name in ("master", "channel"):
             value = getattr(self, name)
             if value is not None and not 0 <= value <= 15:
@@ -263,10 +260,12 @@ def _convert(key: str, value):
         if key == "tonic":
             return parse_tonic(value)
         if key in ("octave", "columns", "rows", "velocity", "member_count", "bend_range", "master_bend_range",
-                   "channel_bend_range", "channel"):
+                   "channel_bend_range"):
             return int(value)
-        if key == "master":
-            return None if value is None or value == "" else int(value)
+        if key in ("master", "channel"):
+            if value is None or str(value).strip().lower() in ("", "none", "off"):
+                return None
+            return int(value)
         if key in ("member_channels", "exclude_channels"):
             return parse_channels(value)
         if key in ("row_offset", "y_drag_range", "in_tune"):

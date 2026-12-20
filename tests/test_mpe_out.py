@@ -41,7 +41,7 @@ class MpeOutTest(unittest.TestCase):
 
     def test_upper_zone(self):
         rec = RecordingOut()
-        out = MpeOut(rec, Settings(zone="upper", member_count=3))
+        out = MpeOut(rec, Settings(master=15, member_count=3))
         self.assertEqual((out.master, out.member_channels), (15, [14, 13, 12]))
         out.start()
         self.assertEqual(rec.messages[:3], h("BF 65 00", "BF 64 06", "BF 06 03"))
@@ -70,6 +70,23 @@ class MpeOutTest(unittest.TestCase):
         self.assertEqual(len(rec.messages), 4 * 6)
         with self.assertRaises(SettingsError):
             Settings().updated(master=0, exclude_channels=list(range(1, 16)))
+
+    def test_no_master_channel(self):
+        # zynthian's global MIDI master channel 0 drops the zone's master: master None
+        s = Settings(master=None, member_channels=tuple(range(1, 16)))
+        self.assertEqual(s.members(), list(range(1, 16)))
+        self.assertIsNone(s.mcm_size())
+        rec = RecordingOut()
+        out = MpeOut(rec, s)
+        out.start()
+        for k in range(16):
+            out.note_on(k, 60, 100)
+        out.all_off()
+        self.assertEqual({m[0] & 0x0F for m in rec.messages}, set(range(1, 16)))
+        self.assertEqual(len(rec.messages), 15 * 6 + 16 * 4 + 1 + 15)  # bend ranges, notes, a steal, offs
+        self.assertIsNone(out.zone()["master"])
+        # Without explicit members: as for master 0, channel 0 unused
+        self.assertEqual(Settings(master=None, member_count=3).members(), [1, 2, 3])
 
     def test_no_config(self):
         rec = RecordingOut()

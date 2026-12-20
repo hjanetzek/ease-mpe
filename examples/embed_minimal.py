@@ -160,7 +160,8 @@ def demo(host, app, screenshot, window):
         lambda: bridge.touchDown(1, *at(2, 1)),
         lambda: bridge.touchDown(2, *at(5, 2)),
         lambda: bridge.touchMove(1, *at(2, 1, 1.2)),
-        lambda: inst.apply_channel_mode({"mode": "channel", "channel": 3}, send_config=False),
+        lambda: inst.apply_channel_mode({"mode": "channel", "master": None, "members": [], "channel": 3, "shared": {}},
+                                         send_config=False),
         lambda: bridge.touchDown(3, *at(4, 0)),
         lambda: None,
     ]

@@ -29,7 +29,8 @@ Expression (doc/ARCHITECTURE.md "Expression"):
 The host's API (doc/EMBEDDING.md): ``Instrument(output, settings)``; ``touch(event)`` (or a
 ``TouchSource`` connected to it); ``apply_settings(**changes)``, ``apply_channel_mode(dict)``;
 ``output`` (swappable at runtime); ``to_dict()`` / ``from_dict()``; ``add_listener(fn)`` for
-change notifications ("cells", "touches", "settings", "midi", "output"). Every public method takes
+change notifications ("cells", "touches", "settings", "midi", "output", "playable"); ``playable``
+(False: no engine takes the notes, the grid plays silently). Every public method takes
 the instrument's lock, so the instrument may be driven from the UI thread or another one; the
 listeners and the output are called on the thread that made the change, with the lock held.
 """
@@ -45,14 +46,14 @@ from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
 from .output import MidiOut, TapOut, as_output
-from .settings import IN_KEY, Settings, Y_ABSOLUTE
+from .settings import IN_KEY, MODE_CHANNEL, Settings, Y_ABSOLUTE
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
 
 MIDI_LOG = 64
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
-CHANNEL_KEYS = ("mode", "zone", "master", "member_count", "member_channels", "exclude_channels", "channel",
+CHANNEL_KEYS = ("mode", "master", "member_count", "member_channels", "exclude_channels", "channel",
                 "send_config", "bend_range", "master_bend_range", "channel_bend_range")
 
 Listener = Callable[[str], None]
@@ -78,8 +79,8 @@ def glide_curve(v: float, note_of: Callable[[int], float], in_tune: float) -> fl
 class ActiveTouch:
     id: int
     cell: Cell
-    channel: int
-    """The MIDI channel of the note, 0-based."""
+    channel: int | None
+    """The MIDI channel of the note, 0-based (None: nothing playable, no MIDI)."""
     note: int
     """The MIDI note of the Note On."""
     u0: float
@@ -107,7 +108,7 @@ class Instrument:
         self.settings = settings or Settings()
         self.listeners: list[Listener] = []
         """Called with what changed: "cells" (the layout), "touches", "settings", "midi",
-        "output"."""
+        "output", "playable" (playable changed)."""
         self.monitor: Callable[[bytes, str], None] | None = None
         """Called with every message sent and its description (the MIDI monitor)."""
         self.velocity_curve: VelocityCurve | None = None
@@ -182,24 +183,50 @@ class Instrument:
                 self.midi.start()
             self._changed("cells")
             self._changed("settings")
+            if old.playable != new.playable:
+                self._changed("playable")
             return new
 
-    def apply_channel_mode(self, info: dict, **more) -> Settings:
+    @property
+    def playable(self) -> bool:
+        """False when no MIDI goes out (channel mode without a channel: no engine takes the notes;
+        zynthian's mpe_input_mode gives channel None). The grid still lights; a host shows a hint.
+        Listeners get "playable" when it changes."""
+        return self.settings.playable
+
+    def apply_channel_mode(self, info: dict, avoid_shared: bool = True, **more) -> Settings:
         """The MIDI channels as zynthian's ``chain_manager.mpe_input_mode(chain)`` gives them,
-        0-based: ``{"mode": "mpe" | "channel", "master": ch, "members": [ch, ...],
-        "channel": ch}``. Missing keys stay as they are; an explicit member list replaces the
-        zone's; ``more``: other settings at the same time (e.g. send_config=False)."""
+        0-based (zynthian-ui docs/modulation.md "Screens that send MPE"):
+
+        - ``{"mode": "mpe", "master": 0 | None, "members": [ch, ...], "channel": None,
+          "shared": {ch: [chain_id, ...]}}``: ``master`` None is no master channel (nothing is
+          sent on one); the members exactly as given; with ``avoid_shared`` the members other
+          chains would hear too (``shared``'s keys) are left out, unless that leaves none;
+        - ``{"mode": "channel", "master": None, "members": [], "channel": ch | None,
+          "shared": {}}``: ``channel`` None is nothing playable (``playable`` False).
+
+        Missing keys stay as they are (in mpe mode ``channel`` None is not applied); ``more``:
+        other settings in the same change (e.g. send_config=False)."""
         changes: dict = {}
-        for key in ("mode", "master", "channel"):
-            if key in info:
-                changes[key] = info[key]
+        mode = info.get("mode", self.settings.mode)
+        if "mode" in info:
+            changes["mode"] = mode
+        if "master" in info and (mode != MODE_CHANNEL or info["master"] is not None):
+            changes["master"] = info["master"]
+        if "channel" in info and (mode == MODE_CHANNEL or info["channel"] is not None):
+            changes["channel"] = info["channel"]
         if "members" in info:
             members = info["members"]
             if isinstance(members, int):
                 changes["member_count"] = members
                 changes["member_channels"] = ()
             else:
-                changes["member_channels"] = tuple(members or ())
+                members = [int(ch) for ch in members or ()]
+                shared = {int(ch) for ch, chains in (info.get("shared") or {}).items() if chains}
+                if avoid_shared and shared:
+                    kept = [ch for ch in members if ch not in shared]
+                    members = kept or members
+                changes["member_channels"] = tuple(members)
         changes.update(more)
         return self.apply_settings(**changes)
 
