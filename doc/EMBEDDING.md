@@ -58,7 +58,9 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `Instrument(output=None, settings=None)` | `output`: a `MidiOut`, a function of the bytes, or None (nothing sent until set) |
 | `touch(event)` | a `TouchEvent(kind, id, x, y)`, kind `"down"`, `"move"`, `"up"`, `"cancel"` |
 | `start()` | the MPE configuration (RPN 6, RPN 0) if `send_config`; call after creating it and for a synth connected later |
-| `stop()` / `release_all()` | Note Offs for everything that sounds |
+| `stop()` / `release_all()` | Note Offs for everything that sounds, then the rest values where they differ (NATIVE.md "What is sent") |
+| `reset()` | `release_all()`, then CC123 (All Notes Off) on every channel notes play on |
+| `attach_native(engine)` / `detach_native()` / `poll()` | the native realtime path (below) |
 | `output` | the current `MidiOut`; **assign to swap at runtime**: the held notes end on the old output, the old one's `close()` is called, the new one gets the configuration (if `send_config`) |
 | `apply_settings(**changes)` | several settings at once, checked together (`SettingsError`: nothing changes); held notes are released first; a change of the channels or bend ranges sends the configuration again (if `send_config`) |
 | `apply_channel_mode(info, avoid_shared=True, **more)` | zynthian's `mpe_input_mode(chain)` dict as it is ("zynthian's channel modes" below); `more`: other settings in the same change, e.g. `send_config=False` |
@@ -193,6 +195,19 @@ version goes up when the meaning of a key changes; `from_dict` then converts.
 
 A host that derives the channels from elsewhere (zynthian: from the chain's engine) calls
 `apply_channel_mode(...)` after `from_dict`, so the stored channels don't win.
+
+## The native realtime path
+
+With `libeasempe` available (`ease_mpe.native.available()`), a host attaches a
+`native.NativeEngine` to the instrument (`instrument.attach_native(engine)`): the touches come
+from evdev on the library's thread, the MIDI goes to a JACK port, the instrument keeps computing
+the table and shows the engine's touches (`instrument.poll()` at the frame rate; the bridge's
+timer does it). Enable it only while the grid screen is on top. API, what is sent on
+enable/disable/reset, the JACK names and the zynthian sketch: [NATIVE.md](NATIVE.md).
+
+`release_all()` (also on settings changes, `stop()` and output swaps) sends the Note Offs, then
+the rest values (bend 8192, CC74 64, pressure 0) on the channels that had notes, where they
+differ from the last values sent; `reset()` adds CC123 on every channel notes play on.
 
 ## Threads
 

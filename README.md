@@ -14,6 +14,8 @@ Status: phase 1 (the MPE keygrid) works; see [doc/STATUS.md](doc/STATUS.md),
 
 Needs python3 (3.10 or newer) and PySide6 (6.5 or newer) for the window; MIDI goes through the
 ALSA sequencer (libasound, via ctypes). No other packages. The core runs without PySide6.
+Optionally, the C library `libeasempe` (below) plays in its own realtime thread: the touchscreen
+through evdev, MIDI on a JACK port.
 
 ## Installing
 
@@ -26,6 +28,27 @@ From the checkout nothing needs installing (`./run.sh`). As a package (setuptool
 This installs the package `ease_mpe` with its QML files and the commands `ease-mpe` and
 `ease-mpe-touch-probe`. `data/ease-mpe.desktop` and `data/ease-mpe.svg` are for distribution
 packages (to `share/applications` and `share/icons/hicolor/scalable/apps`).
+
+## The native realtime path (optional)
+
+`libeasempe` (C, in `native/`) reads the touchscreen through evdev on its own high-priority
+thread and runs the playing model in C on a table computed by Python, sending MIDI to a JACK
+MIDI port (`ease-mpe:mpe_out`, frame-stamped) or back to Python's output. Design, API, the JACK
+names, permissions and the zynthian integration: [doc/NATIVE.md](doc/NATIVE.md).
+
+    meson setup native/build native && ninja -C native/build    # libeasempe.so.1
+    meson test -C native/build                                   # the C tests
+    meson install -C native/build                                # lib, easempe.h, easempe.pc
+
+It needs libc, pthreads and libjack (pkg-config `jack`; Arch: `jack2` or `pipewire-jack`;
+Alpine / Nura: `jack-dev` or `pipewire-jack`; Debian: `libjack-jackd2-dev`); `-Djack=disabled`
+builds it without JACK. Python finds it through `EASE_MPE_LIBRARY`, next to the package, in
+`native/build/` of the checkout, or installed (`libeasempe.so.1`); without it everything runs in
+Python as before.
+
+    ./run.sh --native                              # the C model, MIDI through ALSA as usual
+    ./run.sh --native-device auto --fullscreen --rotation 90    # play from evdev (fullscreen!)
+    ./run.sh --jack --jack-connect "Surge XT:midi_in"           # MIDI on the JACK port
 
 ## Playing
 
@@ -145,8 +168,11 @@ An optional `"req"` is echoed in the response (`"id"` is the touch id).
 ## Tests
 
     python3 -m unittest discover -s tests -t .
+    meson test -C native/build        # the C tests, when the library is built
 
-The GUI tests run offscreen (the test sets QT_QPA_PLATFORM=offscreen); the ALSA test is skipped
+With the library built, `tests/test_native.py` compares the MIDI of the Python and the native
+path byte by byte (scripted touches, a fuzz, evdev replays, the app); without it they are
+skipped. The GUI tests run offscreen (the test sets QT_QPA_PLATFORM=offscreen); the ALSA test is skipped
 without a usable sequencer; `tests/test_no_qt.py` checks that the core imports with PySide6
 blocked. The tests need no config and no writable home.
 

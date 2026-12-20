@@ -22,6 +22,12 @@ feedback:           Instrument.lit() / touch_info() → EaseBridge (qt_bridge.py
                     TouchMarker (QML)
 ```
 
+**The native path** (doc/NATIVE.md): with `Instrument.attach_native(engine)` the touches, the
+voices and the MIDI run in `libeasempe` (C, `native/`) on its own thread, fed with the table the
+Python grid and settings compute (`native.build_table`); MIDI to a JACK port or a byte sink; the
+instrument polls its touches and messages for the UI. The C model is a port of `instrument.py`,
+`mpe_out.py` and `voices.py`; `tests/test_native.py` keeps them byte-identical.
+
 Everything below the bridge is Qt-free (tests/test_no_qt.py imports it with PySide6 blocked):
 `--no-gui`, the unit tests and an embedding host (EMBEDDING.md) drive the same `Instrument` the
 window drives.
@@ -42,10 +48,12 @@ window drives.
 | `loop.py` | `PlainLoop` (no Qt) / `QtLoop`: timers and posted calls on one thread |
 | `alsa_seq.py` | ctypes ALSA sequencer client: output ports, direct sends, connect, port lookup; `AlsaSeqOut` |
 | `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
+| `native.py` | the ctypes binding of `libeasempe` (doc/NATIVE.md): loading, `NativeEngine`, `build_table`, the transform |
 | `main.py` | the command line, the GUI and headless runs |
 | `touch_probe.py` | `ease-mpe-touch-probe`: what a touchscreen reports through evdev |
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
 | `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
+| `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `tests/` |
 | `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, EaseTheme; TopBar, StatusBar, MidiMonitor (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
@@ -100,9 +108,9 @@ nothing is lost.
 
 The positions go to the bridge's `touchDown/touchMove/touchUp` normalised to the grid, and from
 there through a `TouchSource` into `Instrument.touch`, the same entry the scripted touches use.
-The evdev reader (phase 4) will be another `TouchSource`; the QML touch area must then be
-switched off over the playing surface (else every contact arrives twice), and the window must be
-fullscreen on the touch output.
+The evdev reader is the native library's (doc/NATIVE.md): while it reads a device the QML
+touch area is off over the playing surface (`KeyGrid.inputEnabled`, else every contact arrives
+twice), and the window must be fullscreen on the touch output.
 
 ## Embedding
 

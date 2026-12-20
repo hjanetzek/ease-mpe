@@ -74,7 +74,8 @@ feedback: light roles (scale, playing, echo from MIDI in) → mixer → QML cell
    mode; echo of incoming notes; Scala `.scl` scales.
 3. **Touch controllers for DBM:** the Push 3 and JAM as touch versions, with the pads maximized while
    playing and MPE pads on the Push 3.
-4. **evdev input:** a small native reader (C or Rust, through ctypes) for pressure and contact size,
+4. **evdev input:** a small native reader (C or Rust, through ctypes) for pressure and contact size
+   (done as `libeasempe` for X/Y, with JACK output: [NATIVE.md](NATIVE.md); Z still to come),
    in fullscreen on the touch output. Then Z → channel pressure where real.
 5. **Later:** MIDI 2.0 per-note controllers, the pen as a Z source, OSC.
 
