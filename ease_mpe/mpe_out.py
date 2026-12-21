@@ -71,13 +71,18 @@ def make_out(out: MidiOut, settings: Settings) -> "MpeOut | ChannelOut | MuteOut
 
 
 def extra_cc(settings: Settings) -> int | None:
-    """The controller of the pads' angle (settings.pad_angle_cc on a pad surface), else None."""
-    return settings.pad_angle_cc if settings.surface != SURFACE_KEYGRID else None
+    """The fourth expression value's controller: the pads' angle (settings.pad_angle_cc on a pad
+    surface), or Z's controller (z_target "cc"; the settings allow only one), else None."""
+    if settings.surface != SURFACE_KEYGRID and settings.pad_angle_cc is not None:
+        return settings.pad_angle_cc
+    if settings.z_source != "off" and settings.z_target == "cc":
+        return settings.z_cc
+    return None
 
 
 class _Expression:
-    """The last bend / CC74 / pressure / extra CC (the pads' angle) sent per channel (repeats
-    left out). The extra CC goes after the others; it has no rest value."""
+    """The last bend / CC74 / pressure / extra CC (the pads' angle or Z's controller) sent per
+    channel (repeats left out). The extra CC goes after the others; it has no rest value."""
 
     def __init__(self, out: MidiOut, extra: int | None = None):
         self.out = out

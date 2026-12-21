@@ -39,7 +39,12 @@ MODES = (MODE_MPE, MODE_CHANNEL)
 VELOCITY_FIXED = "fixed"
 VELOCITY_PRESSURE = "pressure"
 VELOCITY_SIZE = "size"
-VELOCITY_SOURCES = (VELOCITY_FIXED, VELOCITY_PRESSURE, VELOCITY_SIZE)
+VELOCITY_MINOR = "minor"
+VELOCITY_AREA = "area"
+VELOCITY_SOURCES = (VELOCITY_FIXED, VELOCITY_PRESSURE, VELOCITY_SIZE, VELOCITY_MINOR, VELOCITY_AREA)
+Z_OFF = "off"
+Z_SOURCES = (Z_OFF, VELOCITY_PRESSURE, VELOCITY_SIZE, VELOCITY_MINOR, VELOCITY_AREA)
+Z_TARGETS = ("pressure", "timbre", "cc")
 SURFACE_KEYGRID = "keygrid"
 SURFACE_DRUMS = "drums"
 SURFACE_HANDPAN = "handpan"
@@ -50,10 +55,11 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 3
+STATE_VERSION = 4
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
-handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill). An
-older state gets the newer keys' defaults."""
+handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
+expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
+"area", z_*). An older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -90,10 +96,34 @@ class Settings:
     """The fixed Note On velocity (Instrument.velocity_curve can shape it)."""
     velocity_source: str = VELOCITY_FIXED
     """VELOCITY_FIXED, or the touch-down event's raw ``pressure`` (VELOCITY_PRESSURE, evdev
-    ABS_MT_PRESSURE) or ``size`` (VELOCITY_SIZE, ABS_MT_TOUCH_MAJOR) mapped from
-    [velocity_in_min, velocity_in_max] to 1..127; a touch without that value gets ``velocity``."""
+    ABS_MT_PRESSURE), ``size`` (VELOCITY_SIZE, ABS_MT_TOUCH_MAJOR), ``minor``
+    (ABS_MT_TOUCH_MINOR) or ``area`` (major x minor) mapped from [velocity_in_min,
+    velocity_in_max] through ``velocity_curve`` to velocity_out_min..velocity_out_max
+    (expression.py); a touch without that value gets ``velocity``."""
     velocity_in_min: float = 0.0
     velocity_in_max: float = 127.0
+    velocity_curve: float = 1.0
+    """The velocity mapping's curve: level ** curve (0.1..10; below 1 rises early)."""
+    velocity_out_min: int = 1
+    velocity_out_max: int = 127
+    z_source: str = Z_OFF
+    """Z, a continuous expression from the contact (expression.py): Z_OFF, "pressure", "size",
+    "minor" or "area", mapped from [z_in_min, z_in_max] through z_curve to z_out_min..z_out_max,
+    smoothed over z_smooth ms, sent to z_target at the strike and (z_continuous) as it changes."""
+    z_target: str = "pressure"
+    """"pressure" (channel pressure, MPE's Z), "timbre" (CC74 instead of Y / the pad distance) or
+    "cc" (z_cc)."""
+    z_cc: int = 2
+    """The controller of z_target "cc" (1..119 but 74; not with pad_angle_cc on the pads)."""
+    z_in_min: float = 0.0
+    z_in_max: float = 127.0
+    z_curve: float = 1.0
+    z_out_min: int = 0
+    z_out_max: int = 127
+    z_smooth: float = 0.0
+    """The low-pass's time constant in ms over the events' timestamps (0: off; 0..2000)."""
+    z_continuous: bool = True
+    """Z follows the contact while the touch is down; False: only the strike's value."""
     mode: str = MODE_MPE
     """MODE_MPE (a member channel per note) or MODE_CHANNEL (plain notes on ``channel``)."""
     master: int | None = 0
@@ -263,6 +293,25 @@ class Settings:
             raise SettingsError(f"velocity_source: {', '.join(VELOCITY_SOURCES)}")
         if not self.velocity_in_max > self.velocity_in_min:
             raise SettingsError("velocity_in_max > velocity_in_min")
+        if not 0.1 <= self.velocity_curve <= 10 or not 0.1 <= self.z_curve <= 10:
+            raise SettingsError("velocity_curve, z_curve: 0.1..10")
+        if not 1 <= self.velocity_out_min <= 127 or not 1 <= self.velocity_out_max <= 127:
+            raise SettingsError("velocity_out_min, velocity_out_max: 1..127")
+        if self.z_source not in Z_SOURCES:
+            raise SettingsError(f"z_source: {', '.join(Z_SOURCES)}")
+        if self.z_target not in Z_TARGETS:
+            raise SettingsError(f"z_target: {', '.join(Z_TARGETS)}")
+        if not 1 <= self.z_cc <= 119 or self.z_cc == 74:
+            raise SettingsError("z_cc: a controller 1..119 but 74 (z_target timbre is CC74)")
+        if not self.z_in_max > self.z_in_min:
+            raise SettingsError("z_in_max > z_in_min")
+        if not 0 <= self.z_out_min <= 127 or not 0 <= self.z_out_max <= 127:
+            raise SettingsError("z_out_min, z_out_max: 0..127")
+        if not 0 <= self.z_smooth <= 2000:
+            raise SettingsError("z_smooth: 0..2000 ms")
+        if (self.z_source != Z_OFF and self.z_target == "cc" and self.surface != SURFACE_KEYGRID
+                and self.pad_angle_cc is not None):
+            raise SettingsError("z_target cc and pad_angle_cc: the pads have one extra controller, use one")
         if self.mode not in MODES:
             raise SettingsError(f"mode: {' or '.join(MODES)}")
         for name in ("master", "channel"):
@@ -384,7 +433,8 @@ def _convert(key: str, value):
             return parse_tonic(value)
         if key in ("octave", "columns", "rows", "velocity", "member_count", "bend_range", "master_bend_range",
                    "channel_bend_range", "drum_columns", "drum_rows", "pad_velocity_centre", "pad_velocity_edge",
-                   "pad_timbre_centre", "pad_timbre_edge", "handpan_transpose"):
+                   "pad_timbre_centre", "pad_timbre_edge", "handpan_transpose", "velocity_out_min",
+                   "velocity_out_max", "z_cc", "z_out_min", "z_out_max"):
             return int(value)
         if key == "drum_base":
             return parse_note_name(value)
@@ -404,10 +454,13 @@ def _convert(key: str, value):
             return tuple(parse_note_name(v) for v in value or ())
         if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
                    "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_timbre_margin", "handpan_hit_scale",
-                   "handpan_hit_max"):
+                   "handpan_hit_max", "velocity_curve", "z_in_min", "z_in_max", "z_curve", "z_smooth"):
             return float(value)
-        if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill"):
+        if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous"):
             return _bool(value)
+        if key in ("velocity_source", "z_source"):
+            text = str(value).strip().lower()
+            return "size" if text == "major" else ("off" if key == "z_source" and text in ("", "none") else text)
         if key == "layout":
             text = str(value).replace("_", "-").lower()
             return IN_KEY if text in ("in-key", "inkey", "key") else text

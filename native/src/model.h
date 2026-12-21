@@ -33,7 +33,14 @@ typedef struct model_table {
     int32_t pad_count;
     easempe_pad *pads;
     easempe_pad_settings pad;
+    int32_t has_expr;           /* the table had an expression (else the velocity_source fields) */
+    easempe_expression expr;
 } model_table;
+
+/* A contact's raw values at an event (-1 unknown) */
+typedef struct model_raw {
+    int32_t pressure, major, minor;
+} model_raw;
 
 typedef struct model_voice {
     int32_t key;
@@ -62,6 +69,11 @@ typedef struct model_touch {
     double u0, r0, x0, y0, x, y, pitch;
     double distance0, distance, angle;  /* pads: the distance d (unclamped), the angle */
     double expression0;         /* pads: the expression's distance at the strike (e0) */
+    double expression;          /* pads: e now */
+    int32_t z;                  /* Z's value, -1 none */
+    int32_t extra;              /* the extra controller's value (the pads' angle, Z's CC), -1 none */
+    double z_level;             /* Z's smoothed level, -1 none */
+    uint64_t z_time;            /* the time of Z's last value */
     uint64_t down_time_us;
 } model_touch;
 
@@ -114,9 +126,22 @@ void model_set_table(model *m, const model_table *table);
  * velocity of a landing. */
 int model_input(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us,
                 int32_t pressure, int32_t size);
-/* The Note On velocity of a landing (Instrument._velocity). */
+/* model_input with the contact's raw values (the minor too, for Z and the velocity); raw NULL:
+ * none known. */
+int model_input_ex(model *m, int kind, int32_t id, double x, double y, int from_device, uint64_t time_us,
+                   const model_raw *raw);
+/* The Note On velocity of a landing by easempe_settings.velocity_source (a table without an
+ * expression; Instrument._velocity). */
 int32_t model_velocity(const easempe_settings *s, int32_t pressure, int32_t size);
-void model_touch_raw(model *m, int32_t id, int32_t pressure, int32_t major, int32_t minor);
+/* The Note On velocity of a landing on this table (its expression's velocity mapping, else as
+ * model_velocity). */
+int32_t model_table_velocity(const model_table *t, const model_raw *raw);
+
+/* The expression mapping (expression.py) */
+/* The source's raw value: 1 and *value, 0 if unknown */
+int model_raw_value(int32_t source, const model_raw *raw, double *value);
+double model_map_level(const easempe_mapping *map, double raw);
+int32_t model_map_output(const easempe_mapping *map, double level);
 void model_release_all(model *m);
 void model_reset(model *m);
 void model_start(model *m);

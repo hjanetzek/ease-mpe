@@ -23,8 +23,10 @@ Expression (doc/ARCHITECTURE.md "Expression"):
 - **Y -> CC74:** "drag" starts at 64 and moves 64 steps per ``y_drag_range`` cell heights from the
   touch-down point; "absolute" is the position inside the landing cell's row (0 at the bottom,
   127 at the top, clamped).
-- Velocity is fixed (``velocity``); ``Instrument.velocity_curve`` is the hook for a curve (later
-  from Z or the strike); there is no pressure in phase 1 (channel pressure stays 0).
+- Velocity is fixed (``velocity``), or mapped from the landing's raw contact value
+  (``velocity_source``, expression.py); ``Instrument.velocity_curve`` is a hook for a curve.
+- **Z** (``z_source``, off by default): a contact value (pressure, size, area) mapped to channel
+  pressure, CC74 or another CC, at the strike and while the touch is down (expression.py).
 
 The host's API (doc/EMBEDDING.md): ``Instrument(output, settings)``; ``touch(event)`` (or a
 ``TouchSource`` connected to it); ``apply_settings(**changes)``, ``apply_channel_mode(dict)``;
@@ -39,21 +41,24 @@ listeners and the output are called on the thread that made the change, with the
 
 import math
 import threading
+import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
+from . import expression as ex
 from . import pads as pd
 from . import scaler as sc
 from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
 from .output import MidiOut, TapOut, as_output
-from .settings import (IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, Settings, VELOCITY_PRESSURE,
-                       VELOCITY_SIZE, Y_ABSOLUTE)
+from .settings import IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, Settings, Y_ABSOLUTE
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
 
 MIDI_LOG = 64
+# The touch samples kept for the debug view (set_sampling) in the Python path
+SAMPLES = 4096
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
@@ -112,6 +117,10 @@ class ActiveTouch:
     extra: int | None = None
     expression0: float = 0.0
     """Pads: the expression's distance at the strike (pads.py e0)."""
+    expression: float = 0.0
+    """Pads: the expression's distance now (pads.py e)."""
+    zf: ex.ZFollower = field(default_factory=ex.ZFollower)
+    """Z (expression.py): the smoothed level and the value sent."""
 
 
 class Instrument:
@@ -134,6 +143,8 @@ class Instrument:
         """The native engine (native.NativeEngine) while attached: it plays, this computes its
         table and shows its touches."""
         self._native_seq = -1
+        self._sampling = False
+        self._samples: deque[dict] = deque(maxlen=SAMPLES)
         self.aspect = 1.0
         """The playing surface's width / height in pixels (set_aspect): the pads' geometry."""
         self._output = as_output(output)
@@ -197,6 +208,7 @@ class Instrument:
             self.native = engine
             self._native_seq = -1
             engine.set_table(self.grid, self.settings, self.pads)
+            engine.set_sampling(self._sampling)
             if send_config:
                 self.start()
             engine.sync()
@@ -356,14 +368,58 @@ class Instrument:
     def touch(self, event: TouchEvent) -> None:
         with self.lock:
             if self.native is not None:
-                self.native.touch(event.kind, event.id, event.x, event.y, event.pressure, event.size)
+                self.native.touch(event.kind, event.id, event.x, event.y, event.pressure, event.size, event.minor,
+                                  event.time)
                 return
+            if event.time is None:
+                event = TouchEvent(event.kind, event.id, event.x, event.y, event.pressure, event.size, event.minor,
+                                   time.monotonic_ns() // 1000)
             if event.kind == DOWN:
                 self._down(event)
             elif event.kind == MOVE:
                 self._move(event)
             elif event.kind in (UP, CANCEL):
                 self._up(event)
+            if self._sampling:
+                self._samples.append(self._sample(event))
+
+    # The touch samples (the debug view, touchdebug.py)
+
+    def set_sampling(self, on: bool) -> None:
+        """Record every touch event with its raw values and the expression it gave (read_samples);
+        off by default. With the native engine it records there (easempe_set_sampling)."""
+        with self.lock:
+            self._sampling = bool(on)
+            if not on:
+                self._samples.clear()
+            if self.native is not None:
+                self.native.set_sampling(self._sampling)
+
+    @property
+    def sampling(self) -> bool:
+        return self._sampling
+
+    def read_samples(self) -> list[dict]:
+        """The samples since the last call (dicts: time, kind, id, slot, device, the raw values
+        pressure, touch_major, touch_minor, width_major, width_minor, orientation, raw_x, raw_y,
+        the position x, y, playing, and the model's touch after the event: pad, col, row, channel,
+        note, velocity, bend, timbre, channel_pressure, z, extra, distance, expression, z_level;
+        None where unknown), the native engine's or the Python path's, oldest first."""
+        with self.lock:
+            if self.native is not None:
+                return self.native.read_samples()
+            out = list(self._samples)
+            self._samples.clear()
+            return out
+
+    def _sample(self, event: TouchEvent) -> dict:
+        t = self.touches.get(event.id) if event.kind in (DOWN, MOVE) else None
+        sample = {"time": event.time, "kind": event.kind, "id": event.id, "slot": -1, "device": False,
+                  "pressure": event.pressure, "touch_major": event.size, "touch_minor": event.minor,
+                  "width_major": None, "width_minor": None, "orientation": None, "raw_x": None, "raw_y": None,
+                  "x": event.x, "y": event.y, "playing": t is not None}
+        sample.update(touch_sample(t))
+        return sample
 
     def _down(self, event: TouchEvent) -> None:
         if event.id in self.touches:
@@ -387,11 +443,14 @@ class Instrument:
         velocity = self._velocity(event)
         if self.velocity_curve is not None:
             velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
-        channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, 0)
+        zf = ex.ZFollower()
+        timbre, pressure, extra = self._z(zf, event, True, timbre, None)
+        channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, pressure or 0, extra)
         if stolen is not None and stolen in self.touches:
             self.touches[stolen].stolen = True
         self.touches[event.id] = ActiveTouch(event.id, cell, channel, note, u0, r0, event.x, event.y,
-                                             event.x, event.y, pitch, bend, timbre, 0, velocity)
+                                             event.x, event.y, pitch, bend, timbre, pressure or 0, velocity,
+                                             extra=extra, zf=zf)
         self._changed("touches")
 
     def _pad_down(self, event: TouchEvent) -> None:
@@ -411,13 +470,15 @@ class Instrument:
         velocity = pd.distance_velocity(s, e) if s.pad_velocity == PAD_VELOCITY_DISTANCE else self._velocity(event)
         if self.velocity_curve is not None:
             velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
-        channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, 0, extra)
+        zf = ex.ZFollower()
+        timbre, pressure, extra = self._z(zf, event, True, timbre, extra)
+        channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, pressure or 0, extra)
         if stolen is not None and stolen in self.touches:
             self.touches[stolen].stolen = True
         self.touches[event.id] = ActiveTouch(event.id, Cell(pad.index, 0, float(note), pad.role), channel, note, lx,
-                                             ly, event.x, event.y, event.x, event.y, float(note), bend, timbre, 0,
-                                             velocity, pad=pad.index, distance0=d, distance=d, angle=a, extra=extra,
-                                             expression0=e)
+                                             ly, event.x, event.y, event.x, event.y, float(note), bend, timbre,
+                                             pressure or 0, velocity, pad=pad.index, distance0=d, distance=d, angle=a,
+                                             extra=extra, expression0=e, expression=e, zf=zf)
         self._changed("touches")
 
     def _pad_move(self, t: ActiveTouch, event: TouchEvent) -> None:
@@ -427,24 +488,40 @@ class Instrument:
         d = pd.distance(pad, lx, ly)
         e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
         t.distance = d
+        t.expression = e
         t.angle = pd.angle(pad, lx, ly)
-        t.timbre = pd.timbre(s, e)
+        timbre = pd.timbre(s, e)
         semitones = pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e)
         t.pitch = t.note + semitones
         t.bend = bend_value(semitones, self.midi.bend_range)
-        t.extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
-        self.midi.update(t.id, t.bend, t.timbre, None, t.extra)
+        extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
+        t.timbre, pressure, t.extra = self._z(t.zf, event, False, timbre, extra)
+        if pressure is not None:
+            t.pressure = pressure
+        self.midi.update(t.id, t.bend, t.timbre, pressure, t.extra)
         self._changed("touches")
 
     def _velocity(self, event: TouchEvent) -> int:
-        """The Note On velocity: fixed, or the event's raw pressure / size mapped to 1..127."""
+        """The Note On velocity: fixed, or the event's raw contact value mapped (expression.py)."""
+        return ex.velocity(self.settings, event.pressure, event.size, event.minor)
+
+    def _z(self, zf: ex.ZFollower, event: TouchEvent, strike: bool, timbre: int, extra):
+        """Z (expression.py) at the strike or a move: follows the event's contact value (at the
+        strike, and on moves if z_continuous); (timbre, pressure, extra) with Z's value in its
+        target (pressure None: not sent; model.c z_apply)."""
         s = self.settings
-        raw = event.pressure if s.velocity_source == VELOCITY_PRESSURE else \
-            event.size if s.velocity_source == VELOCITY_SIZE else None
-        if raw is None or raw < 0:
-            return s.velocity
-        f = (raw - s.velocity_in_min) / (s.velocity_in_max - s.velocity_in_min)
-        return 1 + round(max(0.0, min(1.0, f)) * 126)
+        if s.z_source == ex.SOURCE_OFF:
+            return timbre, None, extra
+        if strike or s.z_continuous:
+            zf.follow(s, event.pressure, event.size, event.minor, event.time)
+        z = zf.value
+        if z is None:
+            return timbre, None, extra
+        if s.z_target == ex.Z_TIMBRE:
+            return z, None, extra
+        if s.z_target == ex.Z_CC:
+            return timbre, None, z
+        return timbre, z, extra
 
     def _pitch(self, cell: Cell, u0: float, u: float) -> float:
         v = cell.col + (u - u0) if self.settings.snap else u
@@ -471,8 +548,11 @@ class Instrument:
             return
         t.pitch = self._pitch(t.cell, t.u0, self.grid.column_position(event.x))
         t.bend = bend_value(t.pitch - t.note, self.midi.bend_range)
-        t.timbre = self._timbre(t.cell, t.r0, self.grid.row_position(event.y))
-        self.midi.update(t.id, t.bend, t.timbre)
+        timbre = self._timbre(t.cell, t.r0, self.grid.row_position(event.y))
+        t.timbre, pressure, t.extra = self._z(t.zf, event, False, timbre, None)
+        if pressure is not None:
+            t.pressure = pressure
+        self.midi.update(t.id, t.bend, t.timbre, pressure, t.extra)
         self._changed("touches")
 
     def _up(self, event: TouchEvent) -> None:
@@ -549,7 +629,7 @@ class Instrument:
                 "x": round(t.x, 4), "y": round(t.y, 4), "x0": round(t.x0, 4),
                 "y0": round(t.y0, 4), "stolen": t.stolen, "pad": t.pad, "distance": round(t.distance, 4),
                 "distance0": round(t.distance0, 4), "angle": round(t.angle, 4),
-                "expression": round(self._expression(t.pad, t.x, t.y), 4)}
+                "expression": round(self._expression(t.pad, t.x, t.y), 4), "z": t.zf.value}
 
     def touches_info(self) -> list[dict]:
         with self.lock:
@@ -567,7 +647,8 @@ class Instrument:
                 "x": round(t["x"], 4), "y": round(t["y"], 4), "x0": round(t["x0"], 4),
                 "y0": round(t["y0"], 4), "stolen": bool(t["stolen"]), "pad": t["pad"],
                 "distance": round(t["distance"], 4), "distance0": round(t["distance0"], 4),
-                "angle": round(t["angle"], 4), "expression": round(self._expression(t["pad"], t["x"], t["y"]), 4)}
+                "angle": round(t["angle"], 4), "expression": round(self._expression(t["pad"], t["x"], t["y"]), 4),
+                "z": None if t["z"] < 0 else t["z"]}
 
     def _expression(self, index: int, x: float, y: float) -> float:
         """The expression's distance (pads.py e) of a touch on pad index at (x, y) (0 off the pads)."""
@@ -612,3 +693,16 @@ class Instrument:
                     "cells": rows,
                     "touches": self.touches_info(),
                     "midi": [f"{h}  {d}" for h, d in self.midi_log]}
+
+
+def touch_sample(t: "ActiveTouch | None") -> dict:
+    """The model's side of a touch sample (Instrument.read_samples): the touch after the event,
+    None values when it doesn't play."""
+    if t is None:
+        return {"pad": -1, "col": -1, "row": -1, "channel": None, "note": None, "velocity": None, "bend": None,
+                "timbre": None, "channel_pressure": None, "z": None, "extra": None, "distance": None,
+                "expression": None, "z_level": None}
+    return {"pad": t.pad, "col": t.cell.col, "row": t.cell.row, "channel": t.channel, "note": t.note,
+            "velocity": t.velocity, "bend": t.bend, "timbre": t.timbre, "channel_pressure": t.pressure,
+            "z": t.zf.value, "extra": t.extra, "distance": t.distance if t.pad >= 0 else None,
+            "expression": t.expression if t.pad >= 0 else None, "z_level": t.zf.level}

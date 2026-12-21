@@ -11,8 +11,9 @@ Sources:
 - the QML surface (``KeyGrid.qml``: a MultiPointTouchArea, the mouse as one touch) through the Qt
   bridge's ``touchDown/touchMove/touchUp`` slots (qt_bridge.py);
 - scripted touches (``--touch``, the control socket), parsed here;
-- later an evdev reader with pressure and contact size (``pressure``/``size`` are already in the
-  event, None while unknown).
+- the native engine's evdev reader (C) and the touch debug view's replay of a probe recording
+  (touchdebug.py) carry the raw contact values (``pressure``, ``size``, ``minor``, None while
+  unknown) and the time.
 
 The scripted touch actions (``--touch "down id=1 x=0.3 y=0.5"``):
 
@@ -49,6 +50,11 @@ class TouchEvent:
     """The raw pressure (evdev ABS_MT_PRESSURE units), None unknown; a velocity source."""
     size: float | None = None
     """The raw contact size (ABS_MT_TOUCH_MAJOR units), None unknown; a velocity source."""
+    minor: float | None = None
+    """The raw contact's minor axis (ABS_MT_TOUCH_MINOR units), None unknown."""
+    time: int | None = None
+    """When it happened, CLOCK_MONOTONIC in microseconds (the evdev stamp); None: now. Z's
+    smoothing runs on these times."""
 
 
 TouchSink = Callable[[TouchEvent], None]

@@ -23,8 +23,7 @@ import glob
 import os
 import threading
 
-from .settings import (MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, VELOCITY_PRESSURE, VELOCITY_SIZE,
-                       Y_ABSOLUTE)
+from .settings import MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, VELOCITY_PRESSURE, VELOCITY_SIZE, Y_ABSOLUTE
 
 ABI_VERSION = 2
 NONE = -1
@@ -69,13 +68,26 @@ class PadSettings(ctypes.Structure):
         [(name, ctypes.c_double) for name in ("hit_scale", "hit_max", "timbre_margin", "reserved1")]
 
 
+class Mapping(ctypes.Structure):
+    _fields_ = [("source", ctypes.c_int32), ("out_min", ctypes.c_int32), ("out_max", ctypes.c_int32),
+                ("reserved0", ctypes.c_int32)] + \
+        [(name, ctypes.c_double) for name in ("in_min", "in_max", "curve", "smooth_ms")] + \
+        [("reserved", ctypes.c_double * 2)]
+
+
+class Expression(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("z_target", ctypes.c_int32), ("z_cc", ctypes.c_int32),
+                ("z_continuous", ctypes.c_int32), ("velocity", Mapping), ("z", Mapping),
+                ("reserved", ctypes.c_int32 * 8)]
+
+
 class Table(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("columns", ctypes.c_int32), ("rows", ctypes.c_int32),
                 ("key_min", ctypes.c_int32), ("key_count", ctypes.c_int32), ("period_keys", ctypes.c_int32),
                 ("period", ctypes.c_double), ("cells", ctypes.POINTER(Cell)),
                 ("row_notes", ctypes.POINTER(ctypes.c_double)), ("settings", Settings),
                 ("surface", ctypes.c_int32), ("pad_count", ctypes.c_int32), ("pads", ctypes.POINTER(Pad)),
-                ("pad", PadSettings), ("reserved", ctypes.c_int32 * 8)]
+                ("pad", PadSettings), ("expression", ctypes.POINTER(Expression)), ("reserved", ctypes.c_int32 * 6)]
 
 
 class Transform(ctypes.Structure):
@@ -92,8 +104,10 @@ class DeviceInfo(ctypes.Structure):
                 ("y_max", ctypes.c_int32), ("x_resolution", ctypes.c_int32), ("y_resolution", ctypes.c_int32),
                 ("slots", ctypes.c_int32), ("pressure_min", ctypes.c_int32), ("pressure_max", ctypes.c_int32),
                 ("major_max", ctypes.c_int32), ("minor_max", ctypes.c_int32), ("has_pressure", ctypes.c_int32),
-                ("has_major", ctypes.c_int32), ("has_minor", ctypes.c_int32), ("reserved", ctypes.c_int32 * 8),
-                ("path", ctypes.c_char * 256), ("name", ctypes.c_char * 128)]
+                ("has_major", ctypes.c_int32), ("has_minor", ctypes.c_int32), ("has_width_major", ctypes.c_int32),
+                ("has_width_minor", ctypes.c_int32), ("has_orientation", ctypes.c_int32),
+                ("orientation_min", ctypes.c_int32), ("orientation_max", ctypes.c_int32),
+                ("reserved", ctypes.c_int32 * 3), ("path", ctypes.c_char * 256), ("name", ctypes.c_char * 128)]
 
 
 class DeviceEntry(ctypes.Structure):
@@ -118,7 +132,7 @@ class Config(ctypes.Structure):
 class TouchState(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int32) for name in (
         "id", "col", "row", "pad", "channel", "note", "velocity", "bend", "timbre", "pressure", "stolen",
-        "from_device", "raw_pressure", "raw_major", "raw_minor")] + [("reserved", ctypes.c_int32 * 3)] + \
+        "from_device", "raw_pressure", "raw_major", "raw_minor", "z")] + [("reserved", ctypes.c_int32 * 2)] + \
         [(name, ctypes.c_double) for name in ("pitch", "x", "y", "x0", "y0", "distance", "distance0", "angle")] + \
         [("down_time_us", ctypes.c_uint64)]
 
@@ -139,13 +153,72 @@ class Stats(ctypes.Structure):
                 ("reserved", ctypes.c_int32 * 6), ("jack_client", ctypes.c_char * 64)]
 
 
+class TouchInput(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("kind", ctypes.c_int32), ("id", ctypes.c_int32),
+                ("pressure", ctypes.c_int32), ("major", ctypes.c_int32), ("minor", ctypes.c_int32),
+                ("x", ctypes.c_double), ("y", ctypes.c_double), ("time_us", ctypes.c_uint64),
+                ("reserved", ctypes.c_int32 * 4)]
+
+
+SAMPLE_PRESSURE, SAMPLE_MAJOR, SAMPLE_MINOR, SAMPLE_WIDTH_MAJOR, SAMPLE_WIDTH_MINOR, SAMPLE_ORIENTATION = \
+    1, 2, 4, 8, 16, 32
+SAMPLE_DEVICE, SAMPLE_PLAYING, SAMPLE_POSITION = 64, 128, 256
+SAMPLE_RING = 2048
+
+
+class Sample(ctypes.Structure):
+    _fields_ = [("time_us", ctypes.c_uint64), ("kind", ctypes.c_int32), ("id", ctypes.c_int32),
+                ("slot", ctypes.c_int32), ("flags", ctypes.c_uint32)] + \
+        [(name, ctypes.c_int32) for name in ("raw_x", "raw_y", "pressure", "touch_major", "touch_minor",
+                                             "width_major", "width_minor", "orientation")] + \
+        [("x", ctypes.c_double), ("y", ctypes.c_double)] + \
+        [(name, ctypes.c_int32) for name in ("pad", "col", "row", "channel", "note", "velocity", "bend", "timbre",
+                                             "channel_pressure", "z", "extra", "reserved0")] + \
+        [(name, ctypes.c_double) for name in ("distance", "expression", "z_level")] + \
+        [("reserved", ctypes.c_int32 * 4)]
+
+
+KIND_NAMES = {DOWN: "down", MOVE: "move", UP: "up", CANCEL: "cancel"}
+
+
+def sample_dict(smp: Sample) -> dict:
+    """A sample as Instrument.read_samples gives it (None where unknown)."""
+    f = smp.flags
+    playing = bool(f & SAMPLE_PLAYING)
+    position = bool(f & SAMPLE_POSITION)
+    device = bool(f & SAMPLE_DEVICE)
+
+    def opt(flag, value):
+        return value if f & flag else None
+
+    def play(value):
+        return value if playing else None
+    return {"time": smp.time_us, "kind": KIND_NAMES.get(smp.kind, "move"), "id": smp.id, "slot": smp.slot,
+            "device": device, "pressure": opt(SAMPLE_PRESSURE, smp.pressure),
+            "touch_major": opt(SAMPLE_MAJOR, smp.touch_major), "touch_minor": opt(SAMPLE_MINOR, smp.touch_minor),
+            "width_major": opt(SAMPLE_WIDTH_MAJOR, smp.width_major),
+            "width_minor": opt(SAMPLE_WIDTH_MINOR, smp.width_minor),
+            "orientation": opt(SAMPLE_ORIENTATION, smp.orientation),
+            "raw_x": smp.raw_x if device else None, "raw_y": smp.raw_y if device else None,
+            "x": smp.x if position else None, "y": smp.y if position else None, "playing": playing,
+            "pad": smp.pad if playing else -1, "col": smp.col if playing else -1, "row": smp.row if playing else -1,
+            "channel": play(None if smp.channel < 0 else smp.channel), "note": play(smp.note),
+            "velocity": play(smp.velocity), "bend": play(smp.bend), "timbre": play(smp.timbre),
+            "channel_pressure": play(smp.channel_pressure), "z": play(None if smp.z < 0 else smp.z),
+            "extra": play(None if smp.extra < 0 else smp.extra),
+            "distance": smp.distance if playing and smp.pad >= 0 else None,
+            "expression": smp.expression if playing and smp.pad >= 0 else None,
+            "z_level": play(None if smp.z_level < 0 else smp.z_level)}
+
+
 class MidiMessage(ctypes.Structure):
     _fields_ = [("time_us", ctypes.c_uint64), ("len", ctypes.c_uint32), ("data", ctypes.c_uint8 * 4)]
 
 
 STRUCTS = {"settings": Settings, "cell": Cell, "pad": Pad, "pad_settings": PadSettings, "table": Table, "transform": Transform,
            "device_info": DeviceInfo, "device_entry": DeviceEntry, "input_event": InputEvent, "config": Config,
-           "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage}
+           "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage,
+           "mapping": Mapping, "expression": Expression, "touch_input": TouchInput, "sample": Sample}
 
 
 # ---- Loading -------------------------------------------------------------------------------
@@ -192,6 +265,10 @@ def _bind(lib) -> None:
         "easempe_release_all": (c.c_int, [eng]),
         "easempe_reset": (c.c_int, [eng]),
         "easempe_touch": (c.c_int, [eng, c.c_int, c.c_int32, c.c_double, c.c_double, c.c_int32, c.c_int32]),
+        "easempe_touch_ex": (c.c_int, [eng, c.POINTER(TouchInput)]),
+        "easempe_set_sampling": (c.c_int, [eng, c.c_int]),
+        "easempe_read_samples": (c.c_size_t, [eng, c.POINTER(Sample), c.c_size_t]),
+        "easempe_samples_dropped": (c.c_uint64, [eng]),
         "easempe_set_device_info": (c.c_int, [eng, c.POINTER(DeviceInfo)]),
         "easempe_feed_events": (c.c_int, [eng, c.POINTER(InputEvent), c.c_size_t]),
         "easempe_sync": (c.c_int, [eng]),
@@ -316,6 +393,16 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
     s.in_tune = settings.in_tune
     s.y_mode = 1 if settings.y_mode == Y_ABSOLUTE else 0
     s.y_drag_range = settings.y_drag_range
+    expression = Expression()
+    expression.size = ctypes.sizeof(Expression)
+    _mapping(expression.velocity, settings.velocity_source, settings.velocity_in_min, settings.velocity_in_max,
+             settings.velocity_curve, settings.velocity_out_min, settings.velocity_out_max, 0.0)
+    _mapping(expression.z, settings.z_source, settings.z_in_min, settings.z_in_max, settings.z_curve,
+             settings.z_out_min, settings.z_out_max, settings.z_smooth)
+    expression.z_target = Z_TARGETS.index(settings.z_target)
+    expression.z_cc = settings.z_cc
+    expression.z_continuous = int(settings.z_continuous)
+    t.expression = ctypes.pointer(expression)
     t.surface = 0
     pad_array = None
     if pads is not None and settings.surface != SURFACE_KEYGRID:
@@ -341,7 +428,17 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
         ps.bend_mode = BEND_MODES[settings.pad_bend]
         ps.hit_scale, ps.hit_max = pads.hit_scale, pads.hit_max
         ps.timbre_margin = pads.timbre_margin
-    return t, (cells, notes, pad_array)
+    return t, (cells, notes, pad_array, expression)
+
+
+SOURCE_CODES = {"pressure": 1, "size": 2, "minor": 3, "area": 4}
+Z_TARGETS = ("pressure", "timbre", "cc")
+
+
+def _mapping(m: Mapping, source: str, in_min, in_max, curve, out_min, out_max, smooth) -> None:
+    m.source = SOURCE_CODES.get(source, 0)
+    m.in_min, m.in_max, m.curve, m.smooth_ms = in_min, in_max, curve, smooth
+    m.out_min, m.out_max = out_min, out_max
 
 
 def make_transform(rotation: int = 0, flip_x: bool = False, flip_y: bool = False, matrix=None,
@@ -372,7 +469,8 @@ def make_transform(rotation: int = 0, flip_x: bool = False, flip_y: bool = False
 
 
 def device_info(x_max: int, y_max: int, x_min: int = 0, y_min: int = 0, slots: int = 10, resolution: int = 0,
-                pressure_max: int = 0, major_max: int = 0, minor_max: int = 0, name: str = "") -> DeviceInfo:
+                pressure_max: int = 0, major_max: int = 0, minor_max: int = 0, name: str = "",
+                width: bool = False, orientation: tuple[int, int] | None = None) -> DeviceInfo:
     d = DeviceInfo()
     d.x_min, d.x_max, d.y_min, d.y_max = x_min, x_max, y_min, y_max
     d.x_resolution = d.y_resolution = resolution
@@ -381,6 +479,10 @@ def device_info(x_max: int, y_max: int, x_min: int = 0, y_min: int = 0, slots: i
     d.major_max, d.minor_max = major_max, minor_max
     d.has_pressure = int(pressure_max > 0)
     d.has_major, d.has_minor = int(major_max > 0), int(minor_max > 0)
+    d.has_width_major = d.has_width_minor = int(width)
+    if orientation is not None:
+        d.has_orientation = 1
+        d.orientation_min, d.orientation_max = orientation
     d.name = name.encode()[:127]
     return d
 
@@ -398,7 +500,7 @@ def _info_dict(d: DeviceInfo) -> dict:
     result = {name: getattr(d, name) for name, _ in DeviceInfo._fields_ if name != "reserved"}
     result["path"] = d.path.decode()
     result["name"] = d.name.decode(errors="replace")
-    for key in ("has_pressure", "has_major", "has_minor"):
+    for key in ("has_pressure", "has_major", "has_minor", "has_width_major", "has_width_minor", "has_orientation"):
         result[key] = bool(result[key])
     return result
 
@@ -458,6 +560,7 @@ class NativeEngine:
         self.device_input = True
         self._state = State()
         self._table_keep = None
+        self._samples_buf = None
         self._lock = threading.Lock()
 
     def _on_sink(self, user, time_us, data, length):
@@ -513,12 +616,36 @@ class NativeEngine:
     def reset(self) -> None:
         self._lib.easempe_reset(self.handle)
 
-    def touch(self, kind, touch_id: int, x: float, y: float, pressure=None, size=None) -> None:
-        """A touch in grid coordinates; pressure / size: raw device values for the velocity."""
-        kind = KINDS.get(kind, kind)
-        _check(self._lib.easempe_touch(self.handle, kind, int(touch_id), float(x), float(y),
-                                       -1 if pressure is None else int(pressure), -1 if size is None else int(size)),
-               "touch")
+    def touch(self, kind, touch_id: int, x: float, y: float, pressure=None, size=None, minor=None,
+              time_us=None) -> None:
+        """A touch in grid coordinates; pressure / size (touch major) / minor: raw device values
+        (the velocity, Z); time_us: CLOCK_MONOTONIC microseconds (None: when posted)."""
+        t = TouchInput()
+        t.size = ctypes.sizeof(TouchInput)
+        t.kind = KINDS.get(kind, kind)
+        t.id = int(touch_id)
+        t.x, t.y = float(x), float(y)
+        t.pressure = -1 if pressure is None else int(pressure)
+        t.major = -1 if size is None else int(size)
+        t.minor = -1 if minor is None else int(minor)
+        t.time_us = 0 if time_us is None else int(time_us)
+        _check(self._lib.easempe_touch_ex(self.handle, ctypes.byref(t)), "touch")
+
+    def set_sampling(self, on: bool) -> None:
+        """Record touch samples (read_samples) for a debug view; off by default."""
+        self._lib.easempe_set_sampling(self.handle, int(bool(on)))
+
+    def read_samples(self, max_count: int = SAMPLE_RING) -> list[dict]:
+        """The touch samples since the last call (sample_dict), oldest first; one reader only."""
+        buf = self._samples_buf
+        if buf is None or len(buf) < max_count:
+            buf = self._samples_buf = (Sample * max_count)()
+        n = self._lib.easempe_read_samples(self.handle, buf, max_count)
+        return [sample_dict(buf[i]) for i in range(n)]
+
+    @property
+    def samples_dropped(self) -> int:
+        return self._lib.easempe_samples_dropped(self.handle)
 
     def set_device_info(self, info: DeviceInfo) -> None:
         _check(self._lib.easempe_set_device_info(self.handle, ctypes.byref(info)), "set_device_info")

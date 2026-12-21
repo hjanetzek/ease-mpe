@@ -371,6 +371,115 @@ static void test_velocity(void)
     CHECK_EQ(model_velocity(&s, 99, 22), 1 + model_round(12.0 / 50 * 126));
 }
 
+/* The expression mapping (expression.py): sources, levels, curves, the output range */
+static void test_mapping(void)
+{
+    easempe_mapping map = {.source = EASEMPE_SOURCE_PRESSURE, .out_min = 1, .out_max = 127, .in_min = 10,
+                           .in_max = 60, .curve = 1.0};
+    model_raw raw = {35, 9, -1};
+    double r;
+    CHECK(model_raw_value(EASEMPE_SOURCE_PRESSURE, &raw, &r) && r == 35);
+    CHECK(model_raw_value(EASEMPE_SOURCE_MAJOR, &raw, &r) && r == 9);
+    CHECK(!model_raw_value(EASEMPE_SOURCE_MINOR, &raw, &r));
+    CHECK(model_raw_value(EASEMPE_SOURCE_AREA, &raw, &r) && r == 81);  /* no minor: major^2 */
+    raw.minor = 4;
+    CHECK(model_raw_value(EASEMPE_SOURCE_AREA, &raw, &r) && r == 36);
+    CHECK(!model_raw_value(EASEMPE_SOURCE_NONE, &raw, &r));
+    CHECK_NEAR(model_map_level(&map, 0), 0);
+    CHECK_NEAR(model_map_level(&map, 35), 0.5);
+    CHECK_NEAR(model_map_level(&map, 99), 1);
+    CHECK_EQ(model_map_output(&map, 0.5), 64);  /* = the old 1 + round(f * 126) */
+    map.curve = 2;
+    CHECK_EQ(model_map_output(&map, 0.5), 1 + model_round(0.25 * 126));
+    map.out_min = 127;  /* inverted */
+    map.out_max = 0;
+    CHECK_EQ(model_map_output(&map, 1.0), 0);
+    CHECK_EQ(model_map_output(&map, 0.0), 127);
+}
+
+/* Z to channel pressure, smoothed over the events' times; strike only; CC74; a CC */
+static void test_model_z(void)
+{
+    table_buf b;
+    bytes_log l = {0};
+    model m;
+    int err;
+    model_init(&m, model_log, &l);
+    easempe_table *src = chromatic(&b, 12, 6);
+    easempe_expression ex;
+    memset(&ex, 0, sizeof ex);
+    ex.size = sizeof ex;
+    ex.z_continuous = 1;
+    ex.velocity = (easempe_mapping){.source = EASEMPE_SOURCE_MAJOR, .out_min = 20, .out_max = 120, .in_min = 0,
+                                    .in_max = 50, .curve = 1.0};
+    ex.z = (easempe_mapping){.source = EASEMPE_SOURCE_PRESSURE, .out_min = 0, .out_max = 127, .in_min = 0,
+                             .in_max = 100, .curve = 1.0, .smooth_ms = 0};
+    src->expression = &ex;
+    model_table *tables[4];
+    int ntables = 0;
+    tables[ntables] = model_table_copy(src, &err);
+    CHECK(tables[ntables] != NULL);
+    model_set_table(&m, tables[ntables++]);
+    model_raw raw = {50, 25, -1};
+    model_input_ex(&m, EASEMPE_DOWN, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 1000000, &raw);
+    /* the initial pressure is Z's (round(0.5 * 127) = 64, ties to even); velocity 20 + 50 */
+    LOG_IS(&l, 0xE1, 0x00, 0x40, 0xB1, 74, 64, 0xD1, 64, 0x91, 48, 70);
+    raw.pressure = 100;
+    model_input_ex(&m, EASEMPE_MOVE, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 1010000, &raw);
+    LOG_IS(&l, 0xD1, 127);
+    raw.pressure = -1;  /* unknown: Z stays */
+    model_input_ex(&m, EASEMPE_MOVE, 1, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 1020000, &raw);
+    LOG_EMPTY(&l);
+    model_release_all(&m);
+    l.len = 0;
+    /* smoothed: 10 ms with a 10 ms time constant moves 1 - e^-1 of the way */
+    ex.z.smooth_ms = 10;
+    tables[ntables] = model_table_copy(src, &err);
+    model_set_table(&m, tables[ntables++]);
+    raw.pressure = 0;
+    model_input_ex(&m, EASEMPE_DOWN, 2, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 2000000, &raw);
+    l.len = 0;
+    raw.pressure = 100;
+    model_input_ex(&m, EASEMPE_MOVE, 2, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 2010000, &raw);
+    LOG_IS(&l, 0xD1, (uint8_t)model_round((1 - exp(-1.0)) * 127));
+    model_input_ex(&m, EASEMPE_MOVE, 2, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 2010000, &raw);  /* dt 0 */
+    LOG_EMPTY(&l);
+    model_release_all(&m);
+    l.len = 0;
+    /* strike only, to CC74 */
+    ex.z.smooth_ms = 0;
+    ex.z_continuous = 0;
+    ex.z_target = EASEMPE_Z_TIMBRE;
+    tables[ntables] = model_table_copy(src, &err);
+    model_set_table(&m, tables[ntables++]);
+    raw.pressure = 20;
+    model_input_ex(&m, EASEMPE_DOWN, 3, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 3000000, &raw);
+    LOG_IS(&l, 0xE1, 0x00, 0x40, 0xB1, 74, 25, 0xD1, 0, 0x91, 48, 70);
+    raw.pressure = 90;
+    model_input_ex(&m, EASEMPE_MOVE, 3, cx(src, 0, 0.5), cy(src, 0, 1.0), 0, 3010000, &raw);  /* Y doesn't count */
+    LOG_EMPTY(&l);
+    model_release_all(&m);
+    l.len = 0;
+    /* to a CC (the extra value, after the others) */
+    ex.z_continuous = 1;
+    ex.z_target = EASEMPE_Z_CC;
+    ex.z_cc = 2;
+    tables[ntables] = model_table_copy(src, &err);
+    model_set_table(&m, tables[ntables++]);
+    raw.pressure = 100;
+    model_input_ex(&m, EASEMPE_DOWN, 4, cx(src, 0, 0.5), cy(src, 0, 0.5), 0, 4000000, &raw);
+    LOG_IS(&l, 0xE1, 0x00, 0x40, 0xB1, 74, 64, 0xD1, 0, 0xB1, 2, 127, 0x91, 48, 70);
+    model_set_table(&m, NULL);
+    for (int i = 0; i < ntables; i++)
+        free(tables[i]);
+    /* a bad expression is refused */
+    ex.z.curve = 0;
+    CHECK(model_table_copy(src, &err) == NULL);
+    ex.z.curve = 1;
+    ex.size = 4;
+    CHECK(model_table_copy(src, &err) == NULL);
+}
+
 /* ---- The model ----------------------------------------------------------------------------- */
 
 static void test_model_mpe(void)
@@ -998,6 +1107,65 @@ static void test_pad_hit_areas(void)
 }
 
 /* The engine thread: the same replay with the thread running */
+/* The sample ring: every device frame (also while disabled), the raw values, the model's touch;
+ * injected touches with their time (easempe_touch_ex) */
+static void test_samples(void)
+{
+    table_buf b;
+    bytes_log l = {0};
+    easempe *e = replay_engine(&l, &b);
+    easempe_sample smp[16];
+    replay r = {.t_us = 7000000};
+    ev(&r, EV_ABS, ABS_MT_SLOT, 2);
+    ev(&r, EV_ABS, ABS_MT_TRACKING_ID, 5);
+    ev(&r, EV_ABS, ABS_MT_POSITION_X, 300);
+    ev(&r, EV_ABS, ABS_MT_POSITION_Y, 10560);
+    ev(&r, EV_ABS, ABS_MT_PRESSURE, 51);
+    syn(&r);
+    easempe_feed_events(e, r.ev, r.n);  /* sampling off: nothing */
+    easempe_sync(e);
+    CHECK_EQ(easempe_read_samples(e, smp, 16), 0);
+    easempe_set_sampling(e, 1);
+    r.n = 0;
+    ev(&r, EV_ABS, ABS_MT_PRESSURE, 60);
+    syn(&r);
+    easempe_feed_events(e, r.ev, r.n);  /* disabled: recorded, not playing */
+    easempe_enable(e, 1);
+    easempe_touch_input t = {.size = sizeof t, .kind = EASEMPE_DOWN, .id = 9, .pressure = 33, .major = 7,
+                             .minor = 5, .x = 0.5, .y = 0.5, .time_us = 123456};
+    CHECK_EQ(easempe_touch_ex(e, &t), 0);
+    t.size = 3;
+    CHECK_EQ(easempe_touch_ex(e, &t), -EINVAL);
+    easempe_sync(e);
+    CHECK_EQ(easempe_read_samples(e, smp, 16), 2);
+    CHECK_EQ(smp[0].kind, EASEMPE_MOVE);
+    CHECK_EQ(smp[0].slot, 2);
+    CHECK_EQ(smp[0].pressure, 60);
+    CHECK_EQ(smp[0].time_us, 7010000);
+    CHECK(smp[0].flags & EASEMPE_SAMPLE_DEVICE);
+    CHECK(smp[0].flags & EASEMPE_SAMPLE_PRESSURE);
+    CHECK(!(smp[0].flags & EASEMPE_SAMPLE_MAJOR));
+    CHECK(!(smp[0].flags & EASEMPE_SAMPLE_PLAYING));
+    CHECK_EQ(smp[1].id, 9);
+    CHECK_EQ(smp[1].time_us, 123456);
+    CHECK_EQ(smp[1].touch_minor, 5);
+    CHECK(smp[1].flags & EASEMPE_SAMPLE_PLAYING);
+    CHECK(!(smp[1].flags & EASEMPE_SAMPLE_DEVICE));
+    CHECK_EQ(smp[1].note, 48 + 6 + 15);  /* cell (6, 3) */
+    CHECK_EQ(l.last_time, 123456);       /* the MIDI carries the touch's time */
+    /* a full ring drops (and counts) the newest */
+    for (int i = 0; i < EASEMPE_SAMPLE_RING + 5; i++) {
+        t.size = sizeof t;
+        t.kind = EASEMPE_MOVE;
+        CHECK_EQ(easempe_touch_ex(e, &t), 0);
+        if (i % 512 == 0)
+            easempe_sync(e);
+    }
+    easempe_sync(e);
+    CHECK_EQ(easempe_samples_dropped(e), 5);
+    easempe_destroy(e);
+}
+
 static void test_replay_threaded(void)
 {
     table_buf b;
@@ -1081,6 +1249,8 @@ int main(void)
     test_encoding();
     test_in_tune();
     test_velocity();
+    test_mapping();
+    test_model_z();
     test_model_mpe();
     test_model_channel();
     test_transform();
@@ -1091,6 +1261,7 @@ int main(void)
     test_pad_hit_areas();
     test_replay();
     test_device_input();
+    test_samples();
     test_replay_threaded();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

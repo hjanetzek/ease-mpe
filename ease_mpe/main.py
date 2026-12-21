@@ -17,6 +17,7 @@ import time
 
 from . import qml_import_path
 from .control import Controller, Session
+from .expression import MapError, parse_map
 from .instrument import Instrument
 from .scaler import SCALES
 from .pads import HANDPAN_SCALES
@@ -159,10 +160,17 @@ def parse_args(argv=None):
     e.add_argument("--in-tune", type=float, default=d.in_tune,
                    help="the in-tune band around each cell centre (fraction of the cell width, 0..0.9)")
     e.add_argument("--velocity", type=int, default=d.velocity, help="the fixed Note On velocity")
-    e.add_argument("--velocity-source", default=d.velocity_source, choices=("fixed", "pressure", "size"),
-                   help="the velocity from the landing's raw pressure or contact size (evdev, --native-device)")
+    e.add_argument("--velocity-source", default=d.velocity_source,
+                   choices=("fixed", "pressure", "size", "minor", "area"),
+                   help="the velocity from the landing's raw pressure, contact size (touch major), minor axis or "
+                        "area (evdev, --native-device); see --map")
     e.add_argument("--velocity-in-min", type=float, default=d.velocity_in_min, help="the raw value for velocity 1")
     e.add_argument("--velocity-in-max", type=float, default=d.velocity_in_max, help="the raw value for velocity 127")
+    e.add_argument("--map", action="append", default=[], metavar="SPEC",
+                   help="map a contact value to an expression (README \"Touch debug and expression mapping\"): "
+                        "SOURCE:TARGET[:MIN-MAX][:curve=C][:out=MIN-MAX][:smooth=MS][:strike]; SOURCE pressure, "
+                        "size, minor, area or off; TARGET velocity, z (channel pressure), timbre (CC74) or ccN; "
+                        "e.g. \"pressure:z:0-80:curve=0.7\", \"size:velocity:2-12\"; repeatable")
     m = p.add_argument_group("MIDI")
     m.add_argument("--midi-mode", dest="mode", default=d.mode, choices=MODES,
                    help="mpe: a member channel per note; channel: plain notes on --channel, the latest touch's "
@@ -248,6 +256,11 @@ def settings_from_args(args) -> Settings:
     values["exclude_channels"] = args.exclude_channels
     if args.channel is not None:
         values["channel"] = None if args.channel == NO_CHANNEL else args.channel
+    for spec in args.map:
+        try:
+            values.update(parse_map(spec))
+        except MapError as ex:
+            raise SettingsError(str(ex)) from None
     return Settings().updated(**values)
 
 

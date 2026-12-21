@@ -43,7 +43,7 @@ typedef struct command {
     int type;
     uint64_t time_us;
     union {
-        struct { int kind; int32_t id; double x, y; int32_t pressure, size; } touch;
+        struct { int kind; int32_t id; double x, y; int32_t pressure, size, minor; } touch;
         easempe_input_event event;
         easempe_device_info *devinfo;
         model_table *table;
@@ -90,6 +90,9 @@ struct easempe {
 
     /* Outputs */
     spsc_ring monitor;
+    spsc_ring samples;          /* the debug view's touch samples (easempe_read_samples) */
+    _Atomic int sampling;
+    _Atomic uint64_t samples_dropped;
     jack_out *jack;
     jack_out_stats jstats;
 
@@ -122,6 +125,8 @@ size_t easempe_sizeof(const char *name)
         {"input_event", sizeof(easempe_input_event)}, {"config", sizeof(easempe_config)},
         {"touch_state", sizeof(easempe_touch_state)}, {"state", sizeof(easempe_state)},
         {"stats", sizeof(easempe_stats)}, {"midi_message", sizeof(easempe_midi_message)},
+        {"mapping", sizeof(easempe_mapping)}, {"expression", sizeof(easempe_expression)},
+        {"touch_input", sizeof(easempe_touch_input)}, {"sample", sizeof(easempe_sample)},
     };
     for (size_t i = 0; name != NULL && i < sizeof sizes / sizeof sizes[0]; i++)
         if (strcmp(name, sizes[i].name) == 0)
@@ -171,6 +176,7 @@ static void publish(easempe *e)
         o->raw_pressure = t->raw_pressure;
         o->raw_major = t->raw_major;
         o->raw_minor = t->raw_minor;
+        o->z = t->z;
         o->pitch = t->pitch;
         o->x = t->x;
         o->y = t->y;
@@ -221,6 +227,82 @@ static void emit(void *user, const uint8_t *data, uint32_t len)
 #endif
 }
 
+/* ---- Touch samples (the debug view) --------------------------------------------------------- */
+
+/* A sample of a touch event: the raw values (slot NULL: injected, raw the contact), the model's
+ * touch after it. Only while sampling; never waits (a full ring drops it). */
+static void record(easempe *e, int kind, int32_t id, int slot_index, const mt_slot *slot, const model_raw *raw,
+                   int has_pos, double x, double y)
+{
+    if (!atomic_load_explicit(&e->sampling, memory_order_relaxed))
+        return;
+    easempe_sample smp;
+    memset(&smp, 0, sizeof smp);
+    smp.time_us = e->now_us;
+    smp.kind = kind;
+    smp.id = id;
+    smp.slot = -1;
+    smp.z = smp.extra = -1;
+    smp.z_level = -1;
+    smp.pad = smp.col = smp.row = -1;
+    uint32_t f = 0;
+    if (slot != NULL) {
+        f |= EASEMPE_SAMPLE_DEVICE;
+        smp.slot = slot_index;
+        smp.raw_x = slot->x;
+        smp.raw_y = slot->y;
+        smp.width_major = slot->wmajor;
+        smp.width_minor = slot->wminor;
+        smp.orientation = slot->orientation;
+        if (slot->wmajor >= 0)
+            f |= EASEMPE_SAMPLE_WIDTH_MAJOR;
+        if (slot->wminor >= 0)
+            f |= EASEMPE_SAMPLE_WIDTH_MINOR;
+        if (slot->orientation != MT_UNKNOWN)
+            f |= EASEMPE_SAMPLE_ORIENTATION;
+    }
+    smp.pressure = raw->pressure;
+    smp.touch_major = raw->major;
+    smp.touch_minor = raw->minor;
+    if (raw->pressure >= 0)
+        f |= EASEMPE_SAMPLE_PRESSURE;
+    if (raw->major >= 0)
+        f |= EASEMPE_SAMPLE_MAJOR;
+    if (raw->minor >= 0)
+        f |= EASEMPE_SAMPLE_MINOR;
+    if (has_pos) {
+        f |= EASEMPE_SAMPLE_POSITION;
+        smp.x = x;
+        smp.y = y;
+    }
+    if (kind != EASEMPE_UP && kind != EASEMPE_CANCEL) {
+        for (int i = 0; i < e->m.ntouches; i++) {
+            const model_touch *t = &e->m.touches[i];
+            if (t->id != id || t->from_device != (slot != NULL))
+                continue;
+            f |= EASEMPE_SAMPLE_PLAYING;
+            smp.pad = t->pad;
+            smp.col = t->col;
+            smp.row = t->row;
+            smp.channel = t->channel;
+            smp.note = t->note;
+            smp.velocity = t->velocity;
+            smp.bend = t->bend;
+            smp.timbre = t->timbre;
+            smp.channel_pressure = t->pressure;
+            smp.z = t->z;
+            smp.extra = t->extra;
+            smp.distance = t->distance;
+            smp.expression = t->expression;
+            smp.z_level = t->z_level;
+            break;
+        }
+    }
+    smp.flags = f;
+    if (!spsc_push(&e->samples, &smp))
+        atomic_fetch_add_explicit(&e->samples_dropped, 1, memory_order_relaxed);
+}
+
 /* ---- Device touches ------------------------------------------------------------------------ */
 
 static int ignored_index(easempe *e, int32_t id)
@@ -241,28 +323,28 @@ static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_
 {
     easempe *e = user;
     e->now_us = time_us;
+    model_raw raw = {slot->pressure, slot->major, slot->minor};
+    int slot_index = (int)(slot - e->parser.slots);
+    double x = 0, y = 0;
+    int has_pos = easempe_map_point(&e->tf, &e->dev, slot->x, slot->y, &x, &y) == 0;
     int i = ignored_index(e, id);
     if (kind == EASEMPE_UP) {
         if (i >= 0)
             e->ignored[i] = e->ignored[--e->nignored];
-        else if (model_input(&e->m, EASEMPE_UP, id, 0, 0, 1, time_us, -1, -1))
+        else if (model_input_ex(&e->m, EASEMPE_UP, id, 0, 0, 1, time_us, &raw))
             publish(e);
+        record(e, kind, id, slot_index, slot, &raw, has_pos, x, y);
         return;
     }
-    if (i >= 0)
-        return;
-    if (!e->enabled || !e->device_input) {
+    int plays = i < 0;
+    if (plays && (!e->enabled || !e->device_input)) {
         if (kind == EASEMPE_DOWN)
             ignore(e, id);  /* down while disabled: ignored until it lifts */
-        return;
+        plays = 0;
     }
-    double x, y;
-    if (easempe_map_point(&e->tf, &e->dev, slot->x, slot->y, &x, &y) != 0)
-        return;
-    int changed = model_input(&e->m, kind, id, x, y, 1, time_us, slot->pressure, slot->major);
-    model_touch_raw(&e->m, id, slot->pressure, slot->major, slot->minor);
-    if (changed)
+    if (plays && has_pos && model_input_ex(&e->m, kind, id, x, y, 1, time_us, &raw))
         publish(e);
+    record(e, kind, id, slot_index, slot, &raw, has_pos, x, y);
 }
 
 static void set_device(easempe *e, const easempe_device_info *info, int fd)
@@ -273,6 +355,9 @@ static void set_device(easempe *e, const easempe_device_info *info, int fd)
     e->parser.has_pressure = info->has_pressure;
     e->parser.has_major = info->has_major;
     e->parser.has_minor = info->has_minor;
+    e->parser.has_wmajor = info->has_width_major;
+    e->parser.has_wminor = info->has_width_minor;
+    e->parser.has_orientation = info->has_orientation;
     e->nignored = 0;
 }
 
@@ -366,11 +451,14 @@ static void execute(easempe *e, command *c)
 {
     e->now_us = c->time_us;
     switch (c->type) {
-    case CMD_TOUCH:
-        if (e->enabled && model_input(&e->m, c->u.touch.kind, c->u.touch.id, c->u.touch.x, c->u.touch.y, 0,
-                                      c->time_us, c->u.touch.pressure, c->u.touch.size))
+    case CMD_TOUCH: {
+        model_raw raw = {c->u.touch.pressure, c->u.touch.size, c->u.touch.minor};
+        if (e->enabled && model_input_ex(&e->m, c->u.touch.kind, c->u.touch.id, c->u.touch.x, c->u.touch.y, 0,
+                                         c->time_us, &raw))
             publish(e);
+        record(e, c->u.touch.kind, c->u.touch.id, -1, NULL, &raw, 1, c->u.touch.x, c->u.touch.y);
         break;
+    }
     case CMD_EVENT:
         if (e->have_dev && e->fd < 0) {
             atomic_fetch_add_explicit(&e->events_read, 1, memory_order_relaxed);
@@ -460,7 +548,8 @@ static void drain_here(easempe *e)
 
 static int post(easempe *e, command *c)
 {
-    c->time_us = now_us();
+    if (c->time_us == 0)
+        c->time_us = now_us();
     pthread_mutex_lock(&e->qlock);
     while (e->qhead - e->qtail >= QUEUE_SIZE) {
         if (!atomic_load(&e->running)) {
@@ -564,9 +653,11 @@ easempe *easempe_create(const easempe_config *config)
     e->device_input = 1;
     e->queue = calloc(QUEUE_SIZE, sizeof(command));
     e->wakefd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (e->queue == NULL || e->wakefd < 0 || spsc_init(&e->monitor, MONITOR_SIZE, sizeof(easempe_midi_message)) != 0) {
+    if (e->queue == NULL || e->wakefd < 0 || spsc_init(&e->monitor, MONITOR_SIZE, sizeof(easempe_midi_message)) != 0 ||
+        spsc_init(&e->samples, EASEMPE_SAMPLE_RING, sizeof(easempe_sample)) != 0) {
         if (e->wakefd >= 0)
             close(e->wakefd);
+        spsc_free(&e->monitor);
         free(e->queue);
         free(e);
         return NULL;
@@ -663,6 +754,7 @@ void easempe_destroy(easempe *e)
     /* Commands nobody ran (none after the sync) */
     close(e->wakefd);
     spsc_free(&e->monitor);
+    spsc_free(&e->samples);
     pthread_cond_destroy(&e->qcond);
     pthread_mutex_destroy(&e->qlock);
     pthread_mutex_destroy(&e->proc_lock);
@@ -726,16 +818,44 @@ int easempe_reset(easempe *e)
 
 int easempe_touch(easempe *e, int kind, int32_t id, double x, double y, int32_t pressure, int32_t size)
 {
-    if (kind < EASEMPE_DOWN || kind > EASEMPE_CANCEL)
+    easempe_touch_input t = {.size = sizeof t, .kind = kind, .id = id, .pressure = pressure, .major = size,
+                             .minor = -1, .x = x, .y = y};
+    return easempe_touch_ex(e, &t);
+}
+
+int easempe_touch_ex(easempe *e, const easempe_touch_input *t)
+{
+    if (t == NULL || t->size != sizeof *t || t->kind < EASEMPE_DOWN || t->kind > EASEMPE_CANCEL)
         return -EINVAL;
     command c = {.type = CMD_TOUCH};
-    c.u.touch.kind = kind;
-    c.u.touch.id = id;
-    c.u.touch.x = x;
-    c.u.touch.y = y;
-    c.u.touch.pressure = pressure < 0 ? -1 : pressure;
-    c.u.touch.size = size < 0 ? -1 : size;
+    c.time_us = t->time_us;
+    c.u.touch.kind = t->kind;
+    c.u.touch.id = t->id;
+    c.u.touch.x = t->x;
+    c.u.touch.y = t->y;
+    c.u.touch.pressure = t->pressure < 0 ? -1 : t->pressure;
+    c.u.touch.size = t->major < 0 ? -1 : t->major;
+    c.u.touch.minor = t->minor < 0 ? -1 : t->minor;
     return post(e, &c);
+}
+
+int easempe_set_sampling(easempe *e, int on)
+{
+    atomic_store_explicit(&e->sampling, on != 0, memory_order_relaxed);
+    return 0;
+}
+
+size_t easempe_read_samples(easempe *e, easempe_sample *out, size_t max)
+{
+    size_t n = 0;
+    while (n < max && spsc_pop(&e->samples, &out[n]))
+        n++;
+    return n;
+}
+
+uint64_t easempe_samples_dropped(easempe *e)
+{
+    return atomic_load_explicit(&e->samples_dropped, memory_order_relaxed);
 }
 
 int easempe_set_device_info(easempe *e, const easempe_device_info *info)

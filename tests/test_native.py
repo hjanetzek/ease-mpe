@@ -22,6 +22,7 @@ EV_SYN, EV_ABS = 0, 3
 SYN_REPORT, SYN_DROPPED = 0, 3
 ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x2F, 0x35, 0x36
 ABS_MT_TRACKING_ID, ABS_MT_PRESSURE, ABS_MT_TOUCH_MAJOR = 0x39, 0x3A, 0x30
+ABS_MT_TOUCH_MINOR, ABS_MT_WIDTH_MAJOR, ABS_MT_WIDTH_MINOR, ABS_MT_ORIENTATION = 0x31, 0x32, 0x33, 0x34
 
 # Settings the fuzz switches between (each a change on top of the defaults)
 VARIANTS = [
@@ -48,6 +49,30 @@ VARIANTS = [
     {"octave": 9, "rows": 8},  # notes above 127: not playable
     {"velocity_source": "pressure", "velocity_in_min": 20, "velocity_in_max": 90},
     {"velocity_source": "size", "velocity_in_min": 3, "velocity_in_max": 40, "mode": "channel", "channel": 2},
+]
+
+# The expression mapping (expression.py): velocity sources, curves and ranges, Z to each target,
+# smoothed, strike only, channel mode; on the keygrid and the pads (with the surface's aspect)
+MAPPING_VARIANTS = [
+    ({"velocity_source": "minor", "velocity_in_min": 2, "velocity_in_max": 30}, None),
+    ({"velocity_source": "area", "velocity_in_min": 10, "velocity_in_max": 1500, "velocity_curve": 0.5,
+      "velocity_out_min": 30, "velocity_out_max": 100}, None),
+    ({"velocity_source": "pressure", "velocity_curve": 2.5, "velocity_out_min": 127, "velocity_out_max": 1}, None),
+    ({"z_source": "pressure"}, None),
+    ({"z_source": "size", "z_target": "timbre", "z_in_min": 5, "z_in_max": 40, "z_curve": 2}, None),
+    ({"z_source": "area", "z_target": "cc", "z_cc": 11, "z_smooth": 30, "z_out_min": 127, "z_out_max": 10,
+      "z_in_max": 2000}, None),
+    ({"z_source": "pressure", "z_smooth": 80, "z_continuous": False, "mode": "channel", "channel": 3}, None),
+    ({"z_source": "minor", "z_smooth": 15, "z_curve": 0.4, "mode": "channel", "channel": 0,
+      "velocity_source": "size"}, None),
+    ({"z_source": "pressure", "z_in_min": 30, "z_in_max": 90, "z_smooth": 200, "member_count": 2}, None),
+    ({"surface": "handpan", "z_source": "pressure", "z_target": "cc", "z_cc": 2, "z_smooth": 25}, 1.6),
+    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "z_source": "size", "z_target": "timbre",
+      "pad_angle_cc": 20, "pad_bend": "radial", "velocity_source": "area", "velocity_in_max": 900}, 1.76),
+    ({"surface": "drums", "z_source": "area", "z_in_max": 1200, "z_smooth": 50, "pad_velocity": "distance",
+      "mode": "channel", "channel": 9, "pad_angle_cc": 75}, 1.0),
+    ({"surface": "drums", "drum_shape": "round", "z_source": "pressure", "z_continuous": False,
+      "z_target": "cc", "z_cc": 1}, 0.7),
 ]
 
 # The pad surfaces (each on top of the defaults), with the surface's aspect
@@ -107,8 +132,8 @@ class Pair:
         fn(self.py)
         fn(self.nat)
 
-    def touch(self, kind, touch_id, x, y, pressure=None, size=None):
-        event = TouchEvent(kind, touch_id, x, y, pressure, size)
+    def touch(self, kind, touch_id, x, y, pressure=None, size=None, minor=None, time_us=None):
+        event = TouchEvent(kind, touch_id, x, y, pressure, size, minor, time_us)
         self.py.touch(event)
         self.nat.touch(event)
 
@@ -334,6 +359,51 @@ class ParityTest(unittest.TestCase):
             p.both(lambda i: i.reset())
             self.assertSame(p, f"pad seed {seed} end")
 
+    def test_mapping_fuzz(self):
+        """The expression mapping: contact values (sometimes unknown) on every event, ramps and
+        jumps, the events' times 0..30 ms apart (also equal ones), settings changes."""
+        for seed, (changes, aspect) in enumerate(MAPPING_VARIANTS):
+            rng = random.Random(2000 + seed)
+            p = self.pad_pair(changes, aspect) if aspect else self.pair(**changes)
+            if aspect is None:
+                p.both(lambda i: i.start())
+            t_us = 5_000_000
+            held: dict[int, list] = {}  # id -> [x, y, pressure, major, minor]
+
+            def contact(old=None):
+                if old is None or rng.random() < 0.1:
+                    return [rng.choice((None, rng.randrange(0, 128))), rng.choice((None, rng.randrange(0, 60))),
+                            rng.choice((None, rng.randrange(0, 40)))]
+                return [None if v is None else max(0, v + rng.randrange(-6, 7)) for v in old]
+            for step in range(600):
+                t_us += rng.choice((0, 3_000, 10_000, 10_000, 30_000))
+                r = rng.random()
+                if r < 0.01:
+                    other, _ = rng.choice([v for v in MAPPING_VARIANTS if (v[1] is None) == (aspect is None)])
+                    p.both(lambda i: i.apply_settings(**Settings().updated(**other).as_dict()))
+                    held.clear()
+                elif r < 0.2 or not held:
+                    tid = rng.randrange(1, 12)
+                    x, y = rng.uniform(0, 1), rng.uniform(0, 1)
+                    c = contact()
+                    p.touch("down", tid, x, y, *c, t_us)
+                    held[tid] = [x, y] + c
+                elif r < 0.3:
+                    tid = rng.choice(list(held))
+                    h = held.pop(tid)
+                    p.touch("up", tid, h[0], h[1], *h[2:], t_us)
+                else:
+                    tid = rng.choice(list(held))
+                    h = held[tid]
+                    if rng.random() < 0.5:  # a frame with only the contact changing
+                        h[0], h[1] = h[0] + rng.gauss(0, 0.01), h[1] + rng.gauss(0, 0.01)
+                    h[2:] = contact(h[2:])
+                    p.touch("move", tid, h[0], h[1], *h[2:], t_us)
+                if step % 100 == 0:
+                    self.assertSame(p, f"mapping {changes} step {step}")
+            p.both(lambda i: i.reset())
+            self.assertSame(p, f"mapping {changes} end")
+
     def test_every_variant(self):
         rng = random.Random(99)
         for changes in VARIANTS:
@@ -355,9 +425,12 @@ class ReplayTest(unittest.TestCase):
     reader against the Python model fed with the C transform's positions, frame by frame (the ups
     first, then the downs and moves in slot order, as the reader reports them)."""
 
-    def run_replay(self, transform, seed, **changes):
+    def run_replay(self, transform, seed, ramps=False, **changes):
+        """ramps: the contact values change on their own (pressure, touch major / minor ramps up and
+        down, frames with only them changing, width and orientation as well)."""
         rng = random.Random(seed)
-        info = native.device_info(7200, 11520, slots=10, resolution=53, pressure_max=127, major_max=255)
+        info = native.device_info(7200, 11520, slots=10, resolution=53, pressure_max=127, major_max=255,
+                                  minor_max=255 if ramps else 0, width=ramps, orientation=(-64, 64) if ramps else None)
         rec = RecordingOut()
         settings = Settings().updated(**changes)
         py = Instrument(rec, settings)
@@ -370,7 +443,7 @@ class ReplayTest(unittest.TestCase):
             engine.set_transform(transform)
             engine.enable(True)
             slots: dict[int, list] = {}  # slot -> [tid, x, y]
-            raw = {}  # slot -> [pressure, major]: kept across contacts, as the kernel does
+            raw = {}  # slot -> [pressure, major, minor]: kept across contacts, as the kernel does
             next_tid = 100
             t_us = 10_000_000
             events = []
@@ -396,23 +469,40 @@ class ReplayTest(unittest.TestCase):
                         x, y = rng.randrange(0, 7201), rng.randrange(0, 11521)
                         slots[slot] = [next_tid, x, y]
                         evs += [(ABS_MT_TRACKING_ID, next_tid), (ABS_MT_POSITION_X, x), (ABS_MT_POSITION_Y, y)]
-                        r = raw.setdefault(slot, [None, None])
+                        r = raw.setdefault(slot, [None, None, None])
                         if rng.random() < 0.8:  # sometimes unchanged: the slot's last value counts
                             r[0] = rng.randrange(0, 128)
                             evs.append((ABS_MT_PRESSURE, r[0]))
                         if rng.random() < 0.6:
                             r[1] = rng.randrange(0, 60)
                             evs.append((ABS_MT_TOUCH_MAJOR, r[1]))
+                        if ramps and rng.random() < 0.6:
+                            r[2] = rng.randrange(0, 40)
+                            evs.append((ABS_MT_TOUCH_MINOR, r[2]))
                         next_tid += 1
                     else:
                         s = slots[slot]
-                        s[1] = min(7200, max(0, s[1] + rng.randrange(-120, 121)))
-                        s[2] = min(11520, max(0, s[2] + rng.randrange(-60, 61)))
-                        evs += [(ABS_MT_POSITION_X, s[1]), (ABS_MT_POSITION_Y, s[2])]
+                        if not ramps or rng.random() < 0.5:
+                            s[1] = min(7200, max(0, s[1] + rng.randrange(-120, 121)))
+                            s[2] = min(11520, max(0, s[2] + rng.randrange(-60, 61)))
+                            evs += [(ABS_MT_POSITION_X, s[1]), (ABS_MT_POSITION_Y, s[2])]
+                        if ramps:  # the contact grows and shrinks (a press), sometimes alone in its frame
+                            r = raw.setdefault(slot, [None, None, None])
+                            step = rng.randrange(-8, 9)
+                            r[0] = min(127, max(0, (r[0] or 0) + step))
+                            r[1] = min(60, max(0, (r[1] or 0) + step // 2))
+                            evs += [(ABS_MT_PRESSURE, r[0]), (ABS_MT_TOUCH_MAJOR, r[1])]
+                            if rng.random() < 0.5:
+                                r[2] = min(40, max(0, (r[2] or 0) + step // 3))
+                                evs.append((ABS_MT_TOUCH_MINOR, r[2]))
+                            if rng.random() < 0.3:
+                                evs += [(ABS_MT_WIDTH_MAJOR, rng.randrange(0, 80)),
+                                        (ABS_MT_ORIENTATION, rng.randrange(-64, 65))]
                 for code, value in evs:
                     events.append((t_us // 1_000_000, t_us % 1_000_000, EV_ABS, code, value))
                 events.append((t_us // 1_000_000, t_us % 1_000_000, EV_SYN, SYN_REPORT, 0))
-                t_us += 10_000
+                frame_us = t_us
+                t_us += 10_000 if not ramps else rng.choice((4_000, 10_000, 10_000, 55_000))
                 # The Python side: ups first, then downs and moves, in slot order
                 for slot in sorted(changed):
                     if changed[slot] == "up":
@@ -422,8 +512,8 @@ class ReplayTest(unittest.TestCase):
                     if changed[slot] in ("down", "move"):
                         tid, x, y = slots[slot]
                         gx, gy = native.map_point(transform, info, x, y)
-                        pressure, major = raw.get(slot, [None, None])
-                        py.touch(TouchEvent(changed[slot], tid, gx, gy, pressure, major))
+                        pressure, major, minor = raw.get(slot, [None, None, None])
+                        py.touch(TouchEvent(changed[slot], tid, gx, gy, pressure, major, minor, frame_us))
             engine.feed_events(events)
             engine.sync()
             self.assertGreater(len(rec.messages), 100)
@@ -449,6 +539,63 @@ class ReplayTest(unittest.TestCase):
 
     def test_velocity_from_size(self):
         self.run_replay(native.make_transform(rotation=90), 5, velocity_source="size", velocity_in_max=50)
+
+    def test_z_from_pressure_ramps(self):
+        self.run_replay(native.make_transform(), 6, ramps=True, z_source="pressure", z_smooth=40)
+
+    def test_z_area_to_cc(self):
+        self.run_replay(native.make_transform(rotation=90), 7, ramps=True, z_source="area", z_target="cc", z_cc=2,
+                        z_in_max=1500, z_curve=0.6, velocity_source="minor", velocity_in_max=30)
+
+    def test_z_pads_timbre(self):
+        self.run_replay(native.make_transform(), 8, ramps=True, surface="handpan", z_source="size",
+                        z_target="timbre", z_in_min=5, z_in_max=50, z_smooth=10, mode="channel", channel=1)
+
+    def test_samples(self):
+        """The sample ring records every device frame (also before enabling), with the raw values
+        and the model's touch."""
+        info = native.device_info(7200, 11520, slots=10, resolution=53, pressure_max=127, major_max=255,
+                                  minor_max=255, width=True, orientation=(-64, 64))
+        engine = native.NativeEngine()
+        try:
+            inst = Instrument(None, Settings().updated(z_source="pressure"))
+            inst.attach_native(engine, send_config=False)
+            inst.set_sampling(True)
+            engine.set_device_info(info)
+            engine.set_transform(native.make_transform())
+            frame = [(ABS_MT_SLOT, 3), (ABS_MT_TRACKING_ID, 7), (ABS_MT_POSITION_X, 3600), (ABS_MT_POSITION_Y, 5760),
+                     (ABS_MT_PRESSURE, 40), (ABS_MT_TOUCH_MAJOR, 9), (ABS_MT_TOUCH_MINOR, 6),
+                     (ABS_MT_WIDTH_MAJOR, 12), (ABS_MT_ORIENTATION, -5)]
+            events = [(10, 0, EV_ABS, c, v) for c, v in frame] + [(10, 0, EV_SYN, SYN_REPORT, 0)]
+            events += [(10, 10_000, EV_ABS, ABS_MT_PRESSURE, 60), (10, 10_000, EV_SYN, SYN_REPORT, 0)]
+            engine.feed_events(events)  # not enabled yet: recorded, not played
+            engine.enable(True)
+            events = [(11, 0, EV_ABS, ABS_MT_SLOT, 3), (11, 0, EV_ABS, ABS_MT_TRACKING_ID, -1),
+                      (11, 0, EV_SYN, SYN_REPORT, 0), (12, 0, EV_ABS, ABS_MT_TRACKING_ID, 8),
+                      (12, 0, EV_ABS, ABS_MT_PRESSURE, 80), (12, 0, EV_SYN, SYN_REPORT, 0)]
+            engine.feed_events(events)
+            inst.touch(TouchEvent("move", 8, 0.1, 0.1))  # not this id: an injected touch, nothing held
+            engine.sync()
+            samples = inst.read_samples()
+            self.assertEqual([(s["kind"], s["id"], s["playing"]) for s in samples],
+                             [("down", 7, False), ("move", 7, False), ("up", 7, False), ("down", 8, True),
+                              ("move", 8, False)])
+            first = samples[0]
+            self.assertEqual((first["slot"], first["pressure"], first["touch_major"], first["touch_minor"],
+                              first["width_major"], first["width_minor"], first["orientation"],
+                              first["raw_x"], first["time"]), (3, 40, 9, 6, 12, None, -5, 3600, 10_000_000))
+            self.assertAlmostEqual(first["x"], 0.5)
+            down = samples[3]
+            self.assertEqual((down["pressure"], down["z"], down["channel_pressure"], down["device"]),
+                             (80, 80, 80, True))
+            self.assertFalse(samples[4]["device"])
+            self.assertEqual(inst.read_samples(), [])
+            inst.set_sampling(False)
+            inst.touch(TouchEvent("move", 8, 0.1, 0.1))
+            engine.sync()
+            self.assertEqual(inst.read_samples(), [])
+        finally:
+            engine.close()
 
 
 @unittest.skipUnless(available(), "libeasempe not available")

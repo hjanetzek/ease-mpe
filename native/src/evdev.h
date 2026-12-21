@@ -13,10 +13,13 @@
 #include "easempe.h"
 
 #define MT_MAX_SLOTS 64
+#define MT_UNKNOWN INT32_MIN  /* an orientation not reported */
 
 typedef struct mt_slot {
     int32_t tid;        /* ABS_MT_TRACKING_ID as last set, -1 none */
     int32_t x, y, pressure, major, minor;
+    int32_t wmajor, wminor;  /* ABS_MT_WIDTH_MAJOR / MINOR, -1 unknown */
+    int32_t orientation;     /* ABS_MT_ORIENTATION, MT_UNKNOWN unknown */
     int32_t reported;   /* the id reported down (-1 none) */
     int32_t dirty;
 } mt_slot;
@@ -31,6 +34,7 @@ typedef struct mt_parser {
     int32_t dropped;    /* after SYN_DROPPED: events ignored up to the next SYN_REPORT */
     int32_t fd;         /* the device for the resync, -1 none (replay) */
     int32_t has_pressure, has_major, has_minor;  /* the axes the resync reads */
+    int32_t has_wmajor, has_wminor, has_orientation;
     uint64_t syn_dropped;
     mt_touch_fn fn;
     void *user;

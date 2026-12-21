@@ -42,6 +42,8 @@ void mt_init(mt_parser *p, int32_t nslots, int fd, mt_touch_fn fn, void *user)
         s->tid = s->reported = -1;
         s->x = s->y = 0;
         s->pressure = s->major = s->minor = -1;
+        s->wmajor = s->wminor = -1;
+        s->orientation = MT_UNKNOWN;
     }
 }
 
@@ -103,6 +105,9 @@ void mt_feed(mt_parser *p, const easempe_input_event *ev)
     case ABS_MT_PRESSURE: s->pressure = ev->value; break;
     case ABS_MT_TOUCH_MAJOR: s->major = ev->value; break;
     case ABS_MT_TOUCH_MINOR: s->minor = ev->value; break;
+    case ABS_MT_WIDTH_MAJOR: s->wmajor = ev->value; break;
+    case ABS_MT_WIDTH_MINOR: s->wminor = ev->value; break;
+    case ABS_MT_ORIENTATION: s->orientation = ev->value; break;
     default: return;
     }
     s->dirty = 1;
@@ -111,11 +116,13 @@ void mt_feed(mt_parser *p, const easempe_input_event *ev)
 int mt_resync(mt_parser *p)
 {
     static const unsigned codes[] = {ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y,
-                                     ABS_MT_PRESSURE, ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR};
+                                     ABS_MT_PRESSURE, ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR,
+                                     ABS_MT_WIDTH_MAJOR, ABS_MT_WIDTH_MINOR, ABS_MT_ORIENTATION};
     struct { uint32_t code; int32_t values[MT_MAX_SLOTS]; } req;
     for (size_t c = 0; c < sizeof codes / sizeof codes[0]; c++) {
         if ((codes[c] == ABS_MT_PRESSURE && !p->has_pressure) || (codes[c] == ABS_MT_TOUCH_MAJOR && !p->has_major) ||
-            (codes[c] == ABS_MT_TOUCH_MINOR && !p->has_minor))
+            (codes[c] == ABS_MT_TOUCH_MINOR && !p->has_minor) || (codes[c] == ABS_MT_WIDTH_MAJOR && !p->has_wmajor) ||
+            (codes[c] == ABS_MT_WIDTH_MINOR && !p->has_wminor) || (codes[c] == ABS_MT_ORIENTATION && !p->has_orientation))
             continue;
         memset(&req, 0, sizeof req);
         req.code = codes[c];
@@ -134,6 +141,9 @@ int mt_resync(mt_parser *p)
             case ABS_MT_PRESSURE: s->pressure = v; break;
             case ABS_MT_TOUCH_MAJOR: s->major = v; break;
             case ABS_MT_TOUCH_MINOR: s->minor = v; break;
+            case ABS_MT_WIDTH_MAJOR: s->wmajor = v; break;
+            case ABS_MT_WIDTH_MINOR: s->wminor = v; break;
+            case ABS_MT_ORIENTATION: s->orientation = v; break;
             }
             s->dirty = 1;
         }
@@ -210,6 +220,13 @@ static int describe(int fd, const char *path, easempe_device_entry *entry)
     if (TEST_BIT(abs_bits, ABS_MT_TOUCH_MINOR) && xioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MINOR), &a) == 0) {
         info->has_minor = 1;
         info->minor_max = a.maximum;
+    }
+    info->has_width_major = (int32_t)TEST_BIT(abs_bits, ABS_MT_WIDTH_MAJOR);
+    info->has_width_minor = (int32_t)TEST_BIT(abs_bits, ABS_MT_WIDTH_MINOR);
+    if (TEST_BIT(abs_bits, ABS_MT_ORIENTATION) && xioctl(fd, EVIOCGABS(ABS_MT_ORIENTATION), &a) == 0) {
+        info->has_orientation = 1;
+        info->orientation_min = a.minimum;
+        info->orientation_max = a.maximum;
     }
     entry->direct = (int32_t)TEST_BIT(props, INPUT_PROP_DIRECT);
     entry->pen = TEST_BIT(key_bits, BTN_TOOL_PEN) || TEST_BIT(key_bits, BTN_STYLUS);

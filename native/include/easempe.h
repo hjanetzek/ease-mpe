@@ -75,6 +75,16 @@ enum easempe_pad_bend {
 };
 /* The Note On velocity on a pad: as easempe_settings.velocity_source, or from the distance */
 enum easempe_pad_velocity { EASEMPE_PAD_VELOCITY_TOUCH = 0, EASEMPE_PAD_VELOCITY_DISTANCE = 1 };
+/* A contact value an expression mapping reads (easempe_mapping.source): ABS_MT_PRESSURE,
+ * ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, or the area major * minor (major * major without a
+ * minor). The first three match enum easempe_velocity_source. */
+enum easempe_source {
+    EASEMPE_SOURCE_NONE = 0, EASEMPE_SOURCE_PRESSURE = 1, EASEMPE_SOURCE_MAJOR = 2, EASEMPE_SOURCE_MINOR = 3,
+    EASEMPE_SOURCE_AREA = 4
+};
+/* Where Z goes (easempe_expression.z_target): channel pressure, CC74 (instead of Y / the pad
+ * distance), or the controller z_cc (the extra expression value, as the pads' angle CC) */
+enum easempe_z_target { EASEMPE_Z_PRESSURE = 0, EASEMPE_Z_TIMBRE = 1, EASEMPE_Z_CC = 2 };
 
 /* ABI growth: the structs a caller passes in start with `size` (sizeof, as this header has it;
  * set by the *_init functions or the caller) and are refused with -EINVAL when it differs; the
@@ -166,6 +176,33 @@ typedef struct easempe_pad_settings {
     double reserved1;
 } easempe_pad_settings;
 
+/* An expression mapping (ease_mpe/expression.py; doc/NATIVE.md "Expression mapping"): the source's
+ * raw value r (unknown: no value) -> level = clamp((r - in_min) / (in_max - in_min), 0, 1) ->
+ * (Z: the low-pass, level += (1 - exp(-dt_ms / smooth_ms)) * (new - level) over the events'
+ * times, smooth_ms 0 off) -> out_min + round(level^curve * (out_max - out_min)), ties to even. */
+typedef struct easempe_mapping {
+    int32_t source;             /* enum easempe_source; EASEMPE_SOURCE_NONE: off */
+    int32_t out_min, out_max;   /* the velocity 1..127, Z 0..127 (out_max < out_min inverts) */
+    int32_t reserved0;
+    double in_min, in_max;      /* the raw values for out_min and out_max, in_max > in_min */
+    double curve;               /* > 0 */
+    double smooth_ms;           /* Z: the low-pass's time constant (>= 0); the velocity: 0 */
+    double reserved[2];
+} easempe_mapping;
+
+/* The expression of the contact values (easempe_table.expression; NULL: only
+ * easempe_settings.velocity_source, as ABI 2's first builds). */
+typedef struct easempe_expression {
+    uint32_t size;              /* sizeof(easempe_expression) */
+    int32_t z_target;           /* enum easempe_z_target */
+    int32_t z_cc;               /* EASEMPE_Z_CC: the controller, 0..127 (not with the pads' angle_cc) */
+    int32_t z_continuous;       /* 1: Z follows every event of the touch; 0: the strike's value only */
+    easempe_mapping velocity;   /* the Note On velocity (replaces settings.velocity_source); source
+                                 * NONE or no value: settings.velocity */
+    easempe_mapping z;          /* Z at the strike (before the Note On) and while held; source NONE: off */
+    int32_t reserved[8];
+} easempe_expression;
+
 typedef struct easempe_table {
     uint32_t size;              /* sizeof(easempe_table) */
     int32_t columns;            /* 1..EASEMPE_MAX_COLUMNS */
@@ -181,7 +218,8 @@ typedef struct easempe_table {
     int32_t pad_count;          /* EASEMPE_SURFACE_PADS: 1..EASEMPE_MAX_PADS */
     const easempe_pad *pads;    /* hit-tested in this order: the first pad containing the point */
     easempe_pad_settings pad;
-    int32_t reserved[8];
+    const easempe_expression *expression;  /* NULL: none (took reserved space of ABI 2's first build) */
+    int32_t reserved[6];
 } easempe_table;
 
 /* ---- Coordinates --------------------------------------------------------------------------- */
@@ -221,7 +259,11 @@ typedef struct easempe_device_info {
     int32_t has_pressure;                  /* ABS_MT_PRESSURE present (a velocity source) */
     int32_t has_major;                     /* ABS_MT_TOUCH_MAJOR present (a velocity source) */
     int32_t has_minor;
-    int32_t reserved[8];
+    int32_t has_width_major;               /* ABS_MT_WIDTH_MAJOR / MINOR, ABS_MT_ORIENTATION present */
+    int32_t has_width_minor;
+    int32_t has_orientation;
+    int32_t orientation_min, orientation_max;
+    int32_t reserved[3];
     char path[256];
     char name[128];
 } easempe_device_info;
@@ -279,10 +321,11 @@ typedef struct easempe_touch_state {
     int32_t pressure;           /* channel pressure sent (0: no Z yet) */
     int32_t stolen;             /* its voice was stolen: silent until it lifts */
     int32_t from_device;        /* 1: evdev, 0: easempe_touch */
-    int32_t raw_pressure;       /* ABS_MT_PRESSURE, -1 unknown (stored, not used yet) */
+    int32_t raw_pressure;       /* ABS_MT_PRESSURE at the last event, -1 unknown */
     int32_t raw_major;          /* ABS_MT_TOUCH_MAJOR, -1 unknown */
     int32_t raw_minor;          /* ABS_MT_TOUCH_MINOR, -1 unknown */
-    int32_t reserved[3];
+    int32_t z;                  /* Z's value (easempe_expression), -1 none */
+    int32_t reserved[2];
     double pitch;               /* the float note sounding */
     double x, y;                /* the position, grid-normalised */
     double x0, y0;              /* the touch-down position */
@@ -324,6 +367,52 @@ typedef struct easempe_stats {
     int32_t reserved[6];
     char jack_client[64];       /* the client's actual name */
 } easempe_stats;
+
+/* A touch for easempe_touch_ex: easempe_touch with the minor axis and the event's time. */
+typedef struct easempe_touch_input {
+    uint32_t size;              /* sizeof(easempe_touch_input) */
+    int32_t kind;               /* enum easempe_touch_kind */
+    int32_t id;
+    int32_t pressure, major, minor;  /* raw contact values, -1 unknown */
+    double x, y;                /* grid-normalised */
+    uint64_t time_us;           /* CLOCK_MONOTONIC; 0: when posted */
+    int32_t reserved[4];
+} easempe_touch_input;
+
+/* A touch sample for a debug view (easempe_read_samples): every touch event the engine sees,
+ * from the device (also those ignored while disabled) or easempe_touch, with its raw values and
+ * the playing model's touch after it. */
+enum easempe_sample_flags {
+    EASEMPE_SAMPLE_PRESSURE = 1 << 0,     /* pressure valid */
+    EASEMPE_SAMPLE_MAJOR = 1 << 1,        /* touch_major valid */
+    EASEMPE_SAMPLE_MINOR = 1 << 2,
+    EASEMPE_SAMPLE_WIDTH_MAJOR = 1 << 3,
+    EASEMPE_SAMPLE_WIDTH_MINOR = 1 << 4,
+    EASEMPE_SAMPLE_ORIENTATION = 1 << 5,
+    EASEMPE_SAMPLE_DEVICE = 1 << 6,       /* from the evdev device (slot, raw_x, raw_y valid) */
+    EASEMPE_SAMPLE_PLAYING = 1 << 7,      /* the model holds the touch: the fields below are valid */
+    EASEMPE_SAMPLE_POSITION = 1 << 8,     /* x, y valid (the transform had a device range) */
+};
+typedef struct easempe_sample {
+    uint64_t time_us;
+    int32_t kind;               /* EASEMPE_DOWN / MOVE / UP */
+    int32_t id;
+    int32_t slot;               /* the evdev slot, -1 */
+    uint32_t flags;             /* enum easempe_sample_flags */
+    int32_t raw_x, raw_y;       /* device units */
+    int32_t pressure, touch_major, touch_minor, width_major, width_minor, orientation;
+    double x, y;                /* grid-normalised */
+    /* EASEMPE_SAMPLE_PLAYING: the model's touch after the event */
+    int32_t pad, col, row, channel, note, velocity, bend, timbre;
+    int32_t channel_pressure;   /* the touch's channel pressure (Z's when that is its target) */
+    int32_t z;                  /* Z's value, -1 none */
+    int32_t extra;              /* the extra controller's value (pad angle, Z's CC), -1 none */
+    int32_t reserved0;
+    double distance;            /* pads: d, in the drawn radii */
+    double expression;          /* pads: e, the expression's distance (0..1) */
+    double z_level;             /* Z's smoothed level 0..1, -1 none */
+    int32_t reserved[4];
+} easempe_sample;
 
 typedef struct easempe_midi_message {
     uint64_t time_us;
@@ -383,6 +472,10 @@ int easempe_reset(easempe *engine);
  * its raw pressure and contact size for the velocity (-1: unknown). Ignored while disabled. */
 int easempe_touch(easempe *engine, int kind, int32_t id, double x, double y, int32_t pressure, int32_t size);
 
+/* easempe_touch with the minor axis and the event's time (Z's smoothing runs on these times):
+ * -EINVAL for a wrong size or kind. */
+int easempe_touch_ex(easempe *engine, const easempe_touch_input *touch);
+
 /* The replay path: device info, then evdev events as the device would deliver them. */
 int easempe_set_device_info(easempe *engine, const easempe_device_info *info);
 int easempe_feed_events(easempe *engine, const easempe_input_event *events, size_t count);
@@ -395,6 +488,15 @@ int easempe_sync(easempe *engine);
  * easempe_state_seq is cheap: poll it at the frame rate, copy the state when it changed. */
 uint64_t easempe_state_seq(easempe *engine);
 int easempe_get_state(easempe *engine, easempe_state *state);
+
+/* Touch samples for a debug view (off by default; costs nothing then). On: every touch event
+ * is recorded into a lock-free ring of EASEMPE_SAMPLE_RING samples (the engine thread never
+ * waits; when the reader falls behind, new samples are dropped and counted). Off: the ring is
+ * left as it is (read it empty). One reader thread only; read at the UI's frame rate. */
+#define EASEMPE_SAMPLE_RING 2048
+int easempe_set_sampling(easempe *engine, int on);
+size_t easempe_read_samples(easempe *engine, easempe_sample *out, size_t max);
+uint64_t easempe_samples_dropped(easempe *engine);
 
 /* The messages sent, for a MIDI monitor (a ring of 1024; one reader thread only). */
 size_t easempe_read_monitor(easempe *engine, easempe_midi_message *out, size_t max);

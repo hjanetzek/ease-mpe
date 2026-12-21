@@ -180,7 +180,7 @@ class StateTest(unittest.TestCase):
         inst = Instrument(RecordingOut(), Settings().updated(scale="dorian", tonic="D", exclude_channels=[9],
                                                              mode="channel", channel=5))
         state = json.loads(json.dumps(inst.to_dict()))
-        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 3))
+        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 4))
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)
@@ -198,6 +198,24 @@ class StateTest(unittest.TestCase):
         self.assertEqual(other.settings.drum_notes, (36, 38, 37))
         self.assertEqual(other.settings.handpan_slap, 39)
         self.assertEqual((other.settings.handpan_hit_scale, other.settings.handpan_fill), (1.5, True))
+
+    def test_mapping_round_trip(self):
+        inst = Instrument(RecordingOut(), Settings().updated(
+            velocity_source="area", velocity_in_min=4, velocity_in_max=90, velocity_curve=0.6, velocity_out_min=20,
+            velocity_out_max=110, z_source="pressure", z_target="cc", z_cc=11, z_in_min=10, z_in_max=80,
+            z_curve=1.5, z_out_min=127, z_out_max=0, z_smooth=40, z_continuous=False))
+        state = json.loads(json.dumps(inst.to_dict()))
+        other = Instrument(RecordingOut())
+        other.from_dict(state)
+        self.assertEqual(other.settings, inst.settings)
+
+    def test_version_3_state(self):
+        """A state of version 3 (before the expression mapping): the mapping gets its defaults (off)."""
+        inst = Instrument(RecordingOut(), Settings().updated(z_source="size", velocity_curve=2))
+        inst.from_dict({"format": STATE_FORMAT, "version": 3, "settings": {"velocity_source": "pressure"}})
+        d = Settings()
+        self.assertEqual((inst.settings.velocity_source, inst.settings.z_source, inst.settings.velocity_curve),
+                         ("pressure", "off", d.velocity_curve))
 
     def test_version_2_state(self):
         """A state of version 2 (before the hit areas): the hit settings get their defaults."""
