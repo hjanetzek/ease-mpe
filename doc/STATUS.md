@@ -13,8 +13,16 @@
   ABI 2: the expression in the table's reserved space, `easempe_touch_ex`, the sample ring
   (`easempe_set_sampling`, `easempe_read_samples`). Checked: C tests (also ASan/UBSan), all
   Python tests, parity of the mappings (fuzz, evdev replays with ramps, the app with the view
-  shown), offscreen screenshots at 1280×800 (keygrid and handpan overlay, the panel). **Not yet
-  on a touchscreen** (the Duet's real pressure, the X1 Yoga; the frame rate on the Duet's Mali).
+  shown), offscreen screenshots at 1280×800 (keygrid and handpan overlay, the panel). **Played
+  on the Duet (2026-12-21):** pressure and area both continuous (the pressure smoother, lagging);
+  the user's mapping `area:z:50-90:curve=1.4:out=0-127:smooth=80`; native SCHED_FIFO 60, JACK 75.
+  After it: the plots' y axes follow the values (auto / fixed / full; the area ran 0..255²), the
+  curve entry takes "1.4" and "1,4" and applies while typing, the preview over the plot's range;
+  the app saves its settings (`~/.config/ease-mpe/settings.json`, `--settings`, `--no-save`,
+  `--reset-settings`); SIGUSR1 never ends the app (without `--dump`: `$XDG_RUNTIME_DIR/
+  ease-mpe-state.json`); `--control auto` (the keeper and ease-mpe-session pass it) and
+  `ease-mpe-ctl settings|dump|set K=V` over SSH. Not yet seen on the Duet: these last changes,
+  the X1 Yoga.
 - **Handpan hit areas** (branch `handpan-hit`, after playing 0.4.0 on the Duet: edge hits got
   lost): active areas larger than the drawn fields (`--handpan-hit-scale 1.35`,
   `--drum-hit-scale 1.25`), overlaps to the nearest field in its radii, the shoulder, then the

@@ -26,6 +26,21 @@ from .touch import ScriptError, TouchSource
 
 Reply = Callable[[dict], None]
 
+SOCKET_NAME = "ease-mpe.sock"
+CONTROL_AUTO = "auto"
+
+
+def default_socket_path() -> str:
+    """``--control auto``: $XDG_RUNTIME_DIR/ease-mpe.sock (``ease-mpe-ctl``'s default)."""
+    return os.path.join(ease_state.runtime_dir(), SOCKET_NAME)
+
+
+def socket_path(value: str | None) -> str | None:
+    """The socket of a --control value ("auto": default_socket_path())."""
+    if value == CONTROL_AUTO:
+        return default_socket_path()
+    return value
+
 COMMANDS = {
     "down": "down id=N (x, y | cell=[C, R], fx, fy): a finger lands",
     "move": "move id=N (x, y | cell, fx, fy): it moves",
@@ -335,7 +350,12 @@ class ControlServer:
 
 class Session:
     """What a run does besides the window: the scripted touches (``args.touches``), the ``--dump``
-    file (at the end and on SIGUSR1), the ``--control`` socket."""
+    file (at the end and on SIGUSR1), the ``--control`` socket.
+
+    SIGUSR1 always writes the state, to ``--dump`` or else to ``state.default_dump_path()``
+    ($XDG_RUNTIME_DIR/ease-mpe-state.json): it never ends the program. With ``--control auto``
+    (the default socket) a socket in use is logged and skipped (a second instance still runs);
+    an explicit path in use ends the start."""
 
     def __init__(self, controller: Controller, args):
         self.controller = controller
@@ -354,17 +374,22 @@ class Session:
 
     def start(self) -> None:
         loop = self.controller.loop
-        if getattr(self.args, "dump", None):
-            signal.signal(signal.SIGUSR1, lambda *_: loop.post(self.write_dump))
-        if getattr(self.args, "control", None):
-            self.server = ControlServer(self.args.control, loop, self.controller)
+        signal.signal(signal.SIGUSR1, lambda *_: loop.post(self.signal_dump))
+        control = getattr(self.args, "control", None)
+        path = socket_path(control)
+        if path:
+            self.server = ControlServer(path, loop, self.controller)
             try:
                 self.server.start()
             except OSError as ex:
                 self.server = None
-                raise SystemExit(f"--control {self.args.control}: {ex}") from None
-            if self.controller.log:
-                self.controller.log(f"control: listening on {self.args.control}")
+                if control != CONTROL_AUTO:
+                    raise SystemExit(f"--control {control}: {ex}") from None
+                if self.controller.log:
+                    self.controller.log(f"control: no socket ({path}: {ex})")
+            else:
+                if self.controller.log:
+                    self.controller.log(f"control: listening on {path}")
         if self.requests or self.on_script_done:
             loop.call_later(getattr(self.args, "touch_delay", 0.0), lambda: self._run(0))
 
@@ -385,6 +410,18 @@ class Session:
         path = getattr(self.args, "dump", None)
         if path:
             ease_state.write_dump(path, ease_state.full_state(self.controller.instrument))
+
+    def signal_dump(self) -> None:
+        """SIGUSR1: the state to --dump, else to the default path (logged)."""
+        path = getattr(self.args, "dump", None) or ease_state.default_dump_path()
+        try:
+            ease_state.write_dump(path, ease_state.full_state(self.controller.instrument))
+        except OSError as ex:
+            if self.controller.log:
+                self.controller.log(f"dump: can't write {path} ({ex})")
+            return
+        if self.controller.log:
+            self.controller.log(f"dump: {path}")
 
     def finish(self) -> None:
         """At the end (before the notes are released): the dump file, the socket closed."""

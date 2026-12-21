@@ -38,7 +38,7 @@ class PackagingTest(unittest.TestCase):
 
     def test_console_scripts(self):
         scripts = self.project["project"]["scripts"]
-        self.assertEqual(set(scripts), {"ease-mpe", "ease-mpe-touch-probe", "ease-mpe-session"})
+        self.assertEqual(set(scripts), {"ease-mpe", "ease-mpe-touch-probe", "ease-mpe-session", "ease-mpe-ctl"})
         for target in scripts.values():
             module, func = target.split(":")
             self.assertTrue(callable(getattr(importlib.import_module(module), func)))

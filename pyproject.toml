@@ -29,6 +29,7 @@ gui = ["PySide6>=6.5"]
 ease-mpe = "ease_mpe.main:main"
 ease-mpe-touch-probe = "ease_mpe.touch_probe:main"
 ease-mpe-session = "ease_mpe.session:main"
+ease-mpe-ctl = "ease_mpe.ctl:main"
 
 [project.urls]
 Source = "https://github.com/hjanetzek/ease-mpe"

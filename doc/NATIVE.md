@@ -396,6 +396,7 @@ ease_mpe.session`) starts ease-mpe in the running session, logs to
 ease-mpe-session --status        # the session's sockets, what each way gets (evdev access, RTPRIO)
 ease-mpe-session --jack-connect AMYX_Modal_Synth-01:midi_in -- --native-device auto --rotation 90 --fullscreen
 ease-mpe-session --stop
+ease-mpe-ctl settings            # the running instance's settings (it gets --control auto)
 ```
 
 It finds `XDG_RUNTIME_DIR` (`/run/user/UID`), the Wayland display and niri's socket

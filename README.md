@@ -197,7 +197,8 @@ little, the "strike" readout; the value 300 ms later is the finger's) and then *
 finger continuously**, smoother and lagging behind the contact area (apparently derived from it). The
 contact area (touch major × minor, values about 24..120) reacts at once and gives a solid,
 direct measure of how much of the finger touches. Played live (2026-12-21) the user chose area
-as Z: `--map "area:z:50-90:curve=1.4:out=0-127:smooth=80"`. (An earlier note here said the
+as Z: `--map "area:z:50-90:curve=1.4:out=0-127:smooth=80"` (saved by the app; for the session
+keeper see "Tools"). (An earlier note here said the
 pressure freezes after landing; the probe sessions behind it most likely caught only the landing phase.)
 Its touch major / minor come in 2 mm steps. The X1 Yoga's Wacom fingers report the position only. Record
 a panel with `ease-mpe-touch-probe --csv` (sessions `press`, `flat`, `tap`) and replay it here
@@ -271,7 +272,8 @@ hex line (also with `--no-alsa`). `--client-name` gives a test instance its own 
 `--dump PATH` writes the state as JSON at the end (before the held notes are released) and on
 SIGUSR1: the settings, the zone, the cells (rows top first, `"NAME:role"`, `*` held, `+` sounding,
 `""` hidden), the touches (cell, channel, note, pitch, bend, CC74, positions) and the last 64 MIDI
-messages.
+messages. Without `--dump`, SIGUSR1 writes it to `$XDG_RUNTIME_DIR/ease-mpe-state.json`
+(`pkill -USR1 -f ease_mpe`, or `-f bin/ease-mpe`); it never ends the program.
 
 ### Control socket
 
@@ -288,6 +290,36 @@ done:
 
 An optional `"req"` is echoed in the response (`"id"` is the touch id).
 
+`--control auto` is `$XDG_RUNTIME_DIR/ease-mpe.sock` (`/run/user/UID`); the session keeper and
+`ease-mpe-session` pass it, and a second instance runs on without the socket. **Querying a
+running instance**, e.g. over SSH on the Duet, with `ease-mpe-ctl` (or `python3 -m ease_mpe.ctl`
+from the source tree; `--socket PATH` for another socket):
+
+    ease-mpe-ctl settings                      # the current settings, JSON
+    ease-mpe-ctl dump                          # the state (as --dump)
+    ease-mpe-ctl set z_curve=1.4 z_smooth=80   # change settings (saved, as from the GUI)
+    ease-mpe-ctl tap cell=3,2                  # any command, its fields as KEY=VALUE
+    echo '{"cmd": "settings"}' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/ease-mpe.sock
+
+### Saved settings
+
+The app (`ease-mpe`, `python3 -m ease_mpe`) keeps its settings in
+`$XDG_CONFIG_HOME/ease-mpe/settings.json` (default `~/.config/ease-mpe/settings.json`; the
+versioned state of `Instrument.to_dict()`): loaded at the start, then the options given on the
+command line on top for this run (only those given; e.g. `--map` replaces the saved mapping's
+fields it names). After every change (the settings bar, the debug view's mapping editor, the
+control socket's `set`) the file is written again half a second after the last change, to a
+temporary file renamed over the old one. The options of a run are saved only once something is
+changed. An unreadable or invalid file is reported and the defaults are used (it is overwritten
+at the next change).
+
+    --settings PATH       another file
+    --no-save             don't write it (it is still read): tests, scripted runs
+    --reset-settings      delete it and start from the defaults (and the options given)
+
+A host embedding the instrument (zynthian, doc/EMBEDDING.md) doesn't use the file: it keeps its
+own state through `to_dict` / `from_dict`. The tests set a temporary `XDG_CONFIG_HOME`.
+
 ## Tests
 
     python3 -m unittest discover -s tests -t .
@@ -297,7 +329,8 @@ With the library built, `tests/test_native.py` compares the MIDI of the Python a
 path byte by byte (scripted touches, a fuzz, evdev replays, the app); without it they are
 skipped. The GUI tests run offscreen (the test sets QT_QPA_PLATFORM=offscreen); the ALSA test is skipped
 without a usable sequencer; `tests/test_no_qt.py` checks that the core imports with PySide6
-blocked. The tests need no config and no writable home.
+blocked. The tests need no config and no writable home (they set a temporary
+`XDG_CONFIG_HOME`; the app's runs pass their own directories or `--no-save`).
 
 ## Tools
 
@@ -323,8 +356,19 @@ window fullscreen when niri opened it smaller:
     systemctl --user daemon-reload && systemctl --user enable --now ease-mpe
 
 Its default options are `--native-device auto --jack --rotation 90 --fullscreen` (the Duet); other
-options go after `ExecStart=…/ease-mpe-keeper` in the unit. The log is `/tmp/ease-mpe.log`
-(`EASE_MPE_LOG`). `systemctl --user stop ease-mpe` stops the keeper, not a running ease-mpe.
+options go after `ExecStart=…/ease-mpe-keeper` in the unit. It adds `--control auto`, so
+`ease-mpe-ctl settings` / `dump` show the running instance's state over SSH. The log is
+`/tmp/ease-mpe.log` (`EASE_MPE_LOG`). `systemctl --user stop ease-mpe` stops the keeper, not a
+running ease-mpe.
+
+The settings changed in the app are saved and come back at the next start ("Saved settings");
+an option in the unit wins at every start. On the Duet, Z from the contact area (the mapping
+chosen in the debug view on 2026-12-21) as a fixed part of the unit:
+
+    ExecStart=%h/.local/bin/ease-mpe-keeper --native-device auto --jack --rotation 90 --fullscreen \
+        --map "area:z:50-90:curve=1.4:out=0-127:smooth=80"
+
+Without the `--map` the editor's last mapping (saved) is used instead.
 
 `ease-mpe-touch-probe` (or `python3 -m ease_mpe.touch_probe`) measures what a touchscreen reports
 through evdev (rate, pressure, contact size, jitter); see its `--help`. Its `--csv` recording

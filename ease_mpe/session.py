@@ -291,7 +291,8 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="ease-mpe-session",
         description="Start ease-mpe in the running graphical session (Wayland, niri), detached from this shell, "
-                    "logging to a file. Arguments after -- go to ease-mpe.",
+                    "logging to a file. Arguments after -- go to ease-mpe (with --control auto unless they name "
+                    "a --control).",
         epilog="Example: ease-mpe-session --jack-connect AMYX_Modal_Synth-01:midi_in -- --native-device auto "
                "--rotation 90 --fullscreen")
     p.add_argument("--via", default="auto", choices=("auto",) + WAYS,
@@ -321,6 +322,8 @@ def main(argv=None) -> int:
         extra = extra[1:]
     if args.jack_connect:
         extra = ["--jack", *[a for port in args.jack_connect for a in ("--jack-connect", port)], *extra]
+    if not any(a == "--control" or a.startswith("--control=") for a in extra):
+        extra += ["--control", "auto"]  # the state over SSH: ease-mpe-ctl (README "Control socket")
     niri = find_niri(rundir)
     display = find_wayland(rundir) if niri is None else niri[1]
     env = session_env(rundir, display, niri[0] if niri else None)

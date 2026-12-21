@@ -4,12 +4,24 @@
 # Keep ease-mpe running in the niri session: whenever niri runs and ease-mpe doesn't, start it
 # through niri (so it gets the kiosk session's environment, realtime limits and input access) and
 # make its window fullscreen (zynthian's niri setup opens it as a half-width tile).
-# Arguments: ease-mpe's options (default: the native engine on the touchscreen, JACK out).
+# Arguments: ease-mpe's options (default: the native engine on the touchscreen, JACK out); the
+# keeper adds --control auto (the socket $XDG_RUNTIME_DIR/ease-mpe.sock: ease-mpe-ctl settings,
+# dump, set KEY=VALUE, also over SSH) unless the options name a --control.
 #   ease-mpe-keeper [ease-mpe options]       (run by the user service ease-mpe.service)
+# The settings changed in the app are saved (~/.config/ease-mpe/settings.json) and come back at
+# the next start; an option given here wins over the saved value at every start. E.g. the Duet
+# with Z from the contact area (the user's mapping of 2026-12-21; leave --map out to keep what
+# the debug view's editor saved):
+#   ExecStart=%h/.local/bin/ease-mpe-keeper --native-device auto --jack --rotation 90 --fullscreen \
+#       --map "area:z:50-90:curve=1.4:out=0-127:smooth=80"
 
 RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 LOG=${EASE_MPE_LOG:-/tmp/ease-mpe.log}
 [ $# -eq 0 ] && set -- --native-device auto --jack --rotation 90 --fullscreen
+case " $* " in
+	*" --control "* | *" --control="*) ;;
+	*) set -- "$@" --control auto ;;
+esac
 
 running() { pgrep -u "$(id -u)" -f "bin/ease-mpe( |$)" >/dev/null; }
 

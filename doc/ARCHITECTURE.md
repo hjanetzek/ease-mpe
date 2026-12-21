@@ -48,12 +48,14 @@ window drives.
 | `settings.py` | `Settings` (frozen dataclass; MIDI channels 0-based) and its checked `updated(**changes)` for CLI, socket, QML and hosts; the members of a zone; the versioned state |
 | `instrument.py` | `Instrument`: touches → notes; the expression (below); the output (swappable), settings, `apply_channel_mode`, `to_dict`/`from_dict`, listeners, the lock; `lit()`, `dump_state()` |
 | `touch.py` | `TouchEvent`, `TouchSource` (sinks), the `--touch` script parser |
-| `control.py` | `Controller` (commands), `ControlServer` (Unix socket, JSON lines), `Session` (scripted touches, `--dump`, `--control`) |
+| `control.py` | `Controller` (commands), `ControlServer` (Unix socket, JSON lines), `Session` (scripted touches, `--dump` and SIGUSR1, `--control`, `auto` = `$XDG_RUNTIME_DIR/ease-mpe.sock`) |
 | `loop.py` | `PlainLoop` (no Qt) / `QtLoop`: timers and posted calls on one thread |
 | `alsa_seq.py` | ctypes ALSA sequencer client: output ports, direct sends, connect, port lookup; `AlsaSeqOut` |
 | `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
 | `native.py` | the ctypes binding of `libeasempe` (doc/NATIVE.md): loading, `NativeEngine`, `build_table`, the transform |
-| `main.py` | the command line, the GUI and headless runs |
+| `main.py` | the command line, the GUI and headless runs; the saved settings with the options given on top |
+| `app_settings.py` | the standalone app's saved settings (`~/.config/ease-mpe/settings.json`): load, the atomic write, `AutoSave` (debounced on the settings changes); not used by hosts |
+| `ctl.py` | `ease-mpe-ctl`: one command to a running instance's control socket (`--control auto`) |
 | `screenfit.py` | the window must cover the screen while evdev plays: niri's IPC client (`NiriIpc`), `ScreenFit` (ask niri for fullscreen, else map through the window or fall back to Qt's touches) |
 | `session.py` | `ease-mpe-session`: start in the running session (niri spawn, `systemd-run --user`, setsid), the pid file, `--status` |
 | `touch_probe.py` | `ease-mpe-touch-probe`: what a touchscreen reports through evdev |

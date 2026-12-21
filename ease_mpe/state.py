@@ -13,6 +13,24 @@ DUMP_FORMAT = "ease-mpe-state"
 DUMP_VERSION = 1
 
 
+def runtime_dir() -> str:
+    """$XDG_RUNTIME_DIR, else /run/user/UID if there is one, else the temporary directory (the
+    default control socket and SIGUSR1's dump live there)."""
+    path = os.environ.get("XDG_RUNTIME_DIR")
+    if path and os.path.isdir(path):
+        return path
+    path = f"/run/user/{os.getuid()}"
+    if os.path.isdir(path) and os.access(path, os.W_OK):
+        return path
+    import tempfile
+    return tempfile.gettempdir()
+
+
+def default_dump_path() -> str:
+    """Where SIGUSR1 writes the state without --dump: $XDG_RUNTIME_DIR/ease-mpe-state.json."""
+    return os.path.join(runtime_dir(), "ease-mpe-state.json")
+
+
 def header() -> dict:
     return {"format": DUMP_FORMAT, "version": DUMP_VERSION,
             "time": datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")}

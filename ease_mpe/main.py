@@ -7,6 +7,9 @@ The run scaffolding (the ALSA client with ``--connect``, the QML engine, ``--qui
 ``--screenshot`` for offscreen runs, ``--no-gui`` on a plain loop, the session with the scripted
 touches, ``--dump`` and ``--control``) is adapted from drivenbymoss-rust
 support/controller_simulator/sim_common/app.py and midi_simulator/main.py.
+
+The settings: the saved ones (app_settings.py, README "Saved settings"), then the options given
+on the command line on top (only those given: ``explicit_options``); saved again when changed.
 """
 
 import argparse
@@ -15,7 +18,7 @@ import signal
 import sys
 import time
 
-from . import qml_import_path
+from . import app_settings, qml_import_path
 from .control import Controller, Session
 from .expression import MapError, parse_map
 from .instrument import Instrument
@@ -87,6 +90,21 @@ def channels_arg(text: str) -> tuple[int, ...]:
 
 
 def parse_args(argv=None):
+    """The options; ``args.explicit``: the destinations given on the command line."""
+    args = build_parser().parse_args(argv)
+    args.explicit = explicit_options(argv)
+    return args
+
+
+def explicit_options(argv=None) -> set[str]:
+    """The destinations of the options given in argv (not left at their defaults)."""
+    p = build_parser()
+    for action in p._actions:
+        action.default = argparse.SUPPRESS
+    return set(vars(p.parse_args(argv)))
+
+
+def build_parser() -> argparse.ArgumentParser:
     d = Settings()
     p = argparse.ArgumentParser(
         prog="ease-mpe", description="A touchscreen MPE instrument: an isomorphic keygrid, drum pads or a handpan "
@@ -242,11 +260,40 @@ def parse_args(argv=None):
     r.add_argument("--dump", default=None, metavar="PATH",
                    help="write the state as JSON to PATH at the end and on SIGUSR1 (README \"State dump\")")
     r.add_argument("--control", default=None, metavar="SOCKET",
-                   help="listen for commands (JSON lines) on this Unix socket (README \"Control socket\")")
-    return p.parse_args(argv)
+                   help="listen for commands (JSON lines) on this Unix socket, or auto: "
+                        "$XDG_RUNTIME_DIR/ease-mpe.sock, ease-mpe-ctl's default (README \"Control socket\")")
+    st = p.add_argument_group("saved settings (README \"Saved settings\")")
+    st.add_argument("--settings", dest="settings_file", default=None, metavar="PATH",
+                    help="the settings file (default $XDG_CONFIG_HOME/ease-mpe/settings.json): loaded at the start, "
+                         "the options given here on top for this run; saved after every change")
+    st.add_argument("--no-save", action="store_true",
+                    help="don't write the settings file (tests, scripted runs); it is still read")
+    st.add_argument("--reset-settings", action="store_true",
+                    help="delete the settings file and start from the defaults (and the options given)")
+    return p
 
 
-def settings_from_args(args) -> Settings:
+def settings_from_args(args, base: Settings | None = None) -> Settings:
+    """The settings of the options: all of them on the defaults (``base`` None), or only those
+    given on the command line (``args.explicit``) on top of ``base`` (the saved settings)."""
+    values = setting_values(args)
+    if base is None:
+        return Settings().updated(**values)
+    explicit = getattr(args, "explicit", set())
+    given = {key for key in SETTING_ARGS if key in explicit}
+    for dest, keys in (("hide_outside", ("show_outside",)), ("no_snap", ("snap",)),
+                       ("handpan_show_hit", ("handpan_show_hit",)), ("handpan_fill", ("handpan_fill",)),
+                       ("no_config", ("send_config",)), ("zone", ("master",)), ("master", ("master",)),
+                       ("member_channels", ("member_channels",)), ("exclude_channels", ("exclude_channels",)),
+                       ("channel", ("channel",))):
+        if dest in explicit:
+            given.update(keys)
+    if "map" in explicit:
+        given.update(k for spec in args.map for k in parse_map(spec))
+    return base.updated(**{k: v for k, v in values.items() if k in given})
+
+
+def setting_values(args) -> dict:
     values = {key: getattr(args, key) for key in SETTING_ARGS}
     values["show_outside"] = not args.hide_outside
     values["snap"] = not args.no_snap
@@ -266,7 +313,7 @@ def settings_from_args(args) -> Settings:
             values.update(parse_map(spec))
         except MapError as ex:
             raise SettingsError(str(ex)) from None
-    return Settings().updated(**values)
+    return values
 
 
 def open_alsa(args, log):
@@ -295,10 +342,35 @@ def open_alsa(args, log):
     return seq, port
 
 
+def load_settings(args) -> Settings:
+    """The saved settings (unless --reset-settings) with the options given on top
+    (SettingsError)."""
+    path = args.settings_file or app_settings.default_path()
+    args.settings_file = path
+
+    def warn(text: str) -> None:
+        print(f"ease-mpe: {text}", file=sys.stderr)
+    if args.reset_settings:
+        if app_settings.remove(path):
+            warn(f"settings: {path} deleted, starting from the defaults")
+        saved = None
+    else:
+        saved = app_settings.load(path, warn)
+    if saved is None:
+        return settings_from_args(args)
+    try:
+        return settings_from_args(args, saved)
+    except SettingsError as ex:
+        raise SettingsError(f"{ex} (with the saved settings {path}; --reset-settings starts from the "
+                            f"defaults)") from None
+
+
 def main(argv=None) -> int:
+    # Until the session takes it (Session.start): SIGUSR1 must not end the program
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     args = parse_args(argv)
     try:
-        settings = settings_from_args(args)
+        settings = load_settings(args)
     except SettingsError as ex:
         print(f"ease-mpe: {ex}", file=sys.stderr)
         return 2
@@ -375,6 +447,7 @@ def main(argv=None) -> int:
         log = bridge.log
 
     controller = Controller(instrument, loop, log=log, quit=loop.quit)
+    autosave = None if args.no_save else app_settings.AutoSave(instrument, loop, args.settings_file, log)
     session = Session(controller, args)
     try:
         session.check()
@@ -412,6 +485,8 @@ def main(argv=None) -> int:
     instrument.start()
 
     def cleanup() -> None:
+        if autosave is not None:
+            autosave.close()
         instrument.stop()
         if engine is not None:
             instrument.detach_native()
