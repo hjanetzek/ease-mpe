@@ -27,8 +27,9 @@ from .touch import DOWN, MOVE, UP, TouchEvent
 
 WINDOW_S = 5.0
 SETTLE_MS = 300
-"""The "settled" readout: the value this long after the strike (the Duet's MT_PRESSURE settles
-within about 0.3 s of landing, then freezes; doc/research/TOUCH_MPE_RESEARCH.md)."""
+"""The "settled" readout: the value this long after the strike (the Duet's MT_PRESSURE rises
+over about 0.3 s after landing, then follows the finger, smoother than the area;
+doc/research/TOUCH_MPE_RESEARCH.md, the 2026-12-21 note)."""
 HIST_BINS = 24
 PALETTE = ("#f2c14e", "#4ec2f2", "#f28c4e", "#7ee081", "#d38cf2", "#f25e7a", "#4ef2c3", "#c8d14e", "#8c9cf2",
            "#f2a3d0")

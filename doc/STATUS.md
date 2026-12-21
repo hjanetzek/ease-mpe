@@ -101,6 +101,6 @@
   finger rests, for narrow vibrato without a band); slide-in of a touch that lands outside the
   grid; a split (two zones).
 - **Test devices:**
-  - Lenovo Chromebook Duet (Goodix, 10.1" 1200×1920, X/Y fine at about 100 Hz; pressure freezes
-    after landing; position held for about 0.7 s after touch-down);
+  - Lenovo Chromebook Duet (Goodix, 10.1" 1200×1920, X/Y fine at about 100 Hz; pressure and contact
+    area continuous (pressure smoother and lagging, area direct; area as Z works); position held for about 0.7 s after touch-down);
   - ThinkPad X1 Yoga 2019/20 (Wacom, fingers X/Y only).

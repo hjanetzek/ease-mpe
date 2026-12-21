@@ -91,7 +91,7 @@ Measured with `tools/touch_probe.py` (stdlib evdev probe: per-touch rate, value 
   - about 99 Hz (10 ms) for 1 to 10 fingers;
   - the smallest position step is 2 units (0.04 mm), and vibrato wobble of 2–6 mm comes through cleanly;
   - **touch-down lock:** the position stays frozen for about 0.7 s after landing until the finger clearly moves; for a still finger, frames drop to about 18/s;
-  - **MT_PRESSURE is not continuous force:** it settles within about 0.3 s of landing, then freezes and does not follow harder pressing (it stayed at 51 through a 9 s glide). It might serve as velocity, but not as aftertouch;
+  - **MT_PRESSURE is not continuous force:** it settles within about 0.3 s of landing, then freezes and does not follow harder pressing (it stayed at 51 through a 9 s glide). It might serve as velocity, but not as aftertouch; **corrected 2026-12-21, see the note below: it does vary continuously;**
   - TOUCH_MAJOR/MINOR come in 2 mm steps and barely react to pressing;
   - the USI stylus has 4096 pressure levels and tilt (not measured); the keyboard touchpad ("Hammer") reports pressure 0–511 (not measured).
 - **ThinkPad X1 Yoga 2019/20** (Wacom pen and multitouch sensor): from the kernel capabilities, the fingers report **position only** (no pressure, no contact size). The pen has 4096 levels (spec, not measured).
@@ -102,3 +102,19 @@ Measured with `tools/touch_probe.py` (stdlib evdev probe: per-touch rate, value 
 - Z/pressure stays optional, for panels that report real force (or the pen) later.
 
 The evdev layer should still read pressure and contact size where present, so that better touchscreens work without changes.
+
+## Note (2026-12-21): Duet pressure does not freeze
+
+Played live on the Duet with the touch debug view (the native evdev reader, several fingers
+pressing and rolling over a few seconds each), **MT_PRESSURE varied continuously** (45–97 within
+one 5 s window), it did not freeze. It is smoother than the contact area and lags behind it:
+it looks like a low-passed function of the area, which the controller derives it from. The
+contact area (touch major × minor, 24–120 in the same window; touch major 6–12) reacts at once
+and gives solid information about how much of the finger touches, a useful control dimension
+of its own. The earlier probe sessions (the addendum above: "stayed at 51 through a 9 s glide")
+most likely captured only the landing phase, or a finger held with constant contact.
+
+Consequence: Z from the contact area (`--map "area:z:50-90:curve=1.4:out=0-127:smooth=80"`, the
+values the user chose) or from the pressure both work on the Duet; the area responds faster,
+the pressure needs no smoothing of its own. The X/Y-first decision stays (other panels, e.g. the
+X1 Yoga's, report no contact values), the mapping remains optional.

@@ -187,10 +187,14 @@ TARGET: `velocity`, `z` (channel pressure; also `pressure`), `timbre` (`cc74`) o
 gets the fixed velocity and no Z (on the keygrid Y's CC74 stays).
 
 **Per device:** the Duet's Goodix panel (doc/research/TOUCH_MPE_RESEARCH.md) reports
-MT_PRESSURE 0..127 that **settles within about 0.3 s of landing and then freezes**: the strike's
-first frame says little (the "strike" readout), the value 300 ms later is the finger's. As Z it
-gives a ramp at the landing, then a constant; as velocity, the first frame's value. Its touch
-major / minor come in 2 mm steps. The X1 Yoga's Wacom fingers report the position only. Record
+MT_PRESSURE 0..127 that rises over about 0.3 s after landing (the strike's first frame says
+little, the "strike" readout; the value 300 ms later is the finger's) and then **follows the
+finger continuously**, smoother and lagging behind the contact area (apparently derived from it). The
+contact area (touch major × minor, values about 24..120) reacts at once and gives a solid,
+direct measure of how much of the finger touches. Played live (2026-12-21) the user chose area
+as Z: `--map "area:z:50-90:curve=1.4:out=0-127:smooth=80"`. (An earlier note here said the
+pressure freezes after landing; the probe sessions behind it most likely caught only the landing phase.)
+Its touch major / minor come in 2 mm steps. The X1 Yoga's Wacom fingers report the position only. Record
 a panel with `ease-mpe-touch-probe --csv` (sessions `press`, `flat`, `tap`) and replay it here
 to see what is usable.
 

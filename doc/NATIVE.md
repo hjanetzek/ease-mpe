@@ -303,9 +303,11 @@ The touch state's `z` is the value (-1 none), `pressure` / `timbre` carry it whe
 parity tests cover every source and target, smoothing, strike only, channel mode, the keygrid and
 the pads, injected touches with times and evdev replays with pressure and size ramps.
 
-**Per device:** on the Duet MT_PRESSURE settles only about 0.3 s after landing and then freezes
-(research addendum): the first frame's value (the velocity) says little there, Z gives a ramp
-at the landing, then a constant. The touch debug view shows the strike's and the settled value
+**Per device:** on the Duet MT_PRESSURE rises over about 0.3 s after landing and then follows
+the finger continuously, smoother and lagging behind the contact area (research addendum, the
+2026-12-21 note; an earlier note said it freezes): the first frame's value (the velocity) says
+little there. The area (major × minor) reacts at once and works well as Z
+(`area:z:50-90:curve=1.4:smooth=80` on the Duet). The touch debug view shows the strike's and the settled value
 per finger (README "Touch debug and expression mapping"). A strike velocity from the settled
 value would delay the Note On by that much; it is not done (the mapping stays generic).
 
@@ -590,7 +592,8 @@ def hide(self, chain):
 - The keygrid and the pads (drums, handpan); faders and other elements (phase 2) will extend
   the table.
 - The velocity and Z from the contact values are optional (`--map`); they help only where the
-  panel reports a usable signal (the Duet's pressure freezes after landing). A change of the
+  panel reports a usable signal (on the Duet the contact area as Z; its pressure is smoothed and
+lags behind the area). A change of the
   mapping is a table swap like any other: the held notes end.
 - A table swap releases every held note. Keeping the voices whose cells still map to the same
   note and channel (e.g. a colour or Y-mode change) is a possible later improvement.
