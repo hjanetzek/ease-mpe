@@ -1,6 +1,20 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-21):**
+- **Touch debug view and expression mapping** (branch `touch-debug`): key D / "Debug" /
+  `--touch-debug [overlay|panel]`: the raw contact values per finger over the last seconds
+  (pressure, touch major / minor, area, widths, orientation, position; the pads' distances, the
+  cell position; Z, velocity, CC74, ...), statistics and a histogram, the strike's and the 300 ms
+  value, the mapping's input range as draggable lines, a mapping editor; `--touch-debug-replay`
+  plays an `ease-mpe-touch-probe --csv` recording. The mapping (`expression.py`, `--map
+  SOURCE:TARGET[:MIN-MAX][:curve=][:out=][:smooth=][:strike]`): the velocity's curve and output
+  range, the sources minor and area, and Z (continuous) to channel pressure, CC74 or a CC, with a
+  low-pass; in Python and C, byte parity tested; state version 4 (defaults off). libeasempe still
+  ABI 2: the expression in the table's reserved space, `easempe_touch_ex`, the sample ring
+  (`easempe_set_sampling`, `easempe_read_samples`). Checked: C tests (also ASan/UBSan), all
+  Python tests, parity of the mappings (fuzz, evdev replays with ramps, the app with the view
+  shown), offscreen screenshots at 1280×800 (keygrid and handpan overlay, the panel). **Not yet
+  on a touchscreen** (the Duet's real pressure, the X1 Yoga; the frame rate on the Duet's Mali).
 - **Handpan hit areas** (branch `handpan-hit`, after playing 0.4.0 on the Duet: edge hits got
   lost): active areas larger than the drawn fields (`--handpan-hit-scale 1.35`,
   `--drum-hit-scale 1.25`), overlaps to the nearest field in its radii, the shoulder, then the

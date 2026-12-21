@@ -20,6 +20,8 @@ MidiOut             output.py: the host's output (raw bytes or semantic methods)
                     (examples/), RecordingOut in the tests, --midi-out-file
 feedback:           Instrument.lit() / touch_info() → EaseBridge (qt_bridge.py) → KeyGrid, KeyCell,
                     TouchMarker (QML)
+debug:              Instrument.read_samples() (the native engine's sample ring or the Python
+                    path's) → touchdebug.TouchDebug → qt_debug.DebugBridge → TouchDebug.qml
 ```
 
 **The native path** (doc/NATIVE.md): with `Instrument.attach_native(engine)` the touches, the
@@ -37,6 +39,7 @@ window drives.
 | Module | What |
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
+| `expression.py` | the expression mapping of the contact values: the source's raw value (pressure, touch major / minor, area), the input range, Z's low-pass, the curve, the output range; the velocity, `ZFollower`; `--map` specs (`parse_map`, `describe_map`) |
 | `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the expression (distance, angle, CC74, velocity, bend) |
 | `mapper.py` | `Keygrid`: cells with physical and musical coordinates, notes, roles, shown/hidden out-of-scale cells; `hit(x, y)` → cell and position in the cell (fx from the left, fy from the bottom) |
 | `voices.py` | `VoiceAllocator`: over a given list of member channels; free channels by least recent release (never used first, in order); steals the oldest note |
@@ -54,10 +57,12 @@ window drives.
 | `screenfit.py` | the window must cover the screen while evdev plays: niri's IPC client (`NiriIpc`), `ScreenFit` (ask niri for fullscreen, else map through the window or fall back to Qt's touches) |
 | `session.py` | `ease-mpe-session`: start in the running session (niri spawn, `systemd-run --user`, setsid), the pid file, `--status` |
 | `touch_probe.py` | `ease-mpe-touch-probe`: what a touchscreen reports through evdev |
+| `touchdebug.py` | the touch debug view's model (Qt-free): the history per finger (a column per value), statistics and histogram, the strike's and the settled value, the replay of a probe CSV through a silent copy of the instrument |
+| `qt_debug.py` | `DebugBridge` (the bridge's `debug`), `TracePlot` (a QQuickPaintedItem: the plots), `register_types()` (QML `EaseMpeDebug`) |
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
 | `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
 | `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `tests/` |
-| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), EaseTheme; TopBar, StatusBar, MidiMonitor (the standalone chrome) |
+| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
 `qt_bridge.py`, StatusBar and MidiMonitor are adapted from drivenbymoss-rust
@@ -97,8 +102,44 @@ when the finger leaves the row). X never changes the row: a glide stays in its r
 The bend range is the mode's: ±`bend_range` (48) on MPE members, ±`channel_bend_range` (2) in
 channel mode, where a glide further than that is clamped.
 
-**Velocity** is fixed (`Instrument.velocity_curve` is the hook); channel pressure is 0 before the
-Note On and never sent otherwise (phase 4 brings Z where a panel has it).
+**Velocity** is fixed (`Instrument.velocity_curve` is the hook), unless mapped from the landing's
+contact value; channel pressure is 0 before the Note On unless Z goes there (below).
+
+## Expression mapping (expression.py)
+
+Where a panel reports contact values (evdev: ABS_MT_PRESSURE, TOUCH_MAJOR / MINOR; Qt on X11 and
+eglfs), two mappings play them, both off by default (README "Touch debug and expression
+mapping", NATIVE.md "Expression mapping"):
+
+- **velocity** (`velocity_source`, `velocity_in_min/max`, `velocity_curve`,
+  `velocity_out_min/max`): the touch-down event's value;
+- **Z** (`z_source`, `z_in_min/max`, `z_curve`, `z_out_min/max`, `z_smooth`, `z_continuous`,
+  `z_target`, `z_cc`): the touch-down event's value with the initial expression, then (if
+  continuous) every move's, through a one-pole low-pass on the events' times, to channel pressure,
+  CC74 (instead of Y / the pad distance) or a CC (the extra expression value the pads' angle CC
+  uses; one of the two).
+
+The chain: the source's raw value (unknown: no value; the area is major × minor, or major²) →
+the input range, clamped → (Z) the low-pass → `level ** curve` → the output range, rounded ties
+to even. The same formulas in the same order in C (`model.c`, `z_follow` / `z_apply`), byte
+parity tested. Events carry their time (`TouchEvent.time`, CLOCK_MONOTONIC µs: the evdev stamp,
+a replay's, or now), so the smoothing is the same in both paths and in a replay.
+
+## The touch debug view
+
+A debug view for tuning the mapping (README): `Instrument.set_sampling(True)` records every touch
+event as a sample (the raw values, the position, and the model's touch after it: the outputs,
+the pads' distances, Z's level). With the native engine attached that is its lock-free sample
+ring (NATIVE.md "Touch samples": every evdev frame, also the touches it ignores); else the Python
+path keeps a deque. `touchdebug.TouchDebug` reads them at the frame rate into a history per finger
+(a column per value, computed when the sample comes), prunes it to the window, and gives the
+plots' ranges (the device's axes, else the data's, always holding a mapping's input range), the
+statistics and the readouts; `ProbeReplay` plays a probe CSV through a silent `Instrument` with
+the live settings. `qt_debug.TracePlot` draws a value per finger as a polygon in data
+coordinates, extended and cut incrementally, mapped by a painter transform (a frame costs the
+drawing, not the points), at about 30 fps while something changes. `TouchDebug.qml` lays out the
+plots, the range handles (a drag applies the input range when let go) and the mapping editor,
+as an overlay over the surface or as a panel.
 
 ## Pads (drums, handpan)
 
@@ -148,7 +189,8 @@ each finger a `pointId` that stays for the touch, and x/y on every update, from 
 touch events alike; `mouseEnabled` makes the mouse one more touch point. Qt's
 PointHandler/TapHandler are per point and need one handler per finger, which suits single items
 (buttons), not a surface with ten fingers. Qt drops pressure on Wayland anyway (research), so
-nothing is lost.
+nothing is lost; where Qt has real contact values (X11, eglfs: the bridge's `qtContact`), the
+surfaces pass each point's pressure and ellipse through `touchContact` before its touch.
 
 The positions go to the bridge's `touchDown/touchMove/touchUp` normalised to the grid, and from
 there through a `TouchSource` into `Instrument.touch`, the same entry the scripted touches use.

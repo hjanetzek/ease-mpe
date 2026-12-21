@@ -13,6 +13,7 @@ engine thread (SCHED_FIFO if allowed) ◀── command queue ◀─────
    ├─▶ byte sink (callback, with the event's time)
    ├─▶ monitor ring ─────────────────────────────────────────▶ the MIDI monitor (poll)
    ├─▶ seqlock state (touches, seq) ─────────────────────────▶ the UI at its frame rate (poll)
+   ├─▶ sample ring (raw values per event, while sampling) ───▶ the touch debug view (poll)
    └─▶ SPSC ring ─▶ JACK process callback ─▶ "ease-mpe:mpe_out", frame-stamped
 ```
 
@@ -71,6 +72,16 @@ no reach (`hit_max` off), the edge's expression at the drawn edge (no margin; a 
 expression distance is now its max norm, the same on the axes). Only where drawn pads overlapped does the
 first build differ: it took the first pad in table order, now the nearest field wins and the
 background comes last.
+
+Still ABI 2, in reserved space and new functions (2026-12-21; the sizes unchanged, checked by
+`_Static_assert` in `model.c` and by `native.py`): the expression mapping and the touch samples.
+`easempe_table.expression` (a pointer to `easempe_expression`: the velocity's and Z's
+`easempe_mapping`; NULL, as in a table of the earlier builds, keeps `settings.velocity_source`),
+`easempe_touch_state.z`, `easempe_device_info.has_width_major` / `has_width_minor` /
+`has_orientation` / `orientation_min` / `orientation_max`; the functions `easempe_touch_ex`
+(`easempe_touch_input`: the minor axis and the event's time), `easempe_set_sampling`,
+`easempe_read_samples` (`easempe_sample`), `easempe_samples_dropped`. `easempe_sizeof` knows
+"mapping", "expression", "touch_input" and "sample".
 
 ### Loading from Python
 
@@ -151,6 +162,8 @@ from its ctypes structs. The ABI version is 2 (`EASEMPE_ABI_VERSION`, soname
   it at its frame rate and copies the state only when it moved.
 - **The MIDI monitor** is another SPSC ring (1024 messages, one reader thread). When it is full,
   the monitor misses messages; the MIDI itself is not affected.
+- **The touch samples** (the debug view, below) are a third SPSC ring, written only while
+  sampling is on; a full ring drops the new samples (counted), never waits.
 - The byte sink runs on the engine thread (or the `sync` caller's): keep it short. A Python sink
   through ctypes takes the GIL there, which is fine for tests and for a host's fallback, but not
   the realtime path; that is the JACK port.
@@ -255,20 +268,71 @@ covering the pan; the hit scale and reach per surface) in surface units, x `0..a
 The angle CC goes out with the expression (after bend, CC74 and pressure, before the Note On;
 repeats left out; no rest value). In channel mode it is channel-wide like the others.
 
-### Velocity from pressure or contact size (optional)
+### Expression mapping: velocity and Z (optional)
 
-Off by default (`velocity_source` fixed: every Note On has `velocity`). Where the device
-reports `ABS_MT_PRESSURE` or `ABS_MT_TOUCH_MAJOR` (`easempe_device_info.has_pressure`,
-`has_major`; also in `native.list_devices()`), the setting `velocity_source` "pressure" or
-"size" (C: `EASEMPE_VELOCITY_PRESSURE` / `_SIZE`) takes the touch's value **at its first
-frame** and maps it linearly from `[velocity_in_min, velocity_in_max]` to 1..127, clamped:
-`1 + round(clamp((raw - min) / (max - min), 0, 1) * 126)`. A touch without that value gets the
-fixed velocity. Later frames don't change the velocity (the raw values stay in the state).
+Off by default (the velocity fixed, no Z). `easempe_table.expression` points to an
+`easempe_expression` (Python fills it from the settings, `ease_mpe/expression.py` has the same
+formulas in the same order): two `easempe_mapping`s, `velocity` and `z`, each
 
-The Python path does the same with `TouchEvent.pressure` / `size` (raw device units), so the
-parity holds; the parity tests cover both sources (injected touches and evdev replays). On the
-Duet the pressure settles only about 0.3 s after landing (research addendum), so the first
-frame's value says little there; it is meant for panels with a real force or size signal.
+1. a **source**: `EASEMPE_SOURCE_PRESSURE` (ABS_MT_PRESSURE), `_MAJOR` (ABS_MT_TOUCH_MAJOR),
+   `_MINOR`, `_AREA` (major × minor; major × major without a minor) or `_NONE` (off); the raw
+   value of the event (the slot's current values from the device; `easempe_touch_ex`'s
+   `pressure` / `major` / `minor`); -1 is unknown: no value;
+2. the **input range**: `level = clamp((raw - in_min) / (in_max - in_min), 0, 1)`;
+3. Z only, the **smoothing**: `level += (1 - exp(-dt / smooth_ms)) * (new - level)` with `dt` the
+   time since Z's last value (the events' timestamps: the kernel's, or `easempe_touch_input.time_us`);
+   `smooth_ms` 0: the new level as it is; no time passed: unchanged;
+4. the **curve** and the **output range**: `out_min + round(level^curve * (out_max - out_min))`
+   (ties to even, as Python); `out_max < out_min` inverts.
+
+The **velocity** is the touch-down event's (no value: `settings.velocity`; on pads with
+`EASEMPE_PAD_VELOCITY_DISTANCE` the distance's). Curve 1 and the output 1..127 give exactly the
+first mapping's `1 + round(f * 126)`, so `settings.velocity_source` (a table without an
+expression) and the expression agree. **Z** follows the touch-down event (before the Note On,
+with the initial expression) and, if `z_continuous`, every move of the touch (with the evdev
+reader every frame in which the slot changed, also only its pressure or size); while the source
+has no value Z keeps its last one (none yet: nothing). Its value goes to `z_target`:
+
+- `EASEMPE_Z_PRESSURE`: the touch's channel pressure (the Note On's initial pressure, then the
+  updates; repeats left out, as all expression values);
+- `EASEMPE_Z_TIMBRE`: CC74 instead of Y's or the pad distance's;
+- `EASEMPE_Z_CC`: `z_cc`, sent as the extra expression value (after bend, CC74, pressure; no rest
+  value), the slot the pads' angle CC uses: a table with both is refused.
+
+The touch state's `z` is the value (-1 none), `pressure` / `timbre` carry it where it went. The
+parity tests cover every source and target, smoothing, strike only, channel mode, the keygrid and
+the pads, injected touches with times and evdev replays with pressure and size ramps.
+
+**Per device:** on the Duet MT_PRESSURE settles only about 0.3 s after landing and then freezes
+(research addendum): the first frame's value (the velocity) says little there, Z gives a ramp
+at the landing, then a constant. The touch debug view shows the strike's and the settled value
+per finger (README "Touch debug and expression mapping"). A strike velocity from the settled
+value would delay the Note On by that much; it is not done (the mapping stays generic).
+
+## Touch samples (the debug view)
+
+```c
+easempe_set_sampling(e, 1);                       /* off by default: costs nothing then */
+easempe_sample buf[256];
+size_t n = easempe_read_samples(e, buf, 256);     /* one reader thread, at the UI's frame rate */
+uint64_t lost = easempe_samples_dropped(e);       /* the ring was full */
+```
+
+While sampling is on, the engine records **every touch event** it sees into a lock-free SPSC
+ring of `EASEMPE_SAMPLE_RING` (2048) samples: from the device every DOWN / MOVE / UP of a slot
+(also those it ignores: while disabled, the device input off, fingers down before enabling;
+`EASEMPE_SAMPLE_PLAYING` is clear then), and every `easempe_touch` / `easempe_touch_ex`. A sample
+(`easempe_sample`) holds the time (the kernel's stamp, or the touch's), kind, id, the slot and the
+raw position (`EASEMPE_SAMPLE_DEVICE`), the raw contact values with a flag each
+(`EASEMPE_SAMPLE_PRESSURE`, `_MAJOR`, `_MINOR`, `_WIDTH_MAJOR`, `_WIDTH_MINOR`,
+`_ORIENTATION`), the grid position (`EASEMPE_SAMPLE_POSITION`), and when the model holds the
+touch after the event (`EASEMPE_SAMPLE_PLAYING`) its pad / cell, channel, note, velocity, bend,
+CC74, channel pressure, Z and its smoothed level, the extra CC's value and the pads' distances.
+The engine thread writes without waiting (a full ring drops and counts the new sample); turning
+sampling off leaves the ring as it is. Python: `NativeEngine.set_sampling(on)`,
+`read_samples()` (dicts, `None` where a flag is clear), `samples_dropped`;
+`Instrument.set_sampling` / `read_samples` use them while attached (the Python path keeps its
+own deque of the same dicts).
 
 ## The coordinate transform
 
@@ -388,7 +452,9 @@ bytes in every case (the parity tests check it).
   `SYN_REPORT` ends a frame: first the lifts (in slot order), then the landings and moves. A
   tracking id replaced within one frame is a lift and a landing. `ABS_MT_PRESSURE` and
   `ABS_MT_TOUCH_MAJOR/MINOR` are kept per touch (`raw_pressure`, `raw_major`, `raw_minor` in the
-  state, -1 where the device has none); X/Y drive the sound for now.
+  state, -1 where the device has none) and feed the expression mapping; `ABS_MT_WIDTH_MAJOR/MINOR`
+  and `ABS_MT_ORIENTATION` are read for the touch samples only. A frame in which only these
+  change is a move.
 - `SYN_DROPPED` (the kernel's buffer overflowed): the events up to the next `SYN_REPORT` are
   dropped, then the slots are read back from the device (`EVIOCGMTSLOTS`) and the differences
   reported (raw ioctls; libevdev isn't needed for this). In a replay there is no device to read
@@ -415,7 +481,8 @@ bytes in every case (the parity tests check it).
 rt_priority=60)` wraps an engine: `start`, `stop`, `close`, `set_table(grid, settings)`,
 `set_transform(rotation=, flip_x=, flip_y=, matrix=, screen=(w, h), grid_rect=(x, y, w, h))`,
 `enable`, `send_config`, `release_all`, `reset`, `touch(kind, id, x, y, pressure=None,
-size=None)`, `sync`, `seq`,
+size=None, minor=None, time_us=None)` (`easempe_touch_ex`), `set_sampling(on)`, `read_samples()`,
+`samples_dropped`, `sync`, `seq`,
 `state()`, `read_monitor()`, `stats()`, `device_info()`, `connect(port)`; for the replay
 `set_device_info(native.device_info(...))` and `feed_events([(sec, usec, type, code, value),
 ...])`; `set_device_input(on)` (the Qt touch fallback); `native.map_point(transform, info, x, y)` is the C transform; `native.list_devices()`,
@@ -490,7 +557,9 @@ def hide(self, chain):
 
 - `native/tests/test_unit.c` (`meson test`, no framework): the ring (also two threads), voice
   allocation, the encoders and rounding, the in-tune mapping and the period rule, the release
-  and reset bytes, the transform, the JACK placement, the capability match, and an evdev replay
+  and reset bytes, the transform, the JACK placement, the capability match, the expression
+  mapping (sources, levels, curves, Z's smoothing, strike only, CC74, a CC, bad expressions), the
+  sample ring (device frames while disabled, injected touches with their time, a full ring), and an evdev replay
   through the engine with the Duet's characteristics (10 slots, 7200 × 11520 at 53 units/mm,
   pressure 0..127): disabled and pre-enable touches ignored, two fingers in one frame, a glide,
   `SYN_DROPPED`, a tracking id replaced, enable/disable, a table swap, the threaded engine.
@@ -505,9 +574,13 @@ def hide(self, chain):
   aspect and settings changes; the app headless and offscreen), scripted touches,
   stealing, channel mode, settings changes, 21 setting variants (in-key, 17-TET,
   Bohlen-Pierce, hidden cells, small grids, notes beyond 127, master none, upper zone, channel
-  none, ...) and a seeded fuzz of thousands of touches; the evdev replay against the Python model
-  in portrait, landscape with a bar, flipped and calibrated; the standalone app headless and
-  offscreen with and without `--native` (identical MIDI and dump).
+  none, ...) and a seeded fuzz of thousands of touches; the expression mapping (13 variants:
+  every source and Z target, curves, inverted ranges, smoothing over the events' times, strike
+  only, channel mode, keygrid and pads; contact values changing alone, unknown, equal times); the
+  evdev replay against the Python model in portrait, landscape with a bar, flipped and
+  calibrated, and with pressure / size / minor ramps (frames of only them, width and
+  orientation) into Z; the sample ring; the standalone app headless and offscreen with and
+  without `--native` (identical MIDI and dump; also with the debug view shown and a Z mapping).
 
 ## Limits and open points
 
@@ -516,8 +589,9 @@ def hide(self, chain):
   priority (started from SSH there was none, see "Starting it from SSH").
 - The keygrid and the pads (drums, handpan); faders and other elements (phase 2) will extend
   the table.
-- Velocity from pressure or size is optional and only at the landing; aftertouch (Z during the
-  touch) is read and kept but not played.
+- The velocity and Z from the contact values are optional (`--map`); they help only where the
+  panel reports a usable signal (the Duet's pressure freezes after landing). A change of the
+  mapping is a table swap like any other: the held notes end.
 - A table swap releases every held note. Keeping the voices whose cells still map to the same
   note and channel (e.g. a colour or Y-mode change) is a possible later improvement.
 - Protocol A (no slots) and single-touch devices aren't supported by the reader.

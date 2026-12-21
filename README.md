@@ -71,9 +71,10 @@ line from its touch-down point, a bar for the bend and the bend and CC74 values.
   per cell height, `--y-drag-range`); `--y-mode absolute`: the position in the cell, 0 at the
   bottom, 127 at the top.
 - Velocity is fixed (`--velocity`); with the evdev reader it can come from the landing's pressure
-  or contact size where the panel reports one (`--velocity-source pressure|size`,
-  `--velocity-in-min/max`; doc/NATIVE.md). There is no aftertouch yet (most touch panels have no
-  usable pressure, see the research).
+  or contact size where the panel reports one, and a contact value can be played as Z (channel
+  pressure, CC74 or a CC) while the finger is down: `--map`, below ("Touch debug and expression
+  mapping"). Both are off by default (most touch panels have no usable pressure, see the
+  research).
 
 ### Drums and handpan
 
@@ -131,9 +132,67 @@ fx/fy inside the pad's box.
 The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,
 out-of-scale cells shown or hidden, snap. On narrow windows its controls wrap into more rows; on
-small ones (480×320) it lies over the grid while open. Key **S** (or the gear) folds it, **F2** shows the MIDI monitor,
+small ones (480×320) it lies over the grid while open. Key **S** (or the gear) folds it, **D** shows the touch debug view, **F2** shows the MIDI monitor,
 **F11** toggles fullscreen, **Ctrl+M** sends the MPE configuration again. The mouse plays as one
 finger.
+
+## Touch debug and expression mapping
+
+**The debug view** (key **D**, "Debug" in the settings bar, `--touch-debug [overlay|panel]`)
+shows what the touchscreen reports per finger over the last seconds (3..20, default 5), one
+colour per finger, as scrolling plots: by default the pressure (ABS_MT_PRESSURE), the touch major
+and the contact area (major × minor) and Z; "Values" adds the touch minor, width major / minor,
+orientation, the position, the pads' distance d and expression e, the position in the keygrid's
+cell, Z's level and the outputs (velocity, CC74, channel pressure, pitch bend). Beside each plot:
+every finger's current value, the mapped output where a mapping reads it ("51 → Z 104"), for the
+raw values the strike's value and the value 300 ms later ("strike 18, 300 ms 51"), and over the
+window min, max, 5th / 50th / 95th percentile, with a histogram at the plot's right edge.
+
+- **Overlay** (default): semi-transparent over the lower half of the playing surface, which stays
+  playable. With the evdev reader (`--native-device`) a touch on the overlay's own controls
+  reaches the surface as well (evdev sees every touch); edit in the panel to avoid that.
+- **Panel** ("Panel"): covers the window, the plots and the mapping editor side by side; the
+  surface doesn't play meanwhile.
+- Where it comes from: the native engine records every evdev frame into a lock-free ring (also
+  the touches it ignores, e.g. while the window isn't active; doc/NATIVE.md "Touch samples");
+  without it the Python path records its touches. Qt's touch points carry no contact values on
+  Wayland (only the position); on X11 and eglfs Qt's pressure (0..1, as 0..127) and ellipse (in
+  pixels) are used.
+- **Replay** a recording of `ease-mpe-touch-probe --csv out.csv` (`--touch-debug-replay out.csv`,
+  or the path field and "Replay"): its frames play through a silent copy of the instrument with
+  the current settings, so ranges and curves can be tuned offline; the positions are normalised
+  over the recording's extent.
+
+**The mapping** turns a contact value into an expression: the **velocity** at the strike, and
+**Z**, continuous, to channel pressure (MPE's Z), CC74 (instead of Y / the pad distance) or
+another CC. Each: a **source** (`pressure`, `size` = touch major, `minor`, `area` = major × minor,
+or major² without a minor), an **input range** (the raw values for the output's ends; clamped),
+a **curve** (`level ** curve`, as `--pad-curve`: below 1 rises early), an **output range** (it may
+be inverted), and for Z a **smoothing** time constant (a low-pass over the events' timestamps, ms)
+and "continuous" (off: Z only at the strike). On the source's plot two lines (orange: velocity,
+cyan: Z) show the input range; drag them, or type the numbers in the editor ("Mapping"). The
+editor shows the transfer curve with the fingers' values, and the mapping as a `--map` spec for
+the command line. A change applies like any setting: the held notes end.
+
+    --map SOURCE:TARGET[:MIN-MAX][:curve=C][:out=MIN-MAX][:smooth=MS][:strike]
+
+TARGET: `velocity`, `z` (channel pressure; also `pressure`), `timbre` (`cc74`) or `ccN`; SOURCE
+`off` switches a mapping off. Examples:
+
+    ./run.sh --native-device auto --map "pressure:z:20-60:curve=0.7:smooth=30"
+    ./run.sh --native-device auto --map "size:velocity:6-14" --map "area:cc2:40-160:strike"
+
+(`--velocity-source`, `--velocity-in-min/max` remain.) The settings are saved in the state
+(`to_dict`, version 4; older states get the defaults: off). A touch whose source value is unknown
+gets the fixed velocity and no Z (on the keygrid Y's CC74 stays).
+
+**Per device:** the Duet's Goodix panel (doc/research/TOUCH_MPE_RESEARCH.md) reports
+MT_PRESSURE 0..127 that **settles within about 0.3 s of landing and then freezes**: the strike's
+first frame says little (the "strike" readout), the value 300 ms later is the finger's. As Z it
+gives a ramp at the landing, then a constant; as velocity, the first frame's value. Its touch
+major / minor come in 2 mm steps. The X1 Yoga's Wacom fingers report the position only. Record
+a panel with `ease-mpe-touch-probe --csv` (sessions `press`, `flat`, `tap`) and replay it here
+to see what is usable.
 
 ## Connecting a synth
 
@@ -259,7 +318,8 @@ options go after `ExecStart=…/ease-mpe-keeper` in the unit. The log is `/tmp/e
 (`EASE_MPE_LOG`). `systemctl --user stop ease-mpe` stops the keeper, not a running ease-mpe.
 
 `ease-mpe-touch-probe` (or `python3 -m ease_mpe.touch_probe`) measures what a touchscreen reports
-through evdev (rate, pressure, contact size, jitter); see its `--help`.
+through evdev (rate, pressure, contact size, jitter); see its `--help`. Its `--csv` recording
+plays in the touch debug view (`--touch-debug-replay`).
 
 `examples/embed_minimal.py`: a minimal host embedding the keygrid (doc/EMBEDDING.md);
 `examples/zyncore_midi_out.py`: the MIDI output adapter for zynthian's lib_zyncore (a stub).

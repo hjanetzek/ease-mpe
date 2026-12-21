@@ -56,7 +56,7 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | | |
 |---|---|
 | `Instrument(output=None, settings=None)` | `output`: a `MidiOut`, a function of the bytes, or None (nothing sent until set) |
-| `touch(event)` | a `TouchEvent(kind, id, x, y)`, kind `"down"`, `"move"`, `"up"`, `"cancel"` |
+| `touch(event)` | a `TouchEvent(kind, id, x, y, pressure=None, size=None, minor=None, time=None)`, kind `"down"`, `"move"`, `"up"`, `"cancel"`; the raw contact values (device units) feed the velocity and Z mapping, `time` (CLOCK_MONOTONIC µs, None: now) Z's smoothing |
 | `start()` | the MPE configuration (RPN 6, RPN 0) if `send_config`; call after creating it and for a synth connected later |
 | `stop()` / `release_all()` | Note Offs for everything that sounds, then the rest values where they differ (NATIVE.md "What is sent") |
 | `reset()` | `release_all()`, then CC123 (All Notes Off) on every channel notes play on |
@@ -67,7 +67,8 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `playable` | False when no MIDI goes out (channel mode with `channel` None: no engine takes the notes); the grid still plays and lights; listeners get `"playable"` when it changes |
 | `to_dict()` / `from_dict(state)` | the versioned state (below) |
 | `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"` |
-| `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` |
+| `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` (or the mapped one, `velocity_source`) |
+| `set_sampling(on)` / `read_samples()` | the touch samples for a debug view (README "Touch debug and expression mapping"): every event's raw values and the expression it gave, as dicts; the native engine's ring while attached |
 | `monitor` | `fn(bytes, text)` for every message sent (the bridge uses it for its MIDI monitor) |
 | `zone()` | the channels in use: `{"mode": "mpe", "master", "members", "bend_range", "send_config", "playable"}` or `{"mode": "channel", "channel", "bend_range", "send_config", "playable"}` (`master` / `channel` may be None) |
 | `settings`, `grid` (`mapper.Keygrid`: `cells`, `columns`, `rows`, `hit(x, y)`), `touches_info()`, `lit()`, `dump_state()` | read-only views |
@@ -88,7 +89,12 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `snap` | `True` | the note starts in tune; X relative to the touch-down point |
 | `in_tune` | `0.3` | the in-tune band around each cell centre (fraction of the cell width, 0..0.9) |
 | `velocity` | `100` | the fixed velocity (see `velocity_curve`) |
-| `velocity_source`, `velocity_in_min`, `velocity_in_max` | `"fixed"`, `0.0`, `127.0` | or `"pressure"` / `"size"`: the landing's raw `TouchEvent.pressure` / `size` mapped from [min, max] to 1..127 (NATIVE.md) |
+| `velocity_source`, `velocity_in_min`, `velocity_in_max` | `"fixed"`, `0.0`, `127.0` | or `"pressure"` / `"size"` / `"minor"` / `"area"`: the landing's raw `TouchEvent.pressure` / `size` / `minor` / their product mapped from [min, max] (`expression.py`) |
+| `velocity_curve`, `velocity_out_min`, `velocity_out_max` | `1.0`, `1`, `127` | the mapped velocity: `out_min + round(level ** curve * (out_max - out_min))` |
+| `z_source` | `"off"` | Z, a continuous contact value: `"pressure"`, `"size"`, `"minor"`, `"area"` |
+| `z_target`, `z_cc` | `"pressure"`, `2` | Z to channel pressure, `"timbre"` (CC74 instead of Y / the pad distance) or `"cc"` (`z_cc`; on the pads not with `pad_angle_cc`) |
+| `z_in_min`, `z_in_max`, `z_curve`, `z_out_min`, `z_out_max` | `0`, `127`, `1.0`, `0`, `127` | Z's mapping, as the velocity's |
+| `z_smooth`, `z_continuous` | `0.0`, `True` | a low-pass's time constant in ms (0 off); False: only the strike's value |
 | `mode` | `"mpe"` | `"mpe"` or `"channel"` (below) |
 | `master` | `0` | MPE master channel: 0 (lower zone, members upwards), 15 (upper zone, members downwards), another (members upwards, no MCM), or **None: no master channel**, nothing is ever sent on one (members as for 0) |
 | `member_count` | `15` | members next to the master (as many as fit) |
@@ -185,7 +191,7 @@ with a fake): `ui_send_note_on/off`, `ui_send_pitchbend_change`, `ui_send_ccontr
 `instrument.to_dict()`:
 
 ```json
-{"format": "ease-mpe-settings", "version": 1,
+{"format": "ease-mpe-settings", "version": 4,
  "settings": {"scale": "dorian", "tonic": 2.0, ..., "mode": "mpe", "member_channels": [], ...}}
 ```
 
@@ -271,8 +277,11 @@ at once; refused: false and the reason in `statusText`), `zone` (map), `zoneText
 zone: master 1, members 2-16, bend ±48", "MPE, no master, members 2-16, ...", "No channel:
 nothing playable"; 1-based), `scaleNames`, `tonicNames`, `layoutNames`,
 `yModeNames`, `modeNames`, `playable`, `statusText`, `settingsVisible`, `monitorVisible`,
-`logLines`, `sendConfig()`, `clearLog()`; Python: `source` (its TouchSource), `log(text)`,
-`post_status(text)`, `detach()` (stop following the instrument).
+`logLines`, `sendConfig()`, `clearLog()`, `debug` (the touch debug view's state,
+`qt_debug.DebugBridge`; `TouchDebug { engine: bridge }` shows it, which needs the QML type
+`EaseMpeDebug.TracePlot` that the bridge registers), `qtContact` / `touchContact(id, pressure,
+width, height)` (Qt's contact values where they are real: X11, eglfs); Python: `source` (its
+TouchSource), `log(text)`, `post_status(text)`, `detach()` (stop following the instrument).
 
 ### EaseTheme (every one a property with a default)
 
