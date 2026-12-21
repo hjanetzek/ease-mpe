@@ -3,8 +3,9 @@
 
 // The standalone window, built from the EaseMpe module's pieces as a host would use them.
 // The play mode: the keygrid fills the window under a small settings bar (key S folds it), the
-// status line at the bottom, the MIDI monitor (F2) under the grid when shown. Ctrl+M sends the MPE
-// configuration again, F11 toggles fullscreen. The window is
+// status line at the bottom, the MIDI monitor (F2) under the grid when shown, the touch debug view
+// (D) over the surface or as a panel. Ctrl+M sends the MPE configuration again, F11 toggles
+// fullscreen. The window is
 // adapted from drivenbymoss-rust sim_common/qml/SimCommon/SimWindow.qml, without the scaled
 // surface: the grid takes all the room there is.
 
@@ -25,7 +26,7 @@ ApplicationWindow {
     // The native engine (doc/NATIVE.md): it plays while the window is shown and on top (with a
     // touch device; without one, touches come from here and the scripts), and needs the grid's
     // rect on the screen (fullscreen: window coordinates are screen coordinates)
-    readonly property bool playing: visible && (active || !ease.nativeInput)
+    readonly property bool playing: visible && (active || !ease.nativeInput) && !(ease.debug.visible && ease.debug.panel)
     onPlayingChanged: ease.setScreenActive(playing)
     // The playing surface: the keygrid, or the pads (drums, handpan)
     readonly property bool pads: ease.surface !== "keygrid"
@@ -42,6 +43,7 @@ ApplicationWindow {
 
     Shortcut { sequence: "F2"; onActivated: ease.monitorVisible = !ease.monitorVisible }
     Shortcut { sequence: "S"; onActivated: ease.settingsVisible = !ease.settingsVisible }
+    Shortcut { sequence: "D"; onActivated: ease.debug.visible = !ease.debug.visible }
     Shortcut { sequence: "Ctrl+M"; onActivated: ease.sendConfig() }
     // F11: the wish is kept in the bridge (the screen fit asks the compositor only while it holds)
     Shortcut {
@@ -98,6 +100,20 @@ ApplicationWindow {
         onWidthChanged: window.pushGeometry()
         onHeightChanged: window.pushGeometry()
         anchors.fill: keyGrid
+    }
+
+    // The touch debug view: over the playing surface (the overlay) or over everything but the
+    // status line (the panel; the surface doesn't play meanwhile)
+    TouchDebug {
+        id: touchDebug
+        objectName: "touchDebug"
+        z: 2
+        engine: ease
+        theme: easeTheme
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: ease.debug.panel ? parent.top : keyGrid.top
+        anchors.bottom: ease.debug.panel ? statusBar.top : keyGrid.bottom
     }
 
     MidiMonitor {

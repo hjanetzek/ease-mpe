@@ -6,7 +6,7 @@
 // strike ripple, and one MultiPointTouchArea over everything (as KeyGrid).
 //
 // Properties: engine (the bridge: pads, pan, padLit(index), revision, touches,
-// touchDown/touchMove/touchUp), theme, multitouch, maximumTouchPoints, mouseEnabled,
+// touchDown/touchMove/touchUp, optionally qtContact / touchContact), theme, multitouch, maximumTouchPoints, mouseEnabled,
 // inputEnabled, showNames, showMarkers, activeTouches (read only), as KeyGrid.
 //
 // A pad lights while it is held (a touch landed there) or its note sounds. A touch shows a ring
@@ -297,9 +297,13 @@ Item {
         mouseEnabled: surface.mouseEnabled
         maximumTouchPoints: surface.multitouch ? surface.maximumTouchPoints : 1
 
+        // Qt's contact values where they are real (engine.qtContact: X11, eglfs; not Wayland)
+        readonly property bool contact: surface.engine.qtContact === true
         function each(points, fn) {
             for (var i = 0; i < points.length; i++) {
                 var p = points[i]
+                if (contact)
+                    surface.engine.touchContact(p.pointId, p.pressure, p.ellipseDiameters.width, p.ellipseDiameters.height)
                 fn(p.pointId, p.x / surface.width, p.y / surface.height)
             }
         }

@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = ("ease_mpe", "ease_mpe.alsa_seq", "ease_mpe.control", "ease_mpe.instrument", "ease_mpe.loop",
         "ease_mpe.main", "ease_mpe.mapper", "ease_mpe.midi", "ease_mpe.mpe_out", "ease_mpe.native", "ease_mpe.output",
         "ease_mpe.scaler", "ease_mpe.settings", "ease_mpe.state", "ease_mpe.touch", "ease_mpe.touch_probe",
-        "ease_mpe.voices")
+        "ease_mpe.voices", "ease_mpe.expression", "ease_mpe.touchdebug")
 
 BLOCK = """
 import importlib.abc, sys

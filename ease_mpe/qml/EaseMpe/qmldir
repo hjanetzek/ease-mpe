@@ -7,3 +7,4 @@ TopBar 1.0 TopBar.qml
 StatusBar 1.0 StatusBar.qml
 MidiMonitor 1.0 MidiMonitor.qml
 EaseTheme 1.0 EaseTheme.qml
+TouchDebug 1.0 TouchDebug.qml

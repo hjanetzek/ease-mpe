@@ -192,6 +192,97 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual((self.instrument.settings.pad_curve, self.instrument.settings.pad_timbre_margin), (1.5, 0.05))
         self.assertEqual([m for m in messages if "TopBar" in m or "Error" in m], [])
 
+    def test_qt_contact(self):
+        """Qt's contact values (X11, eglfs) reach the instrument as raw values; not offscreen (as
+        on Wayland, Qt's are fixed there)."""
+        self.assertFalse(self.bridge.qtContact)
+        self.assertTrue(self.bridge.apply({"z_source": "pressure", "velocity_source": "size", "velocity_in_max": 40}))
+        self.bridge.touchContact(5, 0.5, 12, 30)
+        self.bridge.touchDown(5, 0.05, 0.9)
+        t = self.instrument.touches[5]
+        self.assertEqual((t.pressure, t.velocity), (64, 1 + round(30 / 40 * 126)))
+        self.bridge.touchContact(5, 1.0, 0, 0)  # Qt's defaults: unknown, Z stays
+        self.bridge.touchMove(5, 0.05, 0.9)
+        self.assertEqual(self.instrument.touches[5].pressure, 64)
+        self.bridge.touchUp(5, 0.05, 0.9)
+
+    def find_item(self, name: str):
+        """A visible item by objectName in the visual tree (Repeater delegates included)."""
+        todo = [self.window.contentItem()]
+        while todo:
+            item = todo.pop()
+            if item.objectName() == name and item.isVisible():
+                return item
+            todo.extend(item.childItems())
+        return None
+
+    def test_touch_debug(self):
+        """The touch debug view: loads and draws without QML messages, in the overlay and as the
+        panel, on the keygrid and the handpan; the fingers' contact values reach its plots; a drag
+        of a range handle and the numeric entry change the mapping."""
+        from PySide6.QtCore import QPointF, qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        debug = self.bridge.debug
+        try:
+            self.assertTrue(self.bridge.apply({"z_source": "pressure", "z_in_min": 0, "z_in_max": 100}))
+            debug.visible = True
+            QTest.qWait(60)
+            view = self.window.findChild(QtQuick.QQuickItem, "touchDebug")
+            self.assertTrue(view.isVisible())
+            # A finger with a pressure ramp (the Python path; the native one is test_native's)
+            from ease_mpe.touch import TouchEvent
+            self.instrument.touch(TouchEvent("down", 7, 0.3, 0.5, 20, 9, 7))
+            for k in range(1, 8):
+                self.instrument.touch(TouchEvent("move", 7, 0.3, 0.5, 20 + 10 * k, 9, 7))
+            QTest.qWait(80)
+            readout = debug.readout("pressure")
+            self.assertEqual(len(readout), 1)
+            self.assertTrue(readout[0]["text"].startswith("90 → Z 114"), readout[0]["text"])
+            self.assertEqual(debug.stats("pressure")["max"], 90)
+            plot = self.find_item("tracePlot_pressure")
+            self.assertIsNotNone(plot)
+            self.assertGreater(plot.width(), 100)
+            image = self.window.grabWindow()
+            self.assertFalse(image.isNull())
+            # Drag the Z maximum's handle down to about half the plot's range: the mapping changes
+            handle = self.find_item("rangeHandle_z_max")
+            self.assertIsNotNone(handle)
+            lo, hi = debug.plotRange("pressure")
+            centre = handle.mapToScene(QPointF(handle.width() / 2, handle.height() / 2))
+            target = plot.mapToScene(QPointF(handle.width() / 2, (plot.height() - 1) * (1 - (60 - lo) / (hi - lo))))
+            start = QPoint(round(handle.mapToScene(QPointF(8, 0)).x()), round(centre.y()))
+            end = QPoint(start.x(), round(target.y()))
+            QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, start)
+            for k in range(1, 6):
+                QTest.mouseMove(self.window, QPoint(start.x(), start.y() + (end.y() - start.y()) * k // 5))
+                QTest.qWait(10)
+            QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, end)
+            QTest.qWait(60)
+            z_max = self.instrument.settings.z_in_max
+            self.assertLess(abs(z_max - 60), (hi - lo) / 40 + 1, z_max)
+            self.assertEqual(self.instrument.settings.z_in_min, 0)
+            # The numeric entry (the panel's mapping editor) and a refused range
+            self.assertTrue(debug.setRange("velocity", 5, 50))
+            self.assertFalse(debug.setRange("z", 50, 50))
+            self.assertEqual((self.instrument.settings.velocity_in_min, self.instrument.settings.velocity_in_max),
+                             (5, 50))
+            self.assertEqual(debug.mapSpec("z"), f"pressure:z:0-{z_max:g}")
+            debug.panel = True
+            QTest.qWait(60)
+            self.assertFalse(self.window.property("playing"))  # the panel covers the surface
+            self.assertTrue(self.bridge.set("surface", "handpan"))
+            debug.toggleValue("distance")
+            QTest.qWait(80)
+            self.assertIsNotNone(self.find_item("tracePlot_distance"))
+            debug.panel = False
+            debug.visible = False
+            QTest.qWait(40)
+            self.assertFalse(self.instrument.sampling)
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class ScreenshotRunTest(unittest.TestCase):
@@ -212,6 +303,25 @@ class ScreenshotRunTest(unittest.TestCase):
                 lines = f.read().splitlines()
         self.assertIn("91 37 64", lines)  # G3 (row 1 = F3, column 2)
         self.assertIn("E1 2B 41", lines)
+
+    def test_touch_debug_replay_run(self):
+        """--touch-debug panel with a probe recording: the window loads, the screenshot is taken."""
+        with tempfile.TemporaryDirectory() as tmp:
+            png = os.path.join(tmp, "debug.png")
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            result = subprocess.run(
+                [sys.executable, "-m", "ease_mpe", "--no-alsa", "--size", "1280x800", "--mode", "handpan",
+                 "--touch-debug", "panel", "--touch-debug-replay", os.path.join(ROOT, "tests", "data", "probe_duet.csv"),
+                 "--map", "pressure:z:10-60:smooth=20", "--quit-after", "1.0", "--screenshot", png],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("qml", result.stderr.lower())
+            self.assertEqual(QImage(png).width(), 1280)
+            bad = subprocess.run([sys.executable, "-m", "ease_mpe", "--no-alsa", "--touch-debug-replay",
+                                  os.path.join(tmp, "missing.csv"), "--quit-after", "0.5"],
+                                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("missing.csv", bad.stderr)
 
 
 if __name__ == "__main__":

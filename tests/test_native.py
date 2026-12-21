@@ -770,6 +770,14 @@ class AppTest(unittest.TestCase):
             self.skipTest("no PySide6")
         self.compare(["--size", "800x480"])
 
+    def test_offscreen_touch_debug(self):
+        """The debug overlay shown (sampling on) and a Z mapping: the same MIDI both ways."""
+        try:
+            import PySide6  # noqa: F401
+        except ImportError:
+            self.skipTest("no PySide6")
+        self.compare(["--size", "1280x800", "--touch-debug", "--map", "pressure:z:0-80:smooth=20"])
+
 
 class LoaderTest(unittest.TestCase):
     @unittest.skipUnless(available(), "libeasempe not available")

@@ -8,7 +8,9 @@
 // Properties:
 //   engine            required: the bridge (ease_mpe.qt_bridge.EaseBridge, or an object with the
 //                     same members: columns, rows, cells, revision, cellLit(index), touches,
-//                     touchDown/touchMove/touchUp(id, x, y))
+//                     touchDown/touchMove/touchUp(id, x, y); optionally qtContact and
+//                     touchContact(id, pressure, width, height): Qt's contact values, called
+//                     before touchDown / touchMove where qtContact is true)
 //   theme             an EaseTheme (colours, type, sizes); bind its properties to the host's theme
 //   multitouch        false: one finger at a time (a single-touch screen; zynthian's
 //                     Theme.multitouch); true: up to maximumTouchPoints
@@ -87,9 +89,13 @@ Item {
         mouseEnabled: grid.mouseEnabled
         maximumTouchPoints: grid.multitouch ? grid.maximumTouchPoints : 1
 
+        // Qt's contact values where they are real (engine.qtContact: X11, eglfs; not Wayland)
+        readonly property bool contact: grid.engine.qtContact === true
         function each(points, fn) {
             for (var i = 0; i < points.length; i++) {
                 var p = points[i]
+                if (contact)
+                    grid.engine.touchContact(p.pointId, p.pressure, p.ellipseDiameters.width, p.ellipseDiameters.height)
                 fn(p.pointId, p.x / grid.width, p.y / grid.height)
             }
         }

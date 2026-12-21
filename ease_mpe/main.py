@@ -171,6 +171,11 @@ def parse_args(argv=None):
                         "SOURCE:TARGET[:MIN-MAX][:curve=C][:out=MIN-MAX][:smooth=MS][:strike]; SOURCE pressure, "
                         "size, minor, area or off; TARGET velocity, z (channel pressure), timbre (CC74) or ccN; "
                         "e.g. \"pressure:z:0-80:curve=0.7\", \"size:velocity:2-12\"; repeatable")
+    e.add_argument("--touch-debug", nargs="?", const="overlay", default=None, choices=("overlay", "panel"),
+                   help="show the touch debug view at the start (key D) over the surface or as a panel: the raw "
+                        "contact values over time, their ranges and the mapping")
+    e.add_argument("--touch-debug-replay", default=None, metavar="CSV",
+                   help="play a recording of ease-mpe-touch-probe --csv through the debug view")
     m = p.add_argument_group("MIDI")
     m.add_argument("--midi-mode", dest="mode", default=d.mode, choices=MODES,
                    help="mpe: a member channel per note; channel: plain notes on --channel, the latest touch's "
@@ -361,6 +366,12 @@ def main(argv=None) -> int:
             bridge.native_transform = transform
         bridge.monitorVisible = args.monitor
         bridge.settingsVisible = not args.hide_settings
+        if args.touch_debug or args.touch_debug_replay:
+            bridge.debug.panel = args.touch_debug == "panel"
+            bridge.debug.visible = True
+        if args.touch_debug_replay and not bridge.debug.loadReplay(args.touch_debug_replay):
+            print(f"ease-mpe: {bridge.debug.replayText}", file=sys.stderr)
+            return 2
         log = bridge.log
 
     controller = Controller(instrument, loop, log=log, quit=loop.quit)

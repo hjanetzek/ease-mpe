@@ -16,6 +16,11 @@ role, visible; ``layoutRevision``), ``revision`` (bumped when the lit cells or t
 timbre, ...), ``touchDown/touchMove/touchUp(id, x, y)`` (normalised: x from the left, y from the
 top of the grid).
 
+The touch debug view (TouchDebug.qml, README "Touch debug and expression mapping") reads
+``debug`` (qt_debug.DebugBridge). Where Qt delivers real contact values (X11, eglfs; not Wayland,
+where Qt's pressure and ellipse are fixed), ``qtContact`` is true and the surfaces pass them
+through ``touchContact(id, pressure, width, height)`` before the touch.
+
 With the native engine attached to the instrument (doc/NATIVE.md), the timer polls it
 (``Instrument.poll``); ``nativeInput`` is true while it reads a touch device (the QML touch area
 must then be off over the grid), ``setGridGeometry`` gives it the grid's rect on the screen and
@@ -31,12 +36,13 @@ import time
 from collections import deque
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
 from .scaler import NOTE_NAMES, SCALES
 from .pads import HANDPAN_SCALES
 from .settings import (DRUM_SHAPES, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, SettingsError,
                        Y_MODES)
-from .touch import TouchSource
+from .touch import DOWN, MOVE, UP, TouchEvent, TouchSource
 
 LOG_LINES = 400
 # The display refresh of lit cells and touch markers (the MIDI goes out at once)
@@ -100,6 +106,12 @@ class EaseBridge(QObject):
         self._fit_screen = None
         self._fit_note = ""
         self._want_fullscreen = False
+        self._contact: dict[int, tuple] = {}
+        platform = QGuiApplication.platformName() if QGuiApplication.instance() is not None else ""
+        self._qt_contact = platform not in ("wayland", "wayland-egl", "offscreen", "minimal", "")
+        from .qt_debug import DebugBridge, register_types
+        register_types()
+        self._debug = DebugBridge(self, self)
         instrument.add_listener(self._on_change)
         instrument.monitor = self._on_midi
         self._rebuild_cells()
@@ -119,6 +131,7 @@ class EaseBridge(QObject):
     def detach(self) -> None:
         """Stop following the instrument (a host dropping the bridge before the instrument)."""
         self._timer.stop()
+        self._debug.visible = False
         self.instrument.remove_listener(self._on_change)
         if self.instrument.monitor == self._on_midi:
             self.instrument.monitor = None
@@ -167,6 +180,7 @@ class EaseBridge(QObject):
         if self._log_dirty and self._monitor_visible:
             self._log_dirty = False
             self.logChanged.emit()
+        self._debug.tick()
 
     def log(self, line: str) -> None:
         with self._dirty_lock:
@@ -237,15 +251,40 @@ class EaseBridge(QObject):
 
     @Slot(int, float, float)
     def touchDown(self, touch_id, x, y):
-        self.source.down(touch_id, x, y)
+        self._touch(DOWN, touch_id, x, y)
 
     @Slot(int, float, float)
     def touchMove(self, touch_id, x, y):
-        self.source.move(touch_id, x, y)
+        self._touch(MOVE, touch_id, x, y)
 
     @Slot(int, float, float)
     def touchUp(self, touch_id, x, y):
-        self.source.up(touch_id, x, y)
+        self._touch(UP, touch_id, x, y)
+        self._contact.pop(touch_id, None)
+
+    def _touch(self, kind, touch_id, x, y):
+        contact = self._contact.get(touch_id, (None, None, None))
+        self.source.emit(TouchEvent(kind, touch_id, x, y, *contact))
+
+    @Property(bool, constant=True)
+    def qtContact(self):
+        """Qt's touch points carry contact values here (not on Wayland): the surfaces pass them
+        through touchContact."""
+        return self._qt_contact
+
+    @Slot(int, float, float, float)
+    def touchContact(self, touch_id, pressure, width, height):
+        """A touch point's contact before its touchDown / touchMove: Qt's pressure (0..1, as raw
+        0..127; 0 and 1 are Qt's defaults without pressure: unknown) and ellipse (logical pixels;
+        major, minor)."""
+        p = round(pressure * 127) if 0 < pressure < 1 else None
+        major, minor = max(width, height), min(width, height)
+        self._contact[touch_id] = (p, round(major) if major > 0 else None, round(minor) if minor > 0 else None)
+
+    @Property(QObject, constant=True)
+    def debug(self):
+        """The touch debug view (qt_debug.DebugBridge)."""
+        return self._debug
 
     # The native engine
 

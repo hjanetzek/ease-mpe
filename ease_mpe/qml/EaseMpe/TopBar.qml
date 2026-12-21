@@ -7,8 +7,8 @@
 // octave, the MIDI mode, out-of-scale cells shown or hidden, snap. The controls wrap into more
 // rows on narrow windows; every one is at least theme.touchTarget high. The gear (or key S) folds
 // it to a thin strip (tap it to open); a window too small for the bar and the grid lays it over
-// the grid (Main.qml). A host can leave the bar out and set the same settings through
-// engine.set / engine.apply.
+// the grid (Main.qml). "Debug" (key D) shows the touch debug view. A host can leave the bar out
+// and set the same settings through engine.set / engine.apply.
 
 import QtQuick
 import QtQuick.Controls
@@ -294,6 +294,14 @@ Rectangle {
             }
         }
         Group {
+            Btn {
+                objectName: "debugButton"
+                text: "Debug"
+                checkable: true
+                checked: bar.engine.debug ? bar.engine.debug.visible : false
+                visible: bar.engine.debug !== undefined
+                onToggled: bar.engine.debug.visible = checked
+            }
             Btn {
                 text: "Monitor"
                 checkable: true
