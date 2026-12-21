@@ -157,6 +157,13 @@ class SurfaceTest(unittest.TestCase):
         QTest.qWait(20)
         self.assertEqual(self.notes_on(), [(1, 50)])  # the ding, D3
         QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(0))
+        # The hit areas' outlines (handpan_show_hit), the pan stretched (handpan_fill)
+        self.assertEqual(self.bridge.pads[0]["hitOutline"], [])
+        self.assertTrue(self.bridge.set("handpan_show_hit", True))
+        self.assertTrue(self.bridge.set("handpan_fill", True))
+        QTest.qWait(60)
+        self.assertEqual(len(self.bridge.pads[0]["hitOutline"]), 72)
+        self.assertNotEqual(self.bridge.pan["rx"], self.bridge.pan["ry"])
 
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")

@@ -180,7 +180,7 @@ class StateTest(unittest.TestCase):
         inst = Instrument(RecordingOut(), Settings().updated(scale="dorian", tonic="D", exclude_channels=[9],
                                                              mode="channel", channel=5))
         state = json.loads(json.dumps(inst.to_dict()))
-        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 2))
+        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 3))
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)
@@ -188,13 +188,24 @@ class StateTest(unittest.TestCase):
     def test_surfaces_round_trip(self):
         inst = Instrument(RecordingOut(), Settings().updated(
             surface="handpan", handpan_scale="F Pygmy", handpan_transpose=-2, handpan_slap="D#2",
-            pad_velocity="distance", pad_angle_cc=75, pad_bend="radial", drum_notes="36 38 C#2", drum_rows=2))
+            pad_velocity="distance", pad_angle_cc=75, pad_bend="radial", drum_notes="36 38 C#2", drum_rows=2,
+            handpan_hit_scale=1.5, handpan_hit_max=0, handpan_show_hit=True, handpan_fill="on", drum_hit_scale=1.1,
+            pad_distance_clamp=1.3))
         state = json.loads(json.dumps(inst.to_dict()))
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)
         self.assertEqual(other.settings.drum_notes, (36, 38, 37))
         self.assertEqual(other.settings.handpan_slap, 39)
+        self.assertEqual((other.settings.handpan_hit_scale, other.settings.handpan_fill), (1.5, True))
+
+    def test_version_2_state(self):
+        """A state of version 2 (before the hit areas): the hit settings get their defaults."""
+        inst = Instrument(RecordingOut(), Settings().updated(handpan_hit_scale=2, handpan_show_hit=True))
+        inst.from_dict({"format": STATE_FORMAT, "version": 2, "settings": {"surface": "handpan"}})
+        d = Settings()
+        self.assertEqual((inst.settings.surface, inst.settings.handpan_hit_scale, inst.settings.handpan_show_hit),
+                         ("handpan", d.handpan_hit_scale, False))
 
     def test_version_1_state(self):
         """A state of version 1 (before the surfaces): its keys apply, the surfaces get their defaults."""

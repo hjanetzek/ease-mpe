@@ -15,15 +15,35 @@ rectangle, an ellipse, or a rounded rectangle (``corner`` radius). A point's pad
     dx, dy = px - cx, py - cy
     lx = cos(angle) dx + sin(angle) dy          ly = -sin(angle) dx + cos(angle) dy
 
-(ly downwards, as on the screen). The hit test takes the first pad (in list order) that contains
-the point; the handpan's shoulder is a last pad, the whole pan, so the fields win over it.
+(ly downwards, as on the screen).
+
+**The hit test** (``PadSurface.hit``, model.c pad_hit). A pad is a *field* (a drum pad, the
+handpan's ding, ring and bottom notes) or the *background* (the handpan's shoulder: the whole
+pan, ``background``). A field's hit distance h is its normalised distance in its own frame: an
+ellipse sqrt((lx / rx)^2 + (ly / ry)^2), a rectangle or rounded rectangle max(|lx| / rx, |ly| / ry)
+(1 on the drawn edge). Its active area is its drawn shape and, with s = max(1, ``hit_scale``)
+above 1, h <= s (at s = 1 the drawn shape alone: a rounded rectangle without its corners). In
+order:
+
+1. of the fields whose active area holds the point the one with the smallest h (the first in the
+   list on a tie): where enlarged areas overlap, the space between the fields is split by the
+   weighted distance (Voronoi-like, bigger fields reach further);
+2. else the first background pad whose drawn shape holds the point (the slap);
+3. else the field with the smallest h if h <= ``hit_max`` (larger than s, else off);
+4. else nothing.
+
+A field that is hit beyond its drawn edge plays with the edge's expression: the expression's
+distance is normalised to the drawn shape and clamped to ``pad_distance_clamp`` (default 1).
 
 **Expression** (per touch, the landing pad's frame, also after the finger left it):
 
-- the distance d = sqrt((lx / rx)^2 + (ly / ry)^2): 0 at the centre, 1 on the edge of an
-  ellipse (and of a rectangle's inscribed ellipse; a rectangle's corners go beyond 1);
-- c = min(1, d) ** pad_curve; CC74 = round(timbre_centre + (timbre_edge - timbre_centre) c),
-  on the landing and on every move;
+- the distance d = min(sqrt((lx / rx)^2 + (ly / ry)^2), pad_distance_clamp): 0 at the centre,
+  1 on the drawn edge of an ellipse (and of a rectangle's inscribed ellipse; a rectangle's
+  corners go beyond 1), clamped (by default to 1: the edge's expression in the enlarged hit
+  area);
+- c = d ** pad_curve; CC74 = round(timbre_centre + (timbre_edge - timbre_centre) c) (beyond 1,
+  with a clamp above 1, it goes on past the edge's value, within 0..127), on the landing and
+  on every move;
 - the velocity, with pad_velocity "distance": round(velocity_centre + (velocity_edge -
   velocity_centre) c) at the landing (1..127); else the fixed (or pressure / size) velocity;
 - the angle a = atan2(-ly / ry, lx / rx) in [0, 2 pi) (0 at the right, counter-clockwise), as
@@ -53,7 +73,9 @@ KIND_SLAP = "slap"
 
 BEND_MODES = {"off": 0, "radial": 1, "vertical": 2, "horizontal": 3}
 # The pan's radius as a part of the surface's smaller side's half
-PAN_MARGIN = 0.97
+PAN_MARGIN = 0.985
+# handpan_fill: the pan's long half axis at most this much of its short one
+PAN_FILL_MAX = 1.22
 
 GM_DRUMS = {
     35: "Kick 2", 36: "Kick", 37: "Side Stick", 38: "Snare", 39: "Clap", 40: "E-Snare", 41: "Low Floor Tom",
@@ -103,6 +125,9 @@ class Pad:
     """For the colours: "pad" (drums), "tonic" / "scale" (the handpan: the ding's pitch class or
     not), "slap", "silent"."""
     drawn: bool = True
+    background: bool = False
+    """The hit test's background (the handpan's shoulder): it only gets what no field's active
+    area holds, with its drawn shape."""
 
     def local(self, px: float, py: float) -> tuple[float, float]:
         """A point in surface units in the pad's frame (model.c pad_local)."""
@@ -129,6 +154,16 @@ class Pad:
                 return ex * ex + ey * ey <= self.corner * self.corner
         return True
 
+    def hit_distance(self, lx: float, ly: float) -> float:
+        """The hit test's normalised distance (model.c pad_hit_distance): an ellipse's
+        sqrt((lx / rx)^2 + (ly / ry)^2), a (rounded) rectangle's max(|lx| / rx, |ly| / ry); 1 on
+        the drawn edge."""
+        if self.shape == SHAPE_ELLIPSE:
+            u = lx / self.rx
+            v = ly / self.ry
+            return math.sqrt(u * u + v * v)
+        return max(abs(lx) / self.rx, abs(ly) / self.ry)
+
     def surface_point(self, lx: float, ly: float) -> tuple[float, float]:
         """The inverse of local: a pad-local point in surface units."""
         c = math.cos(self.angle)
@@ -140,7 +175,7 @@ class Pad:
                 "angle": self.angle, "shape": SHAPE_NAMES[self.shape], "corner": self.corner, "kind": self.kind,
                 "label": self.label, "name": (self.label if self.kind in (KIND_DING, KIND_TONE, KIND_BOTTOM) else
                                               note_name(self.note)) if self.note is not None else "",
-                "role": self.role, "drawn": self.drawn}
+                "role": self.role, "drawn": self.drawn, "background": self.background}
 
 
 @dataclass
@@ -149,17 +184,79 @@ class PadSurface:
     """"drums" or "handpan"."""
     aspect: float
     pads: list[Pad] = field(default_factory=list)
-    pan: tuple[float, float, float] | None = None
-    """The handpan's disc (cx, cy, radius) in surface units."""
+    pan: tuple[float, float, float, float] | None = None
+    """The handpan's pan (cx, cy, rx, ry) in surface units: a disc (rx = ry), with handpan_fill
+    an ellipse."""
+    hit_scale: float = 1.0
+    """The fields' active areas: h <= hit_scale (below 1: 1, the drawn shapes)."""
+    hit_max: float = 0.0
+    """Beyond the active areas (and the background) the nearest field within h <= hit_max (off
+    unless above hit_scale)."""
 
     def hit(self, x: float, y: float) -> tuple[Pad, float, float] | None:
-        """The pad under a normalised position and the position in its frame (model.c pad_hit)."""
+        """The pad under a normalised position and the position in its frame (the module's "hit
+        test"; model.c pad_hit)."""
         px = x * self.aspect
+        scale = max(1.0, self.hit_scale)
+        best = None
+        near = None
         for pad in self.pads:
+            if pad.background:
+                continue
             lx, ly = pad.local(px, y)
-            if pad.contains(lx, ly):
-                return pad, lx, ly
+            h = pad.hit_distance(lx, ly)
+            if (pad.contains(lx, ly) or (scale > 1.0 and h <= scale)) and (best is None or h < best[0]):
+                best = (h, pad, lx, ly)
+            if near is None or h < near[0]:
+                near = (h, pad, lx, ly)
+        if best is not None:
+            return best[1:]
+        for pad in self.pads:
+            if pad.background:
+                lx, ly = pad.local(px, y)
+                if pad.contains(lx, ly):
+                    return pad, lx, ly
+        if near is not None and self.hit_max > scale and near[0] <= self.hit_max:
+            return near[1:]
         return None
+
+    def hit_outline(self, index: int, rays: int = 72) -> list[tuple[float, float]]:
+        """The outline of a field's active area (for the --handpan-show-hit hint): per ray from
+        its centre the farthest point still hitting it, reached without leaving it (surface
+        units). Empty for a background pad."""
+        pad = self.pads[index]
+        if pad.background:
+            return []
+        reach = max(1.0, self.hit_scale, self.hit_max) * 1.02
+        steps = 24
+
+        def hits(lx, ly):
+            px, py = pad.surface_point(lx, ly)
+            got = self.hit(px / self.aspect, py)
+            return got is not None and got[0] is pad
+
+        points = []
+        for k in range(rays):
+            a = 2 * math.pi * k / rays
+            ux, uy = math.cos(a) * pad.rx, math.sin(a) * pad.ry
+            inside = 0.0
+            outside = None
+            for j in range(1, steps + 1):
+                t = reach * j / steps
+                if hits(ux * t, uy * t):
+                    inside = t
+                else:
+                    outside = t
+                    break
+            if outside is not None:
+                for _ in range(10):
+                    mid = (inside + outside) / 2
+                    if hits(ux * mid, uy * mid):
+                        inside = mid
+                    else:
+                        outside = mid
+            points.append(pad.surface_point(ux * inside, uy * inside))
+        return points
 
     def local(self, pad: Pad, x: float, y: float) -> tuple[float, float]:
         return pad.local(x * self.aspect, y)
@@ -189,8 +286,13 @@ def angle(pad: Pad, lx: float, ly: float) -> float:
     return a
 
 
+def clamped(settings, d: float) -> float:
+    """The expression's distance: d clamped to pad_distance_clamp (model.c pad_clamp)."""
+    return min(d, max(1.0, settings.pad_distance_clamp))
+
+
 def _shaped(d: float, curve: float) -> float:
-    return min(1.0, d) ** curve
+    return d ** curve
 
 
 def timbre(settings, d: float) -> int:
@@ -252,7 +354,7 @@ def drum_surface(settings, aspect: float) -> PadSurface:
             pads.append(Pad(i, note, (col + 0.5) * cw, 1.0 - (row + 0.5) * ch, rx, ry, 0.0, shape, corner, KIND_PAD,
                             drum_label(note) if note is not None else "",
                             "pad" if note is not None else "silent"))
-    return PadSurface("drums", aspect, pads)
+    return PadSurface("drums", aspect, pads, None, settings.drum_hit_scale, 0.0)
 
 
 # ---- The handpan --------------------------------------------------------------------------
@@ -331,11 +433,21 @@ def handpan_surface(settings, aspect: float) -> PadSurface:
     # Untransposed: the names as written
     spelled = {} if t else {parse_note_name(w): w[0].upper() + w[1:] for w in
                             re.findall(r"[A-Ga-g][#b]?-?\d+", written)}
-    radius = 0.5 * min(aspect, 1.0) * PAN_MARGIN
+    # The layout in the surface's long / short axes: the pan in the middle, bottom notes beside
+    # it along the long axis (left / right, in portrait below / above) where there is room
+    short = min(aspect, 1.0)
+    landscape = aspect >= 1.0
+    long_half = (aspect if landscape else 1.0) / 2
+    radius = 0.5 * short * PAN_MARGIN
     cx, cy = aspect / 2, 0.5
-    side = aspect / 2 - radius
-    sides = bool(bottom) and side >= 0.12
+    sides = bool(bottom) and long_half - radius >= 0.12 * short
     inner = bool(bottom) and not sides
+    pan_long = radius
+    if settings.handpan_fill:
+        room = long_half * PAN_MARGIN - (0.3 * short if sides else 0.0)
+        pan_long = max(radius, min(radius * PAN_FILL_MAX, room))
+    stretch = pan_long / radius
+    sx, sy = (stretch, 1.0) if landscape else (1.0, stretch)
     pads: list[Pad] = []
 
     def add(note, x, y, rx, ry, angle_, kind, drawn=True):
@@ -349,34 +461,50 @@ def handpan_surface(settings, aspect: float) -> PadSurface:
         label = "" if n is None else spelled.get(n) or flat_name(n, flats)
         pads.append(Pad(len(pads), n, x, y, rx, ry, angle_, SHAPE_ELLIPSE, 0.0, kind, label, role, drawn))
 
-    add(ding, cx, cy, 0.25 * radius, 0.25 * radius, 0.0, KIND_DING)
+    ding_r = (0.26 if inner else 0.29) * radius
+    add(ding, cx, cy, ding_r, ding_r, 0.0, KIND_DING)
     n = len(ring)
-    ring_r = (0.55 if inner else 0.62) * radius
+    ring_r = (0.55 if inner else 0.64) * radius
     size = 0.85 if inner else 1.0
+    field = (0.22 if inner else 0.25) * radius
+    outer = ring_r + field * size  # the fields' outer edges on one circle: the smaller further out
     for i, a in enumerate(zigzag(n)):
         f = (1.0 - 0.22 * i / (n - 1)) * size
-        ry = 0.21 * radius * f
-        rx = min(0.88 * math.pi * ring_r / n, 0.21 * radius) * f
-        add(ring[i], cx + ring_r * math.sin(a), cy + ring_r * math.cos(a), rx, ry, -a, KIND_TONE)
+        ry = field * f
+        rx = min(0.9 * math.pi * ring_r / n, field) * f
+        at = outer - ry
+        add(ring[i], cx + sx * at * math.sin(a), cy + sy * at * math.cos(a), rx, ry, -a, KIND_TONE)
     if sides:
+        # Columns hugging the pan: on an arc a gap outside it, as large as the room allows
         per_side = (len(bottom) + 1) // 2
-        rb = min(0.42 * side, 0.45 / per_side, 0.12)
+        gap = 0.06 * short
+        side = long_half - pan_long
+        rb = min((side - gap - 0.01 * short) / 2, short / (2.3 * per_side - 0.3), 0.18 * short)
         step = 2.3 * rb
+        reach = pan_long + gap + rb
         for i, note in enumerate(bottom):
             j = i // 2
-            x = side / 2 if i % 2 == 0 else aspect - side / 2
-            y = 0.5 + (per_side - 1) / 2 * step - j * step
-            add(note, x, y, rb, rb, 0.0, KIND_BOTTOM)
+            count = (len(bottom) + 1 - i % 2) // 2  # on this side
+            across = ((count - 1) / 2 - j) * step  # the first ones nearest the player / left
+            along = math.sqrt(max(0.0, reach * reach - across * across))
+            along = min(along, long_half - rb - 0.01 * short)
+            sign = -1.0 if i % 2 == 0 else 1.0
+            if landscape:
+                add(note, cx + sign * along, cy + across, rb, rb, 0.0, KIND_BOTTOM)
+            else:
+                add(note, cx - across, cy - sign * along, rb, rb, 0.0, KIND_BOTTOM)
     elif inner:
-        rb_r = 0.86 * radius
-        rb = 0.1 * radius
+        rb_r = 0.87 * radius
+        rb = 0.105 * radius
         for i, a in enumerate(zigzag(len(bottom))):
-            add(bottom[i], cx + rb_r * math.sin(a), cy + rb_r * math.cos(a), rb, rb, -a, KIND_BOTTOM)
+            add(bottom[i], cx + sx * rb_r * math.sin(a), cy + sy * rb_r * math.cos(a), rb, rb, -a, KIND_BOTTOM)
+    pan_rx, pan_ry = radius * sx, radius * sy
     if settings.handpan_slap is not None:
         slap = settings.handpan_slap
-        pads.append(Pad(len(pads), slap if 0 <= slap <= 127 else None, cx, cy, radius, radius, 0.0, SHAPE_ELLIPSE,
-                        0.0, KIND_SLAP, "slap", "slap", False))
-    return PadSurface("handpan", aspect, pads, (cx, cy, radius))
+        pads.append(Pad(len(pads), slap if 0 <= slap <= 127 else None, cx, cy, pan_rx, pan_ry, 0.0, SHAPE_ELLIPSE,
+                        0.0, KIND_SLAP, "slap", "slap", False, True))
+    return PadSurface("handpan", aspect, pads, (cx, cy, pan_rx, pan_ry), settings.handpan_hit_scale,
+                      settings.handpan_hit_max)
 
 
 def build_surface(settings, aspect: float) -> PadSurface | None:

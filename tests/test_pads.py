@@ -62,35 +62,62 @@ class LayoutTest(unittest.TestCase):
             pd.parse_handpan(name)
 
     def test_handpan_layout(self):
-        for name in pd.HANDPAN_SCALES:
-            for aspect in (0.6, 1.0, 1.6, 1.76):
+        scales = list(pd.HANDPAN_SCALES) + ["C3 | D3 E3 G3 A3 C4 D4 E4 G4 A4 C5 D5 E5 | F3 G3 B3 C5 D5 E5 F5 G5"]
+        for name in scales:
+            for aspect in (0.6, 0.66, 1.0, 1.3, 1.6, 1.76, 2.0):
                 s = Settings().updated(surface="handpan", handpan_scale=name, handpan_slap=39)
                 surface = pd.handpan_surface(s, aspect)
                 fields = [p for p in surface.pads if p.drawn]
-                cx, cy, r = surface.pan
+                cx, cy, r, ry = surface.pan
+                self.assertEqual(r, ry)  # round unless handpan_fill
                 self.assertEqual(surface.pads[-1].kind, "slap")
                 self.assertEqual(fields[0].kind, "ding")
-                # The fields don't overlap: no field's centre lies in another field
+                # The fields don't overlap: no point of a field's edge lies in another field
                 for a in fields:
+                    edge = [a.surface_point(a.rx * math.cos(k * math.pi / 18), a.ry * math.sin(k * math.pi / 18))
+                            for k in range(36)]
                     for b in fields:
                         if a is not b:
-                            self.assertFalse(b.contains(*b.local(a.cx, a.cy)), (name, aspect, a.label, b.label))
+                            self.assertFalse(any(b.contains(*b.local(x, y)) for x, y in edge),
+                                             (name, aspect, a.label, b.label))
                     # The fields stay on the surface; the ring and ding inside the pan
-                    self.assertTrue(0 <= a.cx - min(a.rx, a.ry) and a.cx + min(a.rx, a.ry) <= aspect)
+                    m = min(a.rx, a.ry) - 1e-9
+                    self.assertTrue(0 <= a.cx - m and a.cx + m <= aspect and 0 <= a.cy - m and a.cy + m <= 1)
                     if a.kind in ("ding", "tone"):
                         self.assertLess(math.hypot(a.cx - cx, a.cy - cy) + max(a.rx, a.ry), r)
+                    if a.kind == "bottom" and math.hypot(a.cx - cx, a.cy - cy) > r:  # beside the pan
+                        self.assertGreater(math.hypot(a.cx - cx, a.cy - cy) - a.rx, r)
                 # The ring goes up the scale in the zigzag: the first ring note lowest on the screen
                 ring = [p for p in fields if p.kind == "tone"]
                 self.assertGreater(ring[0].cy, ring[-1].cy)
 
     def test_handpan_touch_targets(self):
-        """The smallest field at 800 x 480 and 1280 x 800 (the grid area under the bars) is a
-        good finger target (>= 44 px across)."""
-        for w, h in ((800, 400), (1280, 726)):
-            s = Settings().updated(surface="handpan", handpan_scale="D Kurd 12")
-            surface = pd.handpan_surface(s, w / h)
-            smallest = min(2 * min(p.rx, p.ry) * h for p in surface.pads)
-            self.assertGreaterEqual(smallest, 44, (w, h))
+        """The smallest field at 800 x 480, 1280 x 800 and in portrait (the grid area under the
+        bars) is a good finger target (>= 44 px across)."""
+        for w, h in ((800, 400), (1280, 726), (800, 1206), (480, 720)):
+            for scale in ("D Kurd 12", "C3 | D3 E3 G3 A3 C4 D4 E4 G4 A4 C5 D5 E5 | F3 G3 B3 C5 D5 E5 F5 G5"):
+                s = Settings().updated(surface="handpan", handpan_scale=scale)
+                surface = pd.handpan_surface(s, w / h)
+                smallest = min(2 * min(p.rx, p.ry) * h for p in surface.pads)
+                self.assertGreaterEqual(smallest, 44, (w, h, scale))
+
+    def test_handpan_screen_use(self):
+        """The pan fills the window's smaller side; bottom notes beside it, in portrait above and
+        below it; handpan_fill stretches the pan along the long side."""
+        s = Settings().updated(surface="handpan", handpan_scale="D Kurd 12")
+        wide = pd.handpan_surface(s, 1280 / 726)
+        self.assertGreater(2 * wide.pan[3], 0.98)
+        bottom = [p for p in wide.pads if p.kind == "bottom"]
+        self.assertEqual(sorted(p.cx < wide.pan[0] for p in bottom), [False, True, True])
+        self.assertTrue(all(abs(p.cy - 0.5) < 0.3 for p in bottom))
+        self.assertGreater(min(p.rx for p in bottom), 0.15)  # big targets
+        tall = pd.handpan_surface(s, 800 / 1206)
+        self.assertTrue(all(abs(p.cy - 0.5) > tall.pan[3] for p in tall.pads if p.kind == "bottom"))
+        filled = pd.handpan_surface(s.updated(handpan_fill=True), 1280 / 726)
+        self.assertGreater(filled.pan[2], 1.1 * filled.pan[3])
+        self.assertEqual(filled.pan[3], wide.pan[3])
+        upright = pd.handpan_surface(s.updated(handpan_fill=True, handpan_scale="D Kurd"), 800 / 1206)
+        self.assertGreater(upright.pan[3], 1.1 * upright.pan[2])
 
 
 class ShapeTest(unittest.TestCase):
@@ -111,6 +138,86 @@ class ShapeTest(unittest.TestCase):
         self.assertTrue(p.contains(*p.local(0.5, 0.75)))
         self.assertFalse(p.contains(*p.local(0.75, 0.5)))
         self.assertEqual(tuple(round(v, 9) for v in p.surface_point(*p.local(0.6, 0.7))), (0.6, 0.7))
+
+
+class HitTest(unittest.TestCase):
+    """The hit test: active areas larger than the drawn fields, split by the weighted distance;
+    the shoulder; the nearest field within hit_max; the edge's expression beyond the edge."""
+
+    def surface(self, scale=1.35, hit_max=1.8, background=True):
+        # Two circles side by side (radii 0.1 and 0.2, a gap of 0.1) and a background disc
+        pads = [pd.Pad(0, 60, 0.4, 0.5, 0.1, 0.1), pd.Pad(1, 62, 0.8, 0.5, 0.2, 0.2)]
+        if background:
+            pads.append(pd.Pad(2, 39, 0.6, 0.5, 0.45, 0.45, background=True, drawn=False))
+        return pd.PadSurface("handpan", 2.0, pads, None, scale, hit_max)
+
+    def index(self, surface, px, py):
+        got = surface.hit(px / surface.aspect, py)
+        return None if got is None else got[0].index
+
+    def test_enlarged_and_weighted(self):
+        sf = self.surface()
+        self.assertEqual(self.index(sf, 0.53, 0.5), 0)   # 1.3 radii from the small one: its area
+        self.assertEqual(self.index(sf, 0.4, 0.37), 0)   # above it, in the enlarged zone
+        # The gap 0.5..0.6: split where the distances in radii are equal (0.5 + 0.1 / 3)
+        self.assertEqual(self.index(sf, 0.532, 0.5), 0)
+        self.assertEqual(self.index(sf, 0.535, 0.5), 1)
+        # Without enlargement the gap is the background's
+        self.assertEqual(self.index(self.surface(scale=1.0), 0.53, 0.5), 2)
+
+    def test_background_and_reach(self):
+        sf = self.surface()
+        self.assertEqual(self.index(sf, 0.6, 0.75), 2)    # in the background, outside the areas
+        self.assertEqual(self.index(sf, 1.08, 0.5), 1)    # 1.4 radii: outside the background, within hit_max
+        self.assertIsNone(self.index(sf, 1.2, 0.5))      # 2 radii: beyond hit_max
+        self.assertIsNone(self.index(self.surface(hit_max=1.0), 1.08, 0.5))  # hit_max off
+        no_bg = self.surface(background=False)
+        self.assertEqual(self.index(no_bg, 0.6, 0.75), 1)  # no shoulder: the nearest (1.6 radii of the big one)
+
+    def test_handpan_edges(self):
+        """Just outside the rim the field beside it plays; the shoulder slaps; with the defaults
+        the edge's expression beyond the drawn edge."""
+        inst, out = play({"surface": "handpan", "handpan_slap": 39, "pad_timbre_edge": 100}, 1280 / 726)
+        sf = inst.pads
+        cx, cy, r, _ = sf.pan
+        top = min((p for p in sf.pads if p.kind == "tone"), key=lambda p: p.cy)
+        # Radially outwards from the top field, just outside the rim
+        dx, dy = top.cx - cx, top.cy - cy
+        k = (r * 1.01) / math.hypot(dx, dy)
+        inst.touch(TouchEvent("down", 1, (cx + dx * k) / sf.aspect, cy + dy * k))
+        t = inst.touches_info()[0]
+        self.assertEqual(t["pad"], top.index)
+        self.assertEqual((t["distance"], t["timbre"]), (1.0, 100))  # clamped: the edge's CC74
+        # The shoulder between two fields' areas, near the rim: the slap
+        inst.touch(TouchEvent("down", 2, (cx + 0.985 * r) / sf.aspect, cy - 0.04))
+        self.assertEqual(inst.touches_info()[1]["note"], 39)
+        # A slide into the neighbour's area keeps the note
+        inst.touch(TouchEvent("move", 1, *sf.point(top.index - 1)))
+        self.assertEqual(inst.touches_info()[0]["note"], top.note)
+
+    def test_distance_clamp(self):
+        inst, out = play({"surface": "handpan", "pad_timbre_edge": 100, "pad_distance_clamp": 1.2}, 1.0)
+        inst.touch(TouchEvent("down", 1, *inst.pads.point(0, 0.5 + 0.65, 0.5)))  # 1.3 ding radii
+        t = inst.touches_info()[0]
+        self.assertEqual((t["pad"], t["distance"], t["timbre"]), (0, 1.2, 120))
+
+    def test_drum_gaps(self):
+        s = {"surface": "drums", "drum_columns": 2, "drum_rows": 1, "drum_gap": 0.2}
+        inst, out = play(s, 2.0)
+        self.assertEqual(inst.pads.hit(0.499, 0.5)[0].index, 0)  # the gap: the nearest pad
+        self.assertEqual(inst.pads.hit(0.501, 0.5)[0].index, 1)
+        self.assertEqual(inst.pads.hit(0.25, 0.005)[0].index, 0)  # the window's edge
+        inst, out = play({**s, "drum_hit_scale": 1}, 2.0)
+        self.assertIsNone(inst.pads.hit(0.499, 0.5))
+
+    def test_outline(self):
+        sf = self.surface()
+        outline = sf.hit_outline(0, 8)
+        self.assertEqual(len(outline), 8)
+        right = outline[0]  # towards the big one: the split at 0.5 + 0.1 / 3
+        self.assertAlmostEqual(right[0], 0.5 + 0.1 / 3, places=3)
+        self.assertAlmostEqual(outline[2][1], 0.5 + 0.135, places=3)  # downwards: 1.35 radii
+        self.assertEqual(sf.hit_outline(2), [])
 
 
 class PlayTest(unittest.TestCase):
@@ -153,7 +260,7 @@ class PlayTest(unittest.TestCase):
 
     def test_handpan_slap_and_gaps(self):
         inst, out = play({"surface": "handpan", "handpan_slap": 39}, 1.6)
-        cx, cy, r = inst.pads.pan
+        cx, cy, r, _ = inst.pads.pan
         # The shoulder (in the pan, outside the fields): the slap
         inst.touch(TouchEvent("down", 1, (cx + 0.92 * r) / 1.6, cy))
         self.assertEqual(out.messages[-1], bytes([0x91, 39, 100]))

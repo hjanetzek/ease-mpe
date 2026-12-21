@@ -54,7 +54,8 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "member_count", "bend_range", "master_bend_range", "channel_bend_range", "surface", "drum_columns",
                 "drum_rows", "drum_gap", "drum_shape", "drum_base", "drum_notes", "handpan_scale", "handpan_transpose",
                 "handpan_slap", "pad_velocity", "pad_velocity_centre", "pad_velocity_edge", "pad_timbre_centre",
-                "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range")
+                "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range", "drum_hit_scale",
+                "handpan_hit_scale", "handpan_hit_max", "pad_distance_clamp")
 
 
 NO_CHANNEL = -1
@@ -107,8 +108,20 @@ def parse_args(argv=None):
                     help="handpan: a preset (" + ", ".join(HANDPAN_SCALES) + ") or notes \"D3 | A3 Bb3 C4 ... "
                          "[| bottom notes]\" (the ding | the ring from low to high)")
     sf.add_argument("--handpan-transpose", type=int, default=d.handpan_transpose, help="handpan: semitones")
+    sf.add_argument("--handpan-hit-scale", type=float, default=d.handpan_hit_scale,
+                    help="handpan: the fields' active areas in their drawn radii (1..3; overlaps go to the nearest)")
+    sf.add_argument("--handpan-hit-max", type=float, default=d.handpan_hit_max,
+                    help="handpan: beyond the active areas and the shoulder, the nearest field within this many "
+                         "radii (at most --handpan-hit-scale: off)")
+    sf.add_argument("--handpan-show-hit", action="store_true", help="handpan: outline the fields' active areas")
+    sf.add_argument("--handpan-fill", action="store_true",
+                    help="handpan: a slightly elliptical pan filling more of a wide or tall window")
     sf.add_argument("--handpan-slap", default=None, metavar="NOTE",
                     help="handpan: the note of the shoulder (the pan outside the fields; default: silent)")
+    sf.add_argument("--drum-hit-scale", type=float, default=d.drum_hit_scale,
+                    help="drums: the pads' active areas in their drawn half axes (1..3; gaps go to the nearest)")
+    sf.add_argument("--pad-distance-clamp", type=float, default=d.pad_distance_clamp,
+                    help="pads: the expression's distance clamped to this (1: the drawn edge)")
     sf.add_argument("--pad-velocity", default=d.pad_velocity, choices=PAD_VELOCITIES,
                     help="pads: the velocity fixed (--velocity) or from the strike's distance to the centre")
     sf.add_argument("--pad-velocity-centre", type=int, default=d.pad_velocity_centre, help="pads: at the centre")
@@ -223,6 +236,8 @@ def settings_from_args(args) -> Settings:
     values = {key: getattr(args, key) for key in SETTING_ARGS}
     values["show_outside"] = not args.hide_outside
     values["snap"] = not args.no_snap
+    values["handpan_show_hit"] = args.handpan_show_hit
+    values["handpan_fill"] = args.handpan_fill
     values["send_config"] = not args.no_config
     if args.master is None:
         values["master"] = 15 if args.zone == "upper" else 0

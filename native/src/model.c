@@ -377,6 +377,10 @@ void model_start(model *m)
 
 /* ---- Pads (pads.py: the same formulas in the same order) ------------------------------------ */
 
+/* ABI 2: the hit test's fields took reserved space, the sizes stay */
+_Static_assert(sizeof(easempe_pad) == 64, "easempe_pad: ABI 2 size");
+_Static_assert(sizeof(easempe_pad_settings) == 88, "easempe_pad_settings: ABI 2 size");
+
 void pad_local(const easempe_pad *p, double px, double py, double *lx, double *ly)
 {
     double dx = px - p->cx;
@@ -407,13 +411,63 @@ int pad_contains(const easempe_pad *p, double lx, double ly)
     return 1;
 }
 
+double pad_hit_distance(const easempe_pad *p, double lx, double ly)
+{
+    if (p->shape == EASEMPE_PAD_ELLIPSE) {
+        double u = lx / p->rx;
+        double v = ly / p->ry;
+        return sqrt(u * u + v * v);
+    }
+    double u = fabs(lx) / p->rx;
+    double v = fabs(ly) / p->ry;
+    return u >= v ? u : v;  /* Python's max(u, v) */
+}
+
+/* PadSurface.hit */
 int pad_hit(const model_table *t, double x, double y, double *lx, double *ly)
 {
-    double px = x * t->pad.aspect;
+    const easempe_pad_settings *s = &t->pad;
+    double px = x * s->aspect;
+    double scale = s->hit_scale > 1.0 ? s->hit_scale : 1.0;  /* max(1.0, hit_scale) */
+    int best = -1, near = -1;
+    double best_h = 0, near_h = 0, best_lx = 0, best_ly = 0, near_lx = 0, near_ly = 0;
     for (int i = 0; i < t->pad_count; i++) {
-        pad_local(&t->pads[i], px, y, lx, ly);
-        if (pad_contains(&t->pads[i], *lx, *ly))
+        const easempe_pad *p = &t->pads[i];
+        if (p->hit == EASEMPE_PAD_HIT_BACKGROUND)
+            continue;
+        double u, v;
+        pad_local(p, px, y, &u, &v);
+        double h = pad_hit_distance(p, u, v);
+        if ((pad_contains(p, u, v) || (scale > 1.0 && h <= scale)) && (best < 0 || h < best_h)) {
+            best = i;
+            best_h = h;
+            best_lx = u;
+            best_ly = v;
+        }
+        if (near < 0 || h < near_h) {
+            near = i;
+            near_h = h;
+            near_lx = u;
+            near_ly = v;
+        }
+    }
+    if (best >= 0) {
+        *lx = best_lx;
+        *ly = best_ly;
+        return best;
+    }
+    for (int i = 0; i < t->pad_count; i++) {
+        const easempe_pad *p = &t->pads[i];
+        if (p->hit != EASEMPE_PAD_HIT_BACKGROUND)
+            continue;
+        pad_local(p, px, y, lx, ly);
+        if (pad_contains(p, *lx, *ly))
             return i;
+    }
+    if (near >= 0 && s->hit_max > scale && near_h <= s->hit_max) {
+        *lx = near_lx;
+        *ly = near_ly;
+        return near;
     }
     return -1;
 }
@@ -435,9 +489,15 @@ double pad_angle(const easempe_pad *p, double lx, double ly)
     return a;
 }
 
+double pad_clamp(const easempe_pad_settings *s, double d)
+{
+    double c = s->distance_clamp > 1.0 ? s->distance_clamp : 1.0;  /* max(1.0, pad_distance_clamp) */
+    return c < d ? c : d;  /* Python's min(d, c) */
+}
+
 static double shaped(double d, double curve)
 {
-    return pow(d < 1.0 ? d : 1.0, curve);  /* Python's min(1.0, d) ** curve */
+    return pow(d, curve);
 }
 
 int32_t pad_timbre(const easempe_pad_settings *s, double d)
@@ -602,7 +662,7 @@ static int pad_down(model *m, int32_t id, double x, double y, int from_device, u
     t.r0 = ly;
     t.x0 = t.x = x;
     t.y0 = t.y = y;
-    double d = pad_distance(p, lx, ly);
+    double d = pad_clamp(ps, pad_distance(p, lx, ly));
     t.distance0 = t.distance = d;
     t.angle = pad_angle(p, lx, ly);
     t.timbre = pad_timbre(ps, d);
@@ -634,7 +694,7 @@ static void pad_move(model *m, model_touch *t, double x, double y)
     const easempe_pad_settings *ps = &tab->pad;
     double lx, ly;
     pad_local(p, x * ps->aspect, y, &lx, &ly);
-    double d = pad_distance(p, lx, ly);
+    double d = pad_clamp(ps, pad_distance(p, lx, ly));
     t->distance = d;
     t->angle = pad_angle(p, lx, ly);
     t->timbre = pad_timbre(ps, d);
@@ -833,7 +893,9 @@ model_table *model_table_copy(const easempe_table *src, int *err)
             ps->velocity_centre > 127 || ps->velocity_edge < 1 || ps->velocity_edge > 127 ||
             ps->timbre_centre < 0 || ps->timbre_centre > 127 || ps->timbre_edge < 0 || ps->timbre_edge > 127 ||
             (ps->angle_cc != EASEMPE_NONE && (ps->angle_cc < 0 || ps->angle_cc > 127)) ||
-            ps->bend_mode < EASEMPE_PAD_BEND_OFF || ps->bend_mode > EASEMPE_PAD_BEND_HORIZONTAL)
+            ps->bend_mode < EASEMPE_PAD_BEND_OFF || ps->bend_mode > EASEMPE_PAD_BEND_HORIZONTAL ||
+            !(ps->hit_scale >= 0 && isfinite(ps->hit_scale)) || !(ps->hit_max >= 0 && isfinite(ps->hit_max)) ||
+            !(ps->distance_clamp >= 0 && isfinite(ps->distance_clamp)))
             return NULL;
         for (int32_t i = 0; i < src->pad_count; i++) {
             const easempe_pad *p = &src->pads[i];
@@ -841,6 +903,7 @@ model_table *model_table_copy(const easempe_table *src, int *err)
                   isfinite(p->cy) && isfinite(p->angle) && p->corner >= 0 && p->corner <= p->rx &&
                   p->corner <= p->ry) ||
                 p->shape < EASEMPE_PAD_RECT || p->shape > EASEMPE_PAD_ROUNDED ||
+                p->hit < EASEMPE_PAD_HIT_FIELD || p->hit > EASEMPE_PAD_HIT_BACKGROUND ||
                 (p->note != EASEMPE_NONE && (p->note < 0 || p->note > 127)))
                 return NULL;
         }

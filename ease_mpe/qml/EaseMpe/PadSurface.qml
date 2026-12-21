@@ -29,7 +29,7 @@ Item {
     property bool showMarkers: true
     readonly property int activeTouches: touchArea.down
     readonly property real unit: height
-    readonly property bool handpan: engine.pan.r !== undefined
+    readonly property bool handpan: engine.pan.rx !== undefined
     readonly property var touchList: showMarkers ? engine.touches : []
 
     signal touchPressed(int id, real x, real y)
@@ -49,26 +49,67 @@ Item {
         color: surface.theme.background
     }
 
-    // The pan: a dark disc with a lighter rim (it lights while the shoulder's slap sounds)
+    // The pan: a dark disc with a lighter rim (it lights while the shoulder's slap sounds); with
+    // handpan_fill a disc stretched to the pan's ellipse
     Rectangle {
+        id: pan
         visible: surface.handpan
+        readonly property real rx: (surface.engine.pan.rx || 0) * surface.unit
+        readonly property real ry: (surface.engine.pan.ry || 0) * surface.unit
+        readonly property real r: Math.min(rx, ry)
         readonly property bool slapLit: {
             surface.engine.revision
             for (var i = 0; i < surface.engine.pads.length; i++)
                 if (surface.engine.pads[i].kind === "slap" && surface.engine.padLit(i) !== "") return true
             return false
         }
-        x: ((surface.engine.pan.cx || 0) - (surface.engine.pan.r || 0)) * surface.unit
-        y: ((surface.engine.pan.cy || 0) - (surface.engine.pan.r || 0)) * surface.unit
-        width: 2 * (surface.engine.pan.r || 0) * surface.unit
+        x: (surface.engine.pan.cx || 0) * surface.unit - r
+        y: (surface.engine.pan.cy || 0) * surface.unit - r
+        width: 2 * r
         height: width
         radius: width / 2
+        transform: Scale {
+            origin.x: pan.r; origin.y: pan.r
+            xScale: pan.r > 0 ? pan.rx / pan.r : 1
+            yScale: pan.r > 0 ? pan.ry / pan.r : 1
+        }
         gradient: Gradient {
             GradientStop { position: 0.0; color: surface.theme.panLight }
             GradientStop { position: 1.0; color: surface.theme.panDark }
         }
         border.width: Math.max(3, width * 0.012)
         border.color: slapLit ? surface.theme.held : surface.theme.panRim
+    }
+
+    // The fields' active areas (handpan_show_hit): faint dashed outlines, larger than the drawn
+    // fields, split between neighbours
+    Repeater {
+        model: surface.engine.pads
+        delegate: Shape {
+            id: area
+            required property var modelData
+            visible: modelData.hitOutline.length > 2
+            anchors.fill: parent
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeWidth: 1.5
+                strokeColor: surface.theme.hitOutline
+                strokeStyle: ShapePath.DashLine
+                dashPattern: [3, 3]
+                fillColor: surface.theme.hitFill
+                PathPolyline {
+                    path: {
+                        var points = []
+                        var outline = area.modelData.hitOutline
+                        for (var i = 0; i <= outline.length; i++) {
+                            var p = outline[i % outline.length]
+                            points.push(Qt.point(p.x * surface.unit, p.y * surface.unit))
+                        }
+                        return points
+                    }
+                }
+            }
+        }
     }
 
     Repeater {

@@ -88,19 +88,38 @@ curve), on the strike and as the finger moves on (per note in MPE mode). Options
 (default off: no bend on pads). A strike sends a ripple from the finger as wide as its distance;
 a dashed ellipse around the pad centre shows the distance while the finger stays.
 
+**The hit areas are larger than the drawn pads**, so that strikes on the edges aren't lost: a
+pad plays within its drawn radii times the hit scale (`--handpan-hit-scale 1.35`,
+`--drum-hit-scale 1.25`; 1: only the drawn shape). Where enlarged areas meet, the touch goes to
+the pad it is nearest to in that pad's radii (bigger fields reach further; the space between
+them is split fairly, as in a weighted Voronoi diagram). Beyond its drawn edge a pad plays with
+the edge's expression: the distance stays normalised to the drawn shape and is clamped to 1
+(`--pad-distance-clamp 1.3` lets it go on a little past the edge's CC74 and velocity). The note
+stays with the pad the finger landed on while it slides on, also into a neighbour's area.
+
 - **drums**: a grid of pads, `--drum-columns 4 --drum-rows 4`, `--drum-gap 0.08`,
   `--drum-shape rounded|round|square`; the notes from `--drum-base 36` (GM: Kick, Side Stick,
   Snare, Clap, ...) to the right and upwards, or `--drum-notes "36 38 42 46"`. Pads show the GM
   name and the note.
-- **handpan**: a dark pan with the ding in the middle and the tone fields around it in the
-  handpan's zigzag (the scale goes up alternating left and right from the bottom, the field
-  nearest you is the lowest), lower notes bigger. `--handpan-scale "D Kurd"` (also "D Celtic
+- **handpan**: a dark pan as large as the window's smaller side allows, the ding in the middle
+  and the tone fields around it in the handpan's zigzag (the scale goes up alternating left and
+  right from the bottom, the field nearest you is the lowest), lower notes bigger, their outer
+  edges on one circle near the rim. `--handpan-scale "D Kurd"` (also "D Celtic
   Minor", "D Integral", "D Hijaz", "F Pygmy", "D Amara", "F Equinox", "D Kurd 12" with three
   bottom notes) or your own: `--handpan-scale "D3 | A3 Bb3 C4 D4 E4 F4 G4 A4 | F3 G3"` (the ding
-  | 3..12 ring notes from low to high | up to 8 bottom notes, drawn beside the pan where there is
-  room, else as an outer ring). `--handpan-transpose N`. `--handpan-slap 39`: the shoulder (the
-  pan outside the fields) plays that note (default: silent). The circle keeps its shape in any
-  window.
+  | 3..12 ring notes from low to high | up to 8 bottom notes, drawn big beside the pan where there
+  is room, on an arc close to its rim: left and right, in a portrait window below and above;
+  else as an outer ring). `--handpan-transpose N`. `--handpan-slap 39`: the shoulder (the pan
+  outside the fields' active areas) plays that note (default: silent). The circle keeps its
+  shape in any window; `--handpan-fill` (or "Fill" in the settings bar) stretches it into a
+  slight ellipse (up to 1.22:1) to use more of a wide or tall window.
+
+  Where a touch goes on the handpan: into the field whose active area (`--handpan-hit-scale`,
+  "Hit" in the settings bar) holds it, the nearest one where areas overlap; else, inside the
+  pan, the shoulder's slap if set; else (also just outside the rim, around the bottom notes) the
+  nearest field within `--handpan-hit-max 1.8` of its radii (at most the hit scale: off); else
+  nothing. `--handpan-show-hit` ("Areas" in the settings bar) outlines the active areas, a hint
+  for tuning them (the outline of each field's area reached from its centre).
 
 The scripted touches take `cell=C,R` as the drum pad in column C, row R (0, 0 at the bottom
 left), and on the handpan `cell=I,0` as field I (0 the ding, then the ring from the lowest),

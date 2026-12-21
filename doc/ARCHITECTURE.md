@@ -108,28 +108,36 @@ instrument builds (`Instrument.pads`) for "drums" or "handpan". Pads live in sur
 surface's aspect (`set_aspect`, from `setGridGeometry`), which lays the pads out again (held
 notes end) when it changes.
 
-A touch lands on the first pad that contains it (rect, ellipse or rounded rect; rotated
-ellipses for the handpan's fields, the long axis radial) and plays that pad's note with the
+A touch lands on a pad by the hit test (pads.py "hit test"): every field (rect, ellipse or
+rounded rect; rotated ellipses for the handpan's fields, the long axis radial) has an active area
+larger than its drawn shape (`drum_hit_scale`, `handpan_hit_scale` times its half axes); where
+those overlap, the field nearest in its own radii wins; else the background (the handpan's
+shoulder); else the nearest field within `handpan_hit_max` radii. It plays that pad's note with the
 expression of its position in the pad's frame (pads.py "Expression"): the distance d from the
-centre, normalised to the half axes, gives CC74 (centre 0, edge 127 by default, `pad_curve`),
+centre, normalised to the drawn half axes and clamped to `pad_distance_clamp` (1: the edge's
+expression in the enlarged area), gives CC74 (centre 0, edge 127 by default, `pad_curve`),
 optionally the velocity (centre loud), the angle an extra CC; the move after the strike updates
 CC74 (and the angle CC) on the note's channel; a pitch bend only if `pad_bend` is set (from the
 move since the touch-down: radial, vertical, horizontal). The outputs carry the extra CC as a
 fourth expression value (`mpe_out._Expression`: before the Note On, repeats left out, no rest
 value; channel-wide in channel mode).
 
-The handpan: the ding (a circle of a quarter of the pan's radius) in the middle, the ring of
-3..12 tone fields at 0.62 of the radius in the zigzag (`pads.zigzag`: the lowest nearest the
+The handpan: the pan as large as the window's smaller side allows (`handpan_fill`: up to 1.22
+times that along the longer side, an ellipse), the ding (0.29 of the pan's radius) in the
+middle, the ring of 3..12 tone fields in the zigzag (`pads.zigzag`: the lowest nearest the
 player, then alternating left / right upwards; sizes shrink by up to 22 % towards the high
-notes), bottom notes beside the pan when the window is wide enough (else an outer ring), and
-with `handpan_slap` the shoulder: a last pad covering the whole pan, so it only gets what the
-fields don't. Scales (`pads.HANDPAN_SCALES`) are "ding | ring | bottom" note lists, parsed with
-the scaler's note names (`scaler.parse_note_name`); roles colour the ding's pitch class like a
-tonic.
+notes, their outer edges on one circle at 0.89 of the radius), bottom notes beside the pan on an
+arc close to its rim when the window is wide (or, in portrait, tall) enough (else an outer
+ring), and with `handpan_slap` the shoulder: a background pad covering the whole pan, so it only
+gets what the fields' active areas don't. Scales (`pads.HANDPAN_SCALES`) are "ding | ring |
+bottom" note lists, parsed with the scaler's note names (`scaler.parse_note_name`); roles colour
+the ding's pitch class like a tonic.
 
 `PadSurface.qml` draws them: the pan (a disc with a rim that lights for the slap), the fields
 as dimples (a radial gradient in a Shape ellipse) or rounded rectangles, labels upright,
-markers with the distance ellipse and a ripple per strike.
+markers with the distance ellipse and a ripple per strike; with `handpan_show_hit` the active
+areas' outlines (`PadSurface.hit_outline`: per ray from the field's centre the farthest point
+still hitting it, computed in Python when the layout changes).
 
 ## Touch input
 

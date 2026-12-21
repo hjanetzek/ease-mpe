@@ -63,6 +63,14 @@ values, CC74 at the centre / edge, the angle CC, the bend mode), and reserved sp
 `jack_sched_policy`, `jack_sched_priority`. `easempe_sizeof` knows "pad" and "pad_settings";
 `native.py` checks every struct's size and the ABI version on loading.
 
+Still ABI 2, in reserved space (2026-12-21; the sizes unchanged, `_Static_assert` in `model.c`):
+the hit areas. `easempe_pad.hit` (`EASEMPE_PAD_HIT_FIELD` / `_BACKGROUND`) and
+`easempe_pad_settings.hit_scale`, `hit_max`, `distance_clamp`. Zero in them (a table of ABI 2's
+first build) means what that build did: a field, the drawn shapes (`hit_scale` below 1 is 1),
+no reach (`hit_max` off), the distance clamped to 1. Only where drawn pads overlapped does the
+first build differ: it took the first pad in table order, now the nearest field wins and the
+background comes last.
+
 ### Loading from Python
 
 `ease_mpe/native.py` loads the library through ctypes, in this order:
@@ -208,18 +216,35 @@ role colours and the lit cells (Python computes those from the touches it polls)
 
 With `surface` `EASEMPE_SURFACE_PADS` the touches play the `pads` instead of the cells (the
 keygrid's fields are still filled and checked). Python lays the pads out (`ease_mpe/pads.py`:
-the drum grid, the handpan's ding, ring and bottom fields, the shoulder as a last pad covering
-the pan) in surface units, x `0..aspect`, y `0..1`; C does the rest with the same formulas:
+the drum grid, the handpan's ding, ring and bottom fields, the shoulder as a background pad
+covering the pan; the hit scale and reach per surface) in surface units, x `0..aspect`, y
+`0..1`; C does the rest with the same formulas:
 
-- the hit test: the touch at grid `(x, y)` is at `(x * aspect, y)`; per pad in table order its
-  frame (`lx = cos a dx + sin a dy`, `ly = -sin a dx + cos a dy`) and the shape test (ellipse,
-  rectangle, rounded rectangle); the first pad containing it wins; a silent pad (`note`
-  `EASEMPE_NONE`) takes the touch and plays nothing;
-- the strike: `d = sqrt((lx/rx)^2 + (ly/ry)^2)`, `c = min(1, d)^curve`; CC74 `round(timbre_centre
-  + (timbre_edge - timbre_centre) c)`; the velocity from the distance (`velocity_centre ..
-  velocity_edge`) or as on the keygrid (fixed, pressure, size); the angle `atan2(-ly/ry, lx/rx)`
-  in `[0, 2 pi)` as `round(a / 2 pi * 127)` on `angle_cc`; the Note On's bend is the centre;
-- moves: CC74 and the angle CC from the landing pad's frame (also outside it); the bend
+- the hit test: the touch at grid `(x, y)` is at `(x * aspect, y)`; per pad its frame
+  (`lx = cos a dx + sin a dy`, `ly = -sin a dx + cos a dy`), the drawn shape test (ellipse,
+  rectangle, rounded rectangle) and the hit distance `h` (an ellipse's `sqrt((lx/rx)^2 +
+  (ly/ry)^2)`, a (rounded) rectangle's `max(|lx|/rx, |ly|/ry)`; 1 on the drawn edge). With
+  `s = max(1, hit_scale)`, the active area of a field (`hit` `EASEMPE_PAD_HIT_FIELD`) is its drawn
+  shape and, if `s > 1`, `h <= s`:
+  1. of the fields whose active area holds the touch, the one with the smallest `h` (the first in
+     table order on a tie): enlarged areas that overlap split the space between the fields by
+     the weighted distance, Voronoi-like;
+  2. else the first background pad (`EASEMPE_PAD_HIT_BACKGROUND`, the handpan's shoulder) whose
+     drawn shape holds it;
+  3. else, if `hit_max > s`, the field with the smallest `h` if `h <= hit_max` (just outside the
+     pan's rim, beside the bottom notes, in the drum grid's outer gaps);
+  4. else nothing.
+
+  A silent pad (`note` `EASEMPE_NONE`) takes the touch and plays nothing. The note stays with
+  the touch-down pad while the finger slides on (into a neighbour's area too);
+- the strike: `d = min(sqrt((lx/rx)^2 + (ly/ry)^2), max(1, distance_clamp))`, normalised to the
+  drawn shape (0 at the centre, 1 on the drawn edge, the edge's value in the enlarged area by
+  default), `c = d^curve`; CC74 `round(timbre_centre + (timbre_edge - timbre_centre) c)` (within
+  0..127); the velocity from the distance (`velocity_centre .. velocity_edge`, within 1..127) or
+  as on the keygrid (fixed, pressure, size); the angle `atan2(-ly/ry, lx/rx)` in `[0, 2 pi)` as
+  `round(a / 2 pi * 127)` on `angle_cc`; the Note On's bend is the centre;
+- moves: CC74 and the angle CC from the landing pad's frame (also outside it, `d` clamped as at
+  the strike); the bend
   (`bend_mode`) from the move since the touch-down in pad radii, clamped to ±1, times
   `bend_range` semitones: radial `d - d0`, vertical `(ly0 - ly) / ry`, horizontal
   `(lx - lx0) / rx`.
@@ -470,9 +495,11 @@ def hide(self, chain):
   never starts one): unique client names (also the `-2` fallback), the pretty name, a real-time
   replay into a reader client: all events, in order, at one period's latency.
 - `tests/test_native.py` (skipped without the library): **parity** of the MIDI bytes and of the
-  touches between a Python `Instrument` and one with the engine attached: the pads (10 drum and
-  handpan variants: every pad struck at its centre, edge, outside and slid; a fuzz with aspect
-  and settings changes; the app headless and offscreen), scripted touches,
+  touches between a Python `Instrument` and one with the engine attached: the pads (16 drum and
+  handpan variants, also drawn-only, wide hit areas, a distance clamp, filled and portrait: every
+  pad struck at its centre, edge, in its enlarged zone, outside and slid; the pan's rim from just
+  inside to outside all around; slides from every field into its neighbour's area; a fuzz with
+  aspect and settings changes; the app headless and offscreen), scripted touches,
   stealing, channel mode, settings changes, 21 setting variants (in-key, 17-TET,
   Bohlen-Pierce, hidden cells, small grids, notes beyond 127, master none, upper zone, channel
   none, ...) and a seeded fuzz of thousands of touches; the evdev replay against the Python model

@@ -66,6 +66,9 @@ enum easempe_velocity_source { EASEMPE_VELOCITY_FIXED = 0, EASEMPE_VELOCITY_PRES
 /* What the table plays: the keygrid (cells, row notes) or pads (drums, the handpan). */
 enum easempe_surface { EASEMPE_SURFACE_KEYGRID = 0, EASEMPE_SURFACE_PADS = 1 };
 enum easempe_pad_shape { EASEMPE_PAD_RECT = 0, EASEMPE_PAD_ELLIPSE = 1, EASEMPE_PAD_ROUNDED = 2 };
+/* A pad's part in the hit test (easempe_pad.hit): a field, or the background (the handpan's
+ * shoulder), which only gets what no field's active area holds */
+enum easempe_pad_hit { EASEMPE_PAD_HIT_FIELD = 0, EASEMPE_PAD_HIT_BACKGROUND = 1 };
 /* Pitch bend on a pad from the move since the touch-down (in pad radii, clamped to [-1, 1]) */
 enum easempe_pad_bend {
     EASEMPE_PAD_BEND_OFF = 0, EASEMPE_PAD_BEND_RADIAL = 1, EASEMPE_PAD_BEND_VERTICAL = 2, EASEMPE_PAD_BEND_HORIZONTAL = 3
@@ -120,8 +123,13 @@ typedef struct easempe_cell {
 /* A pad (ease_mpe.pads.Pad) in surface units: x 0..aspect from the left, y 0..1 from the top
  * (aspect = the surface's width / height in pixels; a touch at grid (x, y) is at (x * aspect, y)).
  * Its frame: dx = px - cx, dy = py - cy; lx = cos(angle) dx + sin(angle) dy,
- * ly = -sin(angle) dx + cos(angle) dy. Inside: an ellipse (lx/rx)^2 + (ly/ry)^2 <= 1, a rectangle
- * |lx| <= rx and |ly| <= ry, a rounded rectangle without its corners beyond `corner`. */
+ * ly = -sin(angle) dx + cos(angle) dy. Inside (drawn): an ellipse (lx/rx)^2 + (ly/ry)^2 <= 1, a
+ * rectangle |lx| <= rx and |ly| <= ry, a rounded rectangle without its corners beyond `corner`.
+ * The hit distance h: an ellipse's sqrt((lx/rx)^2 + (ly/ry)^2), a (rounded) rectangle's
+ * max(|lx|/rx, |ly|/ry). The hit test (pads.py "hit test"), s = max(1, hit_scale):
+ * 1. of the fields that hold the point (drawn, or h <= s if s > 1) the smallest h, the first on a
+ *    tie; 2. else the first background pad holding it (drawn); 3. else the field with the smallest
+ *    h if hit_max > s and h <= hit_max; 4. else none. */
 typedef struct easempe_pad {
     double cx, cy;              /* the centre */
     double rx, ry;              /* the half axes in the pad's frame, > 0 */
@@ -129,11 +137,14 @@ typedef struct easempe_pad {
     double corner;              /* EASEMPE_PAD_ROUNDED: the corner radius, <= min(rx, ry) */
     int32_t shape;              /* enum easempe_pad_shape */
     int32_t note;               /* 0..127, EASEMPE_NONE: silent (a touch there plays nothing) */
-    int32_t reserved[2];
+    int32_t hit;                /* enum easempe_pad_hit (0: a field) */
+    int32_t reserved;
 } easempe_pad;
 
-/* The pads' expression (ease_mpe.settings: the pad_* settings; pads.py "Expression"): the
- * distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root), c = min(1, d)^curve. */
+/* The pads' hit test and expression (ease_mpe.settings: the pad_* settings; pads.py "Expression"):
+ * the distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root) clamped to
+ * max(1, distance_clamp), c = d^curve. hit_scale, hit_max and distance_clamp took reserved space
+ * of ABI 2's first build: 0 there means no enlargement, no nearest-field reach, the clamp 1. */
 typedef struct easempe_pad_settings {
     double aspect;              /* the surface's width / height, > 0 */
     double curve;               /* > 0 */
@@ -143,7 +154,12 @@ typedef struct easempe_pad_settings {
     int32_t timbre_centre, timbre_edge;      /* CC74 at d 0 and d >= 1, 0..127 */
     int32_t angle_cc;           /* the angle's controller (0..127), EASEMPE_NONE: off */
     int32_t bend_mode;          /* enum easempe_pad_bend */
-    int32_t reserved[9];
+    int32_t reserved0;
+    double hit_scale;           /* the fields' active areas: h <= hit_scale (>= 0; below 1: 1) */
+    double hit_max;             /* outside them and the background: the nearest field with
+                                 * h <= hit_max (>= 0; off unless above max(1, hit_scale)) */
+    double distance_clamp;      /* the expression's distance clamp (>= 0; below 1: 1) */
+    double reserved1;
 } easempe_pad_settings;
 
 typedef struct easempe_table {

@@ -50,8 +50,10 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 2
-"""2: the surfaces (surface, drum_*, pad_*, handpan_*); a version 1 state gets their defaults."""
+STATE_VERSION = 3
+"""2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
+handpan_hit_scale, handpan_hit_max, pad_distance_clamp, handpan_show_hit, handpan_fill). An
+older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -128,6 +130,9 @@ class Settings:
     drum_base: int = 36
     """The note of the bottom-left pad; the others count up to the right, then upwards (GM drums
     from 36, the kick)."""
+    drum_hit_scale: float = 1.25
+    """The pads' active areas, in their drawn half axes (1..3): the gaps belong to the nearest
+    pad (pads.py "hit test")."""
     drum_notes: tuple[int, ...] = ()
     """Explicit notes in pad order (bottom left first, rows upwards) instead of drum_base; pads
     beyond the list are silent."""
@@ -150,12 +155,25 @@ class Settings:
     of the distance), "vertical" (up: up), "horizontal" (right: up)."""
     pad_bend_range: float = 1.0
     """Semitones for a move of one pad radius (half axis), clamped to that much."""
+    pad_distance_clamp: float = 1.0
+    """The expression's distance is clamped to this (1..4; 1: the drawn edge's expression also
+    in the enlarged hit area)."""
     handpan_scale: str = "D Kurd"
     """A preset (pads.HANDPAN_SCALES) or notes: "D3 | A3 Bb3 C4 D4 E4 F4 G4 A4" (the ding, the
     ring from low to high, optionally "| bottom notes")."""
     handpan_transpose: int = 0
     handpan_slap: int | None = None
-    """The note of the shoulder (in the pan, outside the fields), None: silent."""
+    """The note of the shoulder (in the pan, outside the fields' active areas), None: silent."""
+    handpan_hit_scale: float = 1.35
+    """The fields' active areas, in their drawn radii (1..3): where they overlap the nearest
+    field (in radii) wins (pads.py "hit test")."""
+    handpan_hit_max: float = 1.8
+    """Outside the active areas and the shoulder the nearest field within this many of its
+    radii (0..6; at most handpan_hit_scale: off)."""
+    handpan_show_hit: bool = False
+    """Outline the fields' active areas (a hint for tuning the hit areas)."""
+    handpan_fill: bool = False
+    """The pan a little elliptical, filling more of a wide (or tall) window."""
 
     # The channels
 
@@ -292,6 +310,12 @@ class Settings:
             raise SettingsError("pad_bend_range: -24..24 semitones")
         if not -48 <= self.handpan_transpose <= 48:
             raise SettingsError("handpan_transpose: -48..48")
+        if not 1 <= self.drum_hit_scale <= 3 or not 1 <= self.handpan_hit_scale <= 3:
+            raise SettingsError("drum_hit_scale, handpan_hit_scale: 1..3")
+        if not 0 <= self.handpan_hit_max <= 6:
+            raise SettingsError("handpan_hit_max: 0..6")
+        if not 1 <= self.pad_distance_clamp <= 4:
+            raise SettingsError("pad_distance_clamp: 1..4")
         if self.handpan_slap is not None and not 0 <= self.handpan_slap <= 127:
             raise SettingsError("handpan_slap: a note 0..127, or none")
         from .pads import HandpanError, parse_handpan
@@ -378,9 +402,10 @@ def _convert(key: str, value):
                 return tuple(parse_note_name(v) for v in value.replace(",", " ").split())
             return tuple(parse_note_name(v) for v in value or ())
         if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
-                   "pad_curve", "pad_bend_range"):
+                   "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_distance_clamp", "handpan_hit_scale",
+                   "handpan_hit_max"):
             return float(value)
-        if key in ("show_outside", "snap", "send_config"):
+        if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill"):
             return _bool(value)
         if key == "layout":
             text = str(value).replace("_", "-").lower()

@@ -59,14 +59,14 @@ class Cell(ctypes.Structure):
 
 class Pad(ctypes.Structure):
     _fields_ = [(name, ctypes.c_double) for name in ("cx", "cy", "rx", "ry", "angle", "corner")] + \
-        [("shape", ctypes.c_int32), ("note", ctypes.c_int32), ("reserved", ctypes.c_int32 * 2)]
+        [("shape", ctypes.c_int32), ("note", ctypes.c_int32), ("hit", ctypes.c_int32), ("reserved", ctypes.c_int32)]
 
 
 class PadSettings(ctypes.Structure):
     _fields_ = [("aspect", ctypes.c_double), ("curve", ctypes.c_double), ("bend_range", ctypes.c_double)] + \
         [(name, ctypes.c_int32) for name in ("velocity_mode", "velocity_centre", "velocity_edge", "timbre_centre",
-                                             "timbre_edge", "angle_cc", "bend_mode")] + \
-        [("reserved", ctypes.c_int32 * 9)]
+                                             "timbre_edge", "angle_cc", "bend_mode", "reserved0")] + \
+        [(name, ctypes.c_double) for name in ("hit_scale", "hit_max", "distance_clamp", "reserved1")]
 
 
 class Table(ctypes.Structure):
@@ -326,6 +326,7 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
             c.cx, c.cy, c.rx, c.ry, c.angle, c.corner = p.cx, p.cy, p.rx, p.ry, p.angle, p.corner
             c.shape = p.shape
             c.note = NONE if p.note is None else p.note
+            c.hit = 1 if p.background else 0
         t.surface = 1
         t.pad_count = len(pads.pads)
         t.pads = pad_array
@@ -338,6 +339,8 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
         ps.timbre_centre, ps.timbre_edge = settings.pad_timbre_centre, settings.pad_timbre_edge
         ps.angle_cc = NONE if settings.pad_angle_cc is None else settings.pad_angle_cc
         ps.bend_mode = BEND_MODES[settings.pad_bend]
+        ps.hit_scale, ps.hit_max = pads.hit_scale, pads.hit_max
+        ps.distance_clamp = settings.pad_distance_clamp
     return t, (cells, notes, pad_array)
 
 

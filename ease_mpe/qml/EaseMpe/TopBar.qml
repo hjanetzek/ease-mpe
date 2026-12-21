@@ -2,9 +2,9 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
-// drums, handpan; per surface its own settings); the keygrid's scale, tonic, layout, row
-// offset (and its unit), the Y mode, the octave, the MIDI mode, out-of-scale cells shown or
-// hidden, snap. The controls wrap into more rows on narrow windows; every one is at least
+// drums, handpan; per surface its own settings, the handpan's hit areas); the keygrid's scale,
+// tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode, out-of-scale
+// cells shown or hidden, snap. The controls wrap into more rows on narrow windows; every one is at least
 // theme.touchTarget high. The gear (or key S) folds it to a thin strip (tap it to open); a window
 // too small for the bar and the grid lays it over the grid (Main.qml). A host
 // can leave the bar out and set the same settings through engine.set / engine.apply.
@@ -127,6 +127,35 @@ Rectangle {
                 value: bar.s.handpan_transpose
                 onValueModified: bar.engine.set("handpan_transpose", value)
                 width: 120; height: bar.target
+                font.pixelSize: bar.theme.fontSize
+            }
+        }
+        // The handpan's hit areas: their size (in the fields' radii), outlined; the pan filled
+        Group {
+            visible: bar.handpan
+            Label { text: "Hit" }
+            Box {
+                readonly property var values: [1.0, 1.2, 1.35, 1.5, 1.75, 2.0]
+                model: values.map((v) => "×" + v.toFixed(2))
+                currentIndex: values.indexOf(bar.s.handpan_hit_scale)
+                displayText: "×" + Number(bar.s.handpan_hit_scale).toFixed(2)
+                onActivated: (i) => bar.engine.set("handpan_hit_scale", values[i])
+                width: 100
+            }
+            CheckBox {
+                text: "Areas"
+                height: bar.target
+                checked: bar.s.handpan_show_hit
+                onToggled: bar.engine.set("handpan_show_hit", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            CheckBox {
+                text: "Fill"
+                height: bar.target
+                checked: bar.s.handpan_fill
+                onToggled: bar.engine.set("handpan_fill", checked)
+                palette.windowText: bar.theme.text
                 font.pixelSize: bar.theme.fontSize
             }
         }

@@ -92,9 +92,11 @@ double model_note_at(const model_table *t, int32_t row, int32_t key);
 /* Pads (ease_mpe/pads.py) */
 void pad_local(const easempe_pad *p, double px, double py, double *lx, double *ly);
 int pad_contains(const easempe_pad *p, double lx, double ly);
-/* The first pad containing grid position (x, y), -1 none; *lx / *ly in its frame. */
+/* The pad hit at grid position (x, y) (easempe.h, easempe_pad), -1 none; *lx / *ly in its frame. */
 int pad_hit(const model_table *t, double x, double y, double *lx, double *ly);
 double pad_distance(const easempe_pad *p, double lx, double ly);
+double pad_hit_distance(const easempe_pad *p, double lx, double ly);
+double pad_clamp(const easempe_pad_settings *s, double d);
 double pad_angle(const easempe_pad *p, double lx, double ly);
 int32_t pad_timbre(const easempe_pad_settings *s, double d);
 int32_t pad_velocity(const easempe_pad_settings *s, double d);

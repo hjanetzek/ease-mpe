@@ -36,6 +36,8 @@ QtObject {
     property color panLight: "#2b2d33"
     property color panDark: "#0f1013"
     property color panRim: "#5b4a33"
+    property color hitOutline: "#80f2c14e"    // the fields' active areas (handpan_show_hit)
+    property color hitFill: "#14f2c14e"
     property color panTonic: "#3c5f9e"
     property color panField: "#43464f"
     property color ripple: "#f2c14e"

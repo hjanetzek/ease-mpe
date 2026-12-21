@@ -1,6 +1,13 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-21):**
+- **Handpan hit areas** (branch `handpan-hit`, after playing 0.4.0 on the Duet: edge hits got
+  lost): active areas larger than the drawn fields (`--handpan-hit-scale 1.35`,
+  `--drum-hit-scale 1.25`), overlaps to the nearest field in its radii, the shoulder, then the
+  nearest within `--handpan-hit-max 1.8`; the expression's distance clamped to the drawn edge
+  (`--pad-distance-clamp`); a larger pan and fields, bottom notes big on an arc beside the pan
+  (portrait: below / above), `--handpan-fill`, `--handpan-show-hit`; still ABI 2 (reserved
+  space), state version 3. **Not yet played on the Duet.**
 - **Drums and handpan** (branch `drums-handpan`, 2026-12-21): `--mode keygrid|drums|handpan`
   (the MIDI mode is now `--midi-mode`), `pads.py`, `PadSurface.qml`, the settings bar's "Play";
   the distance from the pad centre → CC74 (optionally velocity, an angle CC, a bend); handpan

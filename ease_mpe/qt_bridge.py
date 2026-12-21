@@ -130,7 +130,11 @@ class EaseBridge(QObject):
                         "note": c.note} for c in self.instrument.grid.cells]
         pads = self.instrument.pads
         self._pads = [p.info() for p in pads.pads] if pads is not None else []
-        self._pan = {"cx": pads.pan[0], "cy": pads.pan[1], "r": pads.pan[2]} if pads is not None and pads.pan else {}
+        show_hit = pads is not None and pads.kind == "handpan" and self.instrument.settings.handpan_show_hit
+        for info in self._pads:
+            info["hitOutline"] = [{"x": x, "y": y} for x, y in pads.hit_outline(info["index"])] if show_hit else []
+        self._pan = {"cx": pads.pan[0], "cy": pads.pan[1], "rx": pads.pan[2], "ry": pads.pan[3]} \
+            if pads is not None and pads.pan else {}
         self._layout_revision += 1
 
     def _update_lit(self) -> None:
@@ -214,12 +218,15 @@ class EaseBridge(QObject):
     @Property("QVariantList", notify=layoutChanged)
     def pads(self):
         """The pads (pads.Pad.info(): index, note, cx, cy, rx, ry, angle, shape, corner, kind,
-        label, name, role, drawn) in surface units: pixels = units * the surface's height."""
+        label, name, role, drawn, background; hitOutline: with handpan_show_hit the outline of
+        the field's active area, points {x, y}) in surface units: pixels = units * the surface's
+        height."""
         return self._pads
 
     @Property("QVariantMap", notify=layoutChanged)
     def pan(self):
-        """The handpan's disc (cx, cy, r in surface units), empty for the drums."""
+        """The handpan's pan (cx, cy and the half axes rx, ry in surface units; a disc unless
+        handpan_fill), empty for the drums."""
         return self._pan
 
     @Slot(int, result=str)

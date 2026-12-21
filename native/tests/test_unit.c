@@ -933,6 +933,53 @@ static void test_pads(void)
     CHECK(model_table_copy(src, &err) == NULL);
 }
 
+/* The hit areas: enlarged fields split by the weighted distance, a background, the reach, the
+ * distance clamp (pads.py "hit test") */
+static void test_pad_hit_areas(void)
+{
+    table_buf b;
+    easempe_pad pads[3];
+    easempe_table *src = two_pads(&b, pads);
+    pads[2] = (easempe_pad){.cx = 1.0, .cy = 0.5, .rx = 0.9, .ry = 0.45, .shape = EASEMPE_PAD_ELLIPSE, .note = 39,
+                            .hit = EASEMPE_PAD_HIT_BACKGROUND};
+    src->pad.hit_scale = 1.3;
+    src->pad.hit_max = 1.6;
+    src->pad.distance_clamp = 1.2;
+    int err;
+    model_table *t = model_table_copy(src, &err);
+    CHECK(t != NULL && err == 0);
+    double lx, ly;
+    CHECK_EQ(pad_hit(t, 0.5, 0.5, &lx, &ly), 0);          /* the gap's middle: a tie, the first */
+    CHECK_EQ(pad_hit(t, 0.505, 0.5, &lx, &ly), 1);        /* nearer the square (max norm) */
+    CHECK_NEAR(lx, -0.49);
+    CHECK_EQ(pad_hit(t, 0.945, 0.86, &lx, &ly), 1);       /* the rounded corner: in the active area */
+    free(t);
+    /* With the background: what no active area holds */
+    src->pad_count = 3;
+    src->pad.hit_scale = 1.2;
+    t = model_table_copy(src, &err);
+    CHECK(t != NULL && err == 0);
+    CHECK_EQ(pad_hit(t, 0.5, 0.5, &lx, &ly), 2);          /* the gap's middle: 1.25 radii from both */
+    CHECK_EQ(pad_hit(t, 0.52, 0.5, &lx, &ly), 1);         /* 1.15 radii from the square */
+    CHECK_EQ(pad_hit(t, 0.25, 0.97, &lx, &ly), 0);        /* below the circle: 1.175 radii */
+    CHECK_EQ(pad_hit(t, 0.25, 1.12, &lx, &ly), 0);        /* 1.55 radii, outside the background: the reach */
+    CHECK_EQ(pad_hit(t, 0.25, 1.2, &lx, &ly), -1);        /* 1.75 radii: beyond it */
+    CHECK_NEAR(pad_hit_distance(&t->pads[1], 0.2, -0.36), 0.9);
+    CHECK_NEAR(pad_clamp(&t->pad, 1.5), 1.2);
+    CHECK_NEAR(pad_clamp(&t->pad, 0.7), 0.7);
+    free(t);
+    /* No reach unless above the scale; negative values are refused */
+    src->pad.hit_max = 1.2;
+    t = model_table_copy(src, &err);
+    CHECK_EQ(pad_hit(t, 0.25, 1.12, &lx, &ly), -1);
+    free(t);
+    src->pad.hit_scale = -1;
+    CHECK(model_table_copy(src, &err) == NULL);
+    src->pad.hit_scale = 1.3;
+    pads[2].hit = 2;
+    CHECK(model_table_copy(src, &err) == NULL);
+}
+
 /* The engine thread: the same replay with the thread running */
 static void test_replay_threaded(void)
 {
@@ -1024,6 +1071,7 @@ int main(void)
     test_caps();
     test_list();
     test_pads();
+    test_pad_hit_areas();
     test_replay();
     test_device_input();
     test_replay_threaded();

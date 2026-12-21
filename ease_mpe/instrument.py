@@ -397,7 +397,7 @@ class Instrument:
             return
         s = self.settings
         pad, lx, ly = hit
-        d = pd.distance(pad, lx, ly)
+        d = pd.clamped(s, pd.distance(pad, lx, ly))
         a = pd.angle(pad, lx, ly)
         timbre = pd.timbre(s, d)
         extra = pd.angle_value(a) if s.pad_angle_cc is not None else None
@@ -418,7 +418,7 @@ class Instrument:
         s = self.settings
         pad = self.pads.pads[t.pad]
         lx, ly = self.pads.local(pad, event.x, event.y)
-        d = pd.distance(pad, lx, ly)
+        d = pd.clamped(s, pd.distance(pad, lx, ly))
         t.distance = d
         t.angle = pd.angle(pad, lx, ly)
         t.timbre = pd.timbre(s, d)
