@@ -216,6 +216,97 @@ class SurfaceTest(unittest.TestCase):
             todo.extend(item.childItems())
         return None
 
+    def ring_items(self):
+        """The visible expression rings' items by objectName (one touch)."""
+        rings = self.find_item("expressionRings")
+        if rings is None:
+            return None
+        return {c.objectName(): c for c in rings.childItems() if c.objectName() and c.isVisible()}
+
+    def test_rings_pads(self):
+        """The pads' expression rings: with the Z mapping a Z ring and a CC74 ring, their radii the
+        values up to twice the pad's radius; no Z ring without the mapping; "Rings" off hides
+        them (the note plays on); no QML messages."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.assertTrue(self.bridge.apply({"surface": "drums", "z_source": "pressure"}))
+            QTest.qWait(40)
+            pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+            x, y = self.instrument.pads.point(5, 0.8, 0.5)
+            self.bridge.touchContact(3, 0.5, 10, 10)
+            self.bridge.touchDown(3, x, y)
+            QTest.qWait(60)
+            info = self.bridge.touches[0]
+            self.assertEqual(info["z"], 64)
+            pad = self.bridge.pads[5]
+            big = 2 * max(pad["rx"], pad["ry"]) * pads.height()
+            items = self.ring_items()
+            self.assertEqual(sorted(items), ["timbreRing", "zRing"])
+            self.assertAlmostEqual(items["zRing"].width(), 2 * 64 / 127 * big, delta=0.01)
+            self.assertAlmostEqual(items["timbreRing"].width(), 2 * max(2, info["timbre"] / 127 * big), delta=0.01)
+            # "Rings" off: gone, the note still held; on again: back
+            self.assertTrue(self.bridge.set("touch_rings", False))
+            QTest.qWait(60)
+            self.assertIsNone(self.find_item("expressionRings"))
+            self.assertIn(3, self.instrument.touches)
+            self.assertTrue(self.bridge.set("touch_rings", True))
+            QTest.qWait(60)
+            self.assertIsNotNone(self.find_item("expressionRings"))
+            self.bridge.touchUp(3, x, y)
+            # Without the Z mapping: no Z ring; the angle's CC has one
+            self.assertTrue(self.bridge.apply({"z_source": "off", "pad_angle_cc": 20}))
+            QTest.qWait(40)
+            self.bridge.touchDown(4, x, y)
+            QTest.qWait(60)
+            items = self.ring_items()
+            self.assertEqual(sorted(items), ["ccRing", "timbreRing"])
+            self.assertEqual(self.bridge.touches[0]["extra"], 0)  # at the right: angle 0
+            self.bridge.touchUp(4, x, y)
+            QTest.qWait(60)
+            self.assertIsNone(self.find_item("expressionRings"))
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
+    def test_rings_keygrid(self):
+        """The keygrid's rings: CC74 and the bend's arc while gliding (a cell's size at most), no Z
+        ring without the mapping, Z with it; no QML messages."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.bridge.touchDown(1, 0.3, 0.6)
+            QTest.qWait(40)
+            items = self.ring_items()
+            self.assertEqual(sorted(items), ["timbreRing"])  # on the cell's centre: no bend
+            self.bridge.touchMove(1, 0.37, 0.6)
+            QTest.qWait(60)
+            info = self.bridge.touches[0]
+            self.assertGreater(info["bend_semitones"], 0.4)
+            items = self.ring_items()
+            self.assertEqual(sorted(items), ["bendArc", "timbreRing"])
+            big = min(self.grid.width() / 8, self.grid.height() / 4)
+            self.assertAlmostEqual(items["timbreRing"].width(), 2 * info["timbre"] / 127 * big, delta=0.01)
+            self.bridge.touchUp(1, 0.37, 0.6)
+            self.assertTrue(self.bridge.set("z_source", "pressure"))
+            QTest.qWait(40)
+            self.bridge.touchContact(2, 0.25, 10, 10)
+            self.bridge.touchDown(2, 0.3, 0.6)
+            QTest.qWait(60)
+            items = self.ring_items()
+            self.assertEqual(sorted(items), ["timbreRing", "zRing"])
+            self.assertAlmostEqual(items["zRing"].width(), 2 * self.bridge.touches[0]["z"] / 127 * big, delta=0.01)
+            # The values hidden: the rings stay
+            self.assertTrue(self.bridge.set("touch_ring_labels", False))
+            QTest.qWait(40)
+            self.assertEqual(sorted(self.ring_items()), ["timbreRing", "zRing"])
+            self.bridge.touchUp(2, 0.3, 0.6)
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
     def test_touch_debug(self):
         """The touch debug view: loads and draws without QML messages, in the overlay and as the
         panel, on the keygrid and the handpan; the fingers' contact values reach its plots; a drag

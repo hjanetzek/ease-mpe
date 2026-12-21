@@ -73,6 +73,8 @@ ApplicationWindow {
     KeyGrid {
         id: keyGrid
         objectName: "keyGrid"
+        showRings: ease.settings.touch_rings !== false
+        showRingLabels: ease.settings.touch_ring_labels !== false
         visible: !window.pads
         engine: ease
         theme: easeTheme
@@ -91,6 +93,8 @@ ApplicationWindow {
     PadSurface {
         id: padSurface
         objectName: "padSurface"
+        showRings: ease.settings.touch_rings !== false
+        showRingLabels: ease.settings.touch_ring_labels !== false
         visible: window.pads
         engine: ease
         theme: easeTheme

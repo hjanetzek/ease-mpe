@@ -8,3 +8,5 @@ StatusBar 1.0 StatusBar.qml
 MidiMonitor 1.0 MidiMonitor.qml
 EaseTheme 1.0 EaseTheme.qml
 TouchDebug 1.0 TouchDebug.qml
+ExpressionRings 1.0 ExpressionRings.qml
+VelocityFlash 1.0 VelocityFlash.qml

@@ -59,7 +59,7 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "drum_rows", "drum_gap", "drum_shape", "drum_base", "drum_notes", "handpan_scale", "handpan_transpose",
                 "handpan_slap", "pad_velocity", "pad_velocity_centre", "pad_velocity_edge", "pad_timbre_centre",
                 "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range", "drum_hit_scale",
-                "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin")
+                "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin", "touch_rings", "touch_ring_labels")
 
 
 NO_CHANNEL = -1
@@ -135,6 +135,11 @@ def build_parser() -> argparse.ArgumentParser:
     sf.add_argument("--handpan-show-hit", action="store_true", help="handpan: outline the fields' active areas")
     sf.add_argument("--handpan-fill", action="store_true",
                     help="handpan: a slightly elliptical pan filling more of a wide or tall window")
+    sf.add_argument("--touch-rings", action=argparse.BooleanOptionalAction, default=d.touch_rings,
+                    help="around each touch a ring per expression dimension it sends (Z, CC74, the extra CC, the "
+                         "bend as an arc, the velocity's flash); the settings bar's \"Rings\"")
+    sf.add_argument("--touch-ring-labels", action=argparse.BooleanOptionalAction, default=d.touch_ring_labels,
+                    help="the rings' values next to them (\"Z 87\", \"CC74 64\")")
     sf.add_argument("--handpan-slap", default=None, metavar="NOTE",
                     help="handpan: the note of the shoulder (the pan outside the fields; default: silent)")
     sf.add_argument("--drum-hit-scale", type=float, default=d.drum_hit_scale,

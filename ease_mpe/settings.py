@@ -55,11 +55,12 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 4
+STATE_VERSION = 5
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
-"area", z_*). An older state gets the newer keys' defaults."""
+"area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels). An older state
+gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -205,6 +206,11 @@ class Settings:
     """Outline the fields' active areas (a hint for tuning the hit areas)."""
     handpan_fill: bool = False
     """The pan a little elliptical, filling more of a wide (or tall) window."""
+    touch_rings: bool = True
+    """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
+    extra CC, the bend as an arc, the velocity's flash at the strike)."""
+    touch_ring_labels: bool = True
+    """Display only: the rings' values next to them ("Z 87", "CC74 64")."""
 
     # The channels
 
@@ -456,7 +462,8 @@ def _convert(key: str, value):
                    "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_timbre_margin", "handpan_hit_scale",
                    "handpan_hit_max", "velocity_curve", "z_in_min", "z_in_max", "z_curve", "z_smooth"):
             return float(value)
-        if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous"):
+        if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
+                   "touch_rings", "touch_ring_labels"):
             return _bool(value)
         if key in ("velocity_source", "z_source"):
             text = str(value).strip().lower()

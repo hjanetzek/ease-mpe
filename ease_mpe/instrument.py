@@ -62,6 +62,8 @@ SAMPLES = 4096
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
+DISPLAY_KEYS = ("touch_rings", "touch_ring_labels")
+"""Settings only the surfaces' drawing reads: changing them keeps the held notes."""
 CHANNEL_KEYS = ("mode", "master", "member_count", "member_channels", "exclude_channels", "channel",
                 "send_config", "bend_range", "master_bend_range", "channel_bend_range")
 
@@ -286,6 +288,11 @@ class Instrument:
             if new == self.settings:
                 return new
             old = self.settings
+            if all(getattr(old, k) == getattr(new, k) for k in old.as_dict() if k not in DISPLAY_KEYS):
+                # Only how the touches are drawn: the notes play on
+                self.settings = new
+                self._changed("settings")
+                return new
             self.release_all()
             self.settings = new
             self._build()
@@ -629,7 +636,7 @@ class Instrument:
                 "x": round(t.x, 4), "y": round(t.y, 4), "x0": round(t.x0, 4),
                 "y0": round(t.y0, 4), "stolen": t.stolen, "pad": t.pad, "distance": round(t.distance, 4),
                 "distance0": round(t.distance0, 4), "angle": round(t.angle, 4),
-                "expression": round(self._expression(t.pad, t.x, t.y), 4), "z": t.zf.value}
+                "expression": round(self._expression(t.pad, t.x, t.y), 4), "z": t.zf.value, "extra": t.extra}
 
     def touches_info(self) -> list[dict]:
         with self.lock:
@@ -648,7 +655,17 @@ class Instrument:
                 "y0": round(t["y0"], 4), "stolen": bool(t["stolen"]), "pad": t["pad"],
                 "distance": round(t["distance"], 4), "distance0": round(t["distance0"], 4),
                 "angle": round(t["angle"], 4), "expression": round(self._expression(t["pad"], t["x"], t["y"]), 4),
-                "z": None if t["z"] < 0 else t["z"]}
+                "z": None if t["z"] < 0 else t["z"], "extra": self._native_extra(t)}
+
+    def _native_extra(self, t: dict) -> int | None:
+        """The extra CC's value of a native touch (its state has none; model.c sends the same): Z
+        if it goes to a CC, else the pads' angle on pad_angle_cc, else None."""
+        s = self.settings
+        if s.z_source != ex.SOURCE_OFF and s.z_target == ex.Z_CC:
+            return None if t["z"] < 0 else t["z"]
+        if t["pad"] >= 0 and s.pad_angle_cc is not None:
+            return pd.angle_value(t["angle"])
+        return None
 
     def _expression(self, index: int, x: float, y: float) -> float:
         """The expression's distance (pads.py e) of a touch on pad index at (x, y) (0 off the pads)."""

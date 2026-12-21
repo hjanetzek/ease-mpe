@@ -29,6 +29,14 @@ QtObject {
     property color markerStolen: "#808080"
     property color bendUp: "#f28c4e"
     property color bendDown: "#4ec2f2"
+    // The expression rings (ExpressionRings, VelocityFlash): Z, CC74, the bend's arc, the extra
+    // CC, the velocity's flash, the scale circle (the largest value)
+    property color zRing: "#ff6fd8"
+    property color timbreRing: "#5ee0a0"
+    property color bendRing: "#f28c4e"
+    property color ccRing: "#a08cff"
+    property color velocityRing: "#ff5c5c"
+    property color ringScale: "#33ffffff"
     // Pads: a drum pad and its edge, the handpan's pan (light top, dark bottom, the rim), its
     // fields (the ding's pitch class, the others), the strike ripple
     property color pad: "#3a3d47"

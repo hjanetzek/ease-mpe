@@ -64,7 +64,7 @@ window drives.
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
 | `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
 | `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `tests/` |
-| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
+| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), ExpressionRings and VelocityFlash (what a touch sends), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
 `qt_bridge.py`, StatusBar and MidiMonitor are adapted from drivenbymoss-rust
@@ -183,6 +183,18 @@ as dimples (a radial gradient in a Shape ellipse) or rounded rectangles, labels 
 markers with the distance ellipse and a ripple per strike; with `handpan_show_hit` the active
 areas' outlines (`PadSurface.hit_outline`: per ray from the field's centre the farthest point
 still hitting it, computed in Python when the layout changes).
+
+The touch markers (KeyGrid's TouchMarker, PadSurface's) are a fixed pool of `markerSlots`
+items, slot i drawing `engine.touches[i]`: the list is replaced on every change, the items
+stay and only their bound values change (a Repeater over the list itself would create the
+markers again each frame). Each has `ExpressionRings`: per dimension the touch's channel sends a
+Rectangle ring around the finger (Z, CC74, the extra CC; radius value / 127 × twice the distance
+indicator's largest, i.e. two pad radii or a cell) and one Shape arc for the bend; which ones
+from `engine.settings` (the Z mapping's target replaces the CC74 or CC ring) and the touch's
+values (`touch_info`: z, extra; the native engine's state has no extra, `_native_extra` derives
+it as model.c does). The velocity is a `VelocityFlash` per strike, created like the ripple.
+`touch_rings` / `touch_ring_labels` are display-only settings (`instrument.DISPLAY_KEYS`):
+changing them keeps the held notes.
 
 ## Touch input
 

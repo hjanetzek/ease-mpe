@@ -89,6 +89,16 @@ curve), on the strike and as the finger moves on (per note in MPE mode). Options
 (default off: no bend on pads). A strike sends a ripple from the finger as wide as its distance;
 a dashed ellipse around the pad centre shows the distance while the finger stays.
 
+**Expression rings** (all surfaces; "Rings" in the settings bar, `--no-touch-rings` off): around
+each finger a ring per dimension its channel sends, its radius the value (0..127; at most two
+pad radii, on the keygrid a cell), on a faint circle at the largest: Z (magenta, with the
+expression mapping on: "Z", "Z→CC74", "Z→CC2"), CC74 (green, unless Z sends it), the extra CC
+(violet: the pads' angle), the bend as an orange arc on that circle from the top (clockwise up;
+a half turn is `--pad-bend-range` on the pads, 2 semitones on the keygrid; only while bending),
+and at the strike the velocity as a red ring that fades. "Values" (`--no-touch-ring-labels`)
+shows or hides the numbers next to the rings. Both are saved with the settings and change
+nothing that is played (held notes stay).
+
 **The hit areas are larger than the drawn pads**, so that strikes on the edges aren't lost: a
 pad plays within its drawn radii times the hit scale (`--handpan-hit-scale 1.35`,
 `--drum-hit-scale 1.25`; 1: only the drawn shape). Where enlarged areas meet, the touch goes to

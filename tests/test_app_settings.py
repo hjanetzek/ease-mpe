@@ -143,6 +143,21 @@ class CommandLineTest(unittest.TestCase):
         s = self.load("--map", DUET_MAP.replace("1.4", "2"))
         self.assertEqual((s.z_source, s.z_curve, s.z_smooth), ("area", 2.0, 80.0))
 
+    def test_touch_rings(self):
+        """The rings' options: saved, --no-touch-rings / --touch-rings on top; an older state (4)
+        gets them on."""
+        s = self.load()
+        self.assertEqual((s.touch_rings, s.touch_ring_labels), (True, True))
+        s = self.load("--no-touch-rings", "--no-touch-ring-labels")
+        self.assertEqual((s.touch_rings, s.touch_ring_labels, s.columns), (False, False, 10))
+        app_settings.save(self.path, s.updated(columns=10).state())
+        self.assertEqual(self.load().touch_rings, False)
+        self.assertEqual(self.load("--touch-rings").touch_rings, True)
+        old = Settings().state()
+        old["version"] = 4
+        del old["settings"]["touch_rings"]
+        self.assertTrue(Settings.from_state(old).touch_rings)
+
     def test_reset_and_no_file(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             s = self.load("--reset-settings", "--columns", "9")

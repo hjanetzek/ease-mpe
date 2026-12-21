@@ -2,22 +2,45 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // A touch on the keygrid: a ring at the finger, the line from its touch-down point (the slide),
-// a bar for the bend (right: up, left: down) and the bend in semitones and the CC74 value.
+// a bar for the bend (right: up, left: down) and the bend in semitones and the CC74 value; with
+// showRings the expression rings around the finger (ExpressionRings: up to a cell's size, the
+// bend's half turn 2 semitones). info null: hidden (KeyGrid's pool of markers).
 
 import QtQuick
 
 Item {
     id: marker
-    required property var info
+    property var info: null
     required property QtObject theme
     property real gridWidth: 1
     property real gridHeight: 1
     property real cellWidth: 1
-    readonly property real px: info.x * gridWidth
-    readonly property real py: info.y * gridHeight
-    readonly property real px0: info.x0 * gridWidth
-    readonly property real py0: info.y0 * gridHeight
+    property real cellHeight: cellWidth
+    property var settings: ({})
+    property bool showRings: true
+    property bool showRingLabels: true
+    readonly property real px: info ? info.x * gridWidth : 0
+    readonly property real py: info ? info.y * gridHeight : 0
+    readonly property real px0: info ? info.x0 * gridWidth : 0
+    readonly property real py0: info ? info.y0 * gridHeight : 0
+    readonly property real bend: info ? info.bend_semitones : 0
     readonly property real ring: Math.max(theme.markerMin, cellWidth * 0.45)
+    visible: info !== null
+
+    // The expression sent, around the finger (a cell's size at most: twice its half)
+    ExpressionRings {
+        objectName: "expressionRings"
+        visible: marker.showRings && marker.info !== null
+        info: marker.info
+        settings: marker.settings
+        theme: marker.theme
+        cx: marker.px
+        cy: marker.py
+        maxRadius: Math.min(marker.cellWidth, marker.cellHeight)
+        inner: marker.ring / 2
+        bendSpan: 2
+        labels: marker.showRingLabels
+    }
 
     // The trail from the touch-down point
     Rectangle {
@@ -51,22 +74,24 @@ Item {
         radius: width / 2
         color: "transparent"
         border.width: 3
-        border.color: marker.info.stolen ? marker.theme.markerStolen : marker.theme.marker
+        border.color: marker.info && marker.info.stolen ? marker.theme.markerStolen : marker.theme.marker
     }
     // The bend bar under the ring: one cell width per semitone, clamped to ±1.5 cells
     Rectangle {
-        readonly property real len: Math.max(-1.5, Math.min(1.5, marker.info.bend_semitones)) * marker.cellWidth
+        readonly property real len: Math.max(-1.5, Math.min(1.5, marker.bend)) * marker.cellWidth
         x: len >= 0 ? marker.px : marker.px + len
         y: marker.py + marker.ring / 2 + 4
         width: Math.max(2, Math.abs(len))
         height: 6
         radius: 3
-        color: marker.info.bend_semitones >= 0 ? marker.theme.bendUp : marker.theme.bendDown
+        color: marker.bend >= 0 ? marker.theme.bendUp : marker.theme.bendDown
     }
+    // The values (the rings' labels show them instead)
     Text {
+        visible: !(marker.showRings && marker.showRingLabels)
         x: marker.px + marker.ring / 2 + 4
         y: marker.py - marker.ring / 2 - height
-        text: (marker.info.bend_semitones >= 0 ? "+" : "") + marker.info.bend_semitones.toFixed(2) + " st  CC74 " + marker.info.timbre
+        text: !marker.info ? "" : (marker.bend >= 0 ? "+" : "") + marker.bend.toFixed(2) + " st  CC74 " + marker.info.timbre
         color: marker.theme.text
         font.family: marker.theme.fontFamily
         font.pixelSize: marker.theme.markerTextSize

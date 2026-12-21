@@ -4,7 +4,8 @@
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
 // drums, handpan; per surface its own settings, the handpan's hit areas, the pads' curve and
 // timbre margin); the keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the
-// octave, the MIDI mode, out-of-scale cells shown or hidden, snap. The controls wrap into more
+// octave, the MIDI mode, out-of-scale cells shown or hidden, snap; the touches' expression rings
+// and their values. The controls wrap into more
 // rows on narrow windows; every one is at least theme.touchTarget high. The gear (or key S) folds
 // it to a thin strip (tap it to open); a window too small for the bar and the grid lays it over
 // the grid (Main.qml). "Debug" (key D) shows the touch debug view. A host can leave the bar out
@@ -289,6 +290,27 @@ Rectangle {
                 height: bar.target
                 checked: bar.s.snap
                 onToggled: bar.engine.set("snap", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+        }
+        // The expression rings around the touches, their values
+        Group {
+            CheckBox {
+                objectName: "ringsBox"
+                text: "Rings"
+                height: bar.target
+                checked: bar.s.touch_rings
+                onToggled: bar.engine.set("touch_rings", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            CheckBox {
+                visible: bar.s.touch_rings
+                text: "Values"
+                height: bar.target
+                checked: bar.s.touch_ring_labels
+                onToggled: bar.engine.set("touch_ring_labels", checked)
                 palette.windowText: bar.theme.text
                 font.pixelSize: bar.theme.fontSize
             }

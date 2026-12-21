@@ -7,12 +7,16 @@
 //
 // Properties: engine (the bridge: pads, pan, padLit(index), revision, touches,
 // touchDown/touchMove/touchUp, optionally qtContact / touchContact), theme, multitouch, maximumTouchPoints, mouseEnabled,
-// inputEnabled, showNames, showMarkers, activeTouches (read only), as KeyGrid.
+// inputEnabled, showNames, showMarkers, activeTouches (read only), as KeyGrid; showRings,
+// showRingLabels: the expression rings (ExpressionRings, VelocityFlash; engine.settings gives
+// the Z mapping and the bend), markerSlots: the touches drawn at most.
 //
 // A pad lights while it is held (a touch landed there) or its note sounds. A touch shows a ring
 // at the finger and, around the pad's centre, the ellipse through the finger (its radius is the
-// distance, the CC74 source); a strike sends a ripple out from the landing point, as wide as the
-// distance was. Tone fields light while they sound.
+// distance, the CC74 source), and around the finger the expression rings (what the touch sends:
+// Z, CC74, the angle's CC, the bend; up to two pad radii); a strike sends a ripple out from the
+// landing point, as wide as the distance was, and flashes its velocity. Tone fields light while
+// they sound.
 
 import QtQuick
 import QtQuick.Shapes
@@ -30,7 +34,14 @@ Item {
     readonly property int activeTouches: touchArea.down
     readonly property real unit: height
     readonly property bool handpan: engine.pan.rx !== undefined
+    property bool showRings: true
+    property bool showRingLabels: true
+    property int markerSlots: Math.max(10, maximumTouchPoints)
     readonly property var touchList: showMarkers ? engine.touches : []
+    readonly property var ringSettings: engine.settings !== undefined ? engine.settings : ({})
+
+    // The expression rings' largest radius: twice the pad's drawn radius (its larger half axis)
+    function ringRadius(pad) { return pad ? 2 * Math.max(pad.rx, pad.ry) * unit : 0 }
 
     signal touchPressed(int id, real x, real y)
     signal touchReleased(int id, real x, real y)
@@ -189,17 +200,21 @@ Item {
         }
     }
 
-    // The touches
+    // The touches: a fixed pool of markers (markerSlots), slot i drawing touchList[i]: the list
+    // is replaced every frame, the items stay (only their values change)
     Repeater {
-        model: surface.touchList
+        model: surface.markerSlots
         delegate: Item {
             id: mark
-            required property var modelData
-            readonly property var pad: modelData.pad >= 0 && modelData.pad < surface.engine.pads.length
-                                       ? surface.engine.pads[modelData.pad] : null
-            readonly property real px: modelData.x * surface.width
-            readonly property real py: modelData.y * surface.height
+            required property int index
+            readonly property var info: mark.index < surface.touchList.length ? surface.touchList[mark.index] : null
+            readonly property var pad: info && info.pad >= 0 && info.pad < surface.engine.pads.length
+                                       ? surface.engine.pads[info.pad] : null
+            readonly property real distance: info ? info.distance : 0
+            readonly property real px: info ? info.x * surface.width : 0
+            readonly property real py: info ? info.y * surface.height : 0
             readonly property real ring: Math.max(surface.theme.markerMin, surface.unit * 0.05)
+            visible: info !== null
             anchors.fill: parent
 
             // The ellipse through the finger around the pad's centre: the distance
@@ -216,11 +231,27 @@ Item {
                     strokeStyle: ShapePath.DashLine
                     fillColor: "transparent"
                     PathAngleArc {
-                        radiusX: mark.pad ? Math.max(1, Math.min(1.2, mark.modelData.distance) * mark.pad.rx * surface.unit) : 1
-                        radiusY: mark.pad ? Math.max(1, Math.min(1.2, mark.modelData.distance) * mark.pad.ry * surface.unit) : 1
+                        radiusX: mark.pad ? Math.max(1, Math.min(1.2, mark.distance) * mark.pad.rx * surface.unit) : 1
+                        radiusY: mark.pad ? Math.max(1, Math.min(1.2, mark.distance) * mark.pad.ry * surface.unit) : 1
                         startAngle: 0; sweepAngle: 360
                     }
                 }
+            }
+            // The expression sent, around the finger (twice the pad's drawn radius at most)
+            ExpressionRings {
+                objectName: "expressionRings"
+                anchors.fill: parent
+                visible: surface.showRings && mark.info !== null && mark.pad !== null
+                info: mark.info
+                settings: surface.ringSettings
+                theme: surface.theme
+                cx: mark.px
+                cy: mark.py
+                maxRadius: surface.ringRadius(mark.pad)
+                inner: mark.ring / 2
+                bendOn: surface.ringSettings.pad_bend !== undefined && surface.ringSettings.pad_bend !== "off"
+                bendSpan: surface.ringSettings.pad_bend_range || 1
+                labels: surface.showRingLabels
             }
             // The ring at the finger
             Rectangle {
@@ -231,13 +262,16 @@ Item {
                 radius: width / 2
                 color: "transparent"
                 border.width: 3
-                border.color: mark.modelData.stolen ? surface.theme.markerStolen : surface.theme.marker
+                border.color: mark.info && mark.info.stolen ? surface.theme.markerStolen : surface.theme.marker
             }
+            // The values (with the rings' labels only the distance)
             Text {
                 x: mark.px + mark.ring / 2 + 4
                 y: mark.py - mark.ring / 2 - height
-                text: "d " + mark.modelData.distance.toFixed(2) + "  CC74 " + mark.modelData.timbre
-                      + (Math.abs(mark.modelData.bend_semitones) > 0.005 ? "  " + mark.modelData.bend_semitones.toFixed(2) + " st" : "")
+                text: !mark.info ? "" : surface.showRings && surface.showRingLabels
+                      ? "d " + mark.distance.toFixed(2)
+                      : "d " + mark.distance.toFixed(2) + "  CC74 " + mark.info.timbre
+                        + (Math.abs(mark.info.bend_semitones) > 0.005 ? "  " + mark.info.bend_semitones.toFixed(2) + " st" : "")
                 color: surface.theme.text
                 font.family: surface.theme.fontFamily
                 font.pixelSize: surface.theme.markerTextSize
@@ -247,9 +281,9 @@ Item {
         }
     }
 
-    // The strike ripples: one per new touch (the touch list is replaced every frame, so the
-    // ripples live apart from the markers), from the landing point, as wide as the strike's
-    // distance from the pad centre
+    // The strike ripples and the velocity's flash: one per new touch (the touch list is replaced
+    // every frame, so they live apart from the markers), from the landing point; the ripple as
+    // wide as the strike's distance from the pad centre
     property var knownTouches: ({})
     onTouchListChanged: {
         var now = {}
@@ -261,9 +295,17 @@ Item {
                 rippleComponent.createObject(surface, {
                     cx: t.x0 * width, cy: t.y0 * height,
                     reach: Math.max(0.2, Math.min(1, t.distance0)) * Math.min(pad.rx, pad.ry, 0.12) * unit * 1.8})
+                if (showRings && t.velocity > 0)
+                    flashComponent.createObject(surface, {
+                        cx: t.x0 * width, cy: t.y0 * height, velocity: t.velocity,
+                        maxRadius: ringRadius(pad), labels: showRingLabels})
             }
         }
         knownTouches = now
+    }
+    Component {
+        id: flashComponent
+        VelocityFlash { anchors.fill: parent; theme: surface.theme }
     }
     Component {
         id: rippleComponent

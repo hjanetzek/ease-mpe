@@ -21,8 +21,11 @@
   the app saves its settings (`~/.config/ease-mpe/settings.json`, `--settings`, `--no-save`,
   `--reset-settings`); SIGUSR1 never ends the app (without `--dump`: `$XDG_RUNTIME_DIR/
   ease-mpe-state.json`); `--control auto` (the keeper and ease-mpe-session pass it) and
-  `ease-mpe-ctl settings|dump|set K=V` over SSH. Not yet seen on the Duet: these last changes,
-  the X1 Yoga.
+  `ease-mpe-ctl settings|dump|set K=V` over SSH. Then the **expression rings** around each
+  touch (Z, CC74, the extra CC, the bend's arc, the velocity's flash; up to two pad radii or a
+  cell; "Rings" / "Values", `--[no-]touch-rings`, `--[no-]touch-ring-labels`, display-only:
+  held notes stay; state version 5), the markers a fixed pool of items. Not yet seen on the
+  Duet: these last changes, the X1 Yoga.
 - **Handpan hit areas** (branch `handpan-hit`, after playing 0.4.0 on the Duet: edge hits got
   lost): active areas larger than the drawn fields (`--handpan-hit-scale 1.35`,
   `--drum-hit-scale 1.25`), overlaps to the nearest field in its radii, the shoulder, then the

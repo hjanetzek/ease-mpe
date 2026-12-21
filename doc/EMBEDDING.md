@@ -230,7 +230,8 @@ differ from the last values sent; `reset()` adds CC123 on every channel notes pl
 ## The QML module `EaseMpe`
 
 `engine.addImportPath(ease_mpe.qml_import_path())`, then `import EaseMpe`. Files:
-`KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `EaseTheme` (the look), and the standalone app's
+`KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `PadSurface` (the pads), `ExpressionRings`,
+`VelocityFlash` (the touches' expression), `EaseTheme` (the look), and the standalone app's
 `TopBar` (settings), `StatusBar`, `MidiMonitor`. `qml_import_path()` also holds `Main.qml`, the
 standalone window (the same pieces).
 
@@ -246,6 +247,9 @@ standalone window (the same pieces).
 | `inputEnabled` | `true` | false: show only (e.g. while an evdev reader plays) |
 | `showNames` | `true` | note names on the cells |
 | `showMarkers` | `true` | the touch markers (ring, trail, bend bar, values) |
+| `showRings` | `true` | the expression rings around each touch (`ExpressionRings`: Z, CC74, the extra CC, the bend's arc; `VelocityFlash` at the strike); they read `engine.settings` (the Z mapping, the CC numbers) where the engine has it; Main.qml binds `Settings.touch_rings` |
+| `showRingLabels` | `true` | the rings' values ("Z 87", "CC74 64"); `Settings.touch_ring_labels` |
+| `markerSlots` | `max(10, maximumTouchPoints)` | the touches drawn at most (a fixed pool of markers, kept while the touch list changes) |
 | `activeTouches` | read only | fingers down on the grid |
 
 Signals (after the engine got the touch): `touchPressed(int id, real x, real y)`,
@@ -258,13 +262,16 @@ own: the settings bar is not part of it, a host shows its own settings UI and ca
 The engine interface KeyGrid uses: `columns`, `rows`, `cells` (list of maps: col, row, name,
 role "tonic"/"scale"/"outside", visible, note), `revision` (bumped when lit cells or touches
 change), `cellLit(index)` ("", "held", "sounding"), `touches` (maps: id, x, y, x0, y0,
-bend_semitones, timbre, stolen, ...), `touchDown/touchMove/touchUp(id, x, y)`.
+bend_semitones, timbre, stolen, velocity, z, extra, ...), `touchDown/touchMove/touchUp(id, x, y)`;
+optionally `settings` (map: z_source, z_target, z_cc, pad_angle_cc, pad_bend, pad_bend_range)
+for the rings.
 
 ### PadSurface
 
 The drums and the handpan (`Settings.surface`): the same properties and signals as KeyGrid
 (`engine`, `theme`, `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `inputEnabled`,
-`showNames`, `showMarkers`, `activeTouches`, `touchPressed`, `touchReleased`); the engine adds
+`showNames`, `showMarkers`, `showRings`, `showRingLabels`, `markerSlots`, `activeTouches`,
+`touchPressed`, `touchReleased`; the rings at most two pad radii); the engine adds
 `pads`, `pan`, `padLit(index)` and `surface`. A host shows KeyGrid or PadSurface by
 `bridge.surface` and passes the shown one's geometry to `setGridGeometry` (its aspect lays out
 the pads; without a bridge: `Instrument.set_aspect(width / height)`).
@@ -293,6 +300,8 @@ TouchSource), `log(text)`, `post_status(text)`, `detach()` (stop following the i
 | `text`, `textDim`, `textOnLit` | `#e4e4ea`, `#7c7d86`, `#1a1a1a` | note names, outside cells' names and labels, names on lit cells |
 | `marker`, `markerStolen` | `#ffffff`, `#808080` | the touch ring, its trail, a held cell's border |
 | `bendUp`, `bendDown` | `#f28c4e`, `#4ec2f2` | the bend bar |
+| `zRing`, `timbreRing`, `bendRing`, `ccRing`, `velocityRing` | `#ff6fd8`, `#5ee0a0`, `#f28c4e`, `#a08cff`, `#ff5c5c` | the expression rings: Z, CC74, the bend's arc, the extra CC, the velocity's flash |
+| `ringScale` | `#33ffffff` | the rings' scale circle (the largest value) |
 | `bar` | `#1b1c20` | the settings and status bars |
 | `fontFamily` | `""` (Qt's) | |
 | `fontSize` | `14` | the bars' text (px) |

@@ -19,6 +19,11 @@
 //   inputEnabled      false: the grid only shows (e.g. while an evdev reader plays it)
 //   showNames         note names on the cells (true)
 //   showMarkers       the touch markers (true)
+//   showRings         the expression rings around each touch (ExpressionRings: what it sends,
+//                     up to a cell's size; the velocity's flash at the strike; true); they read
+//                     engine.settings (the Z mapping) where the engine has it
+//   showRingLabels    the rings' values next to them (true)
+//   markerSlots       the touches drawn at most (max(10, maximumTouchPoints))
 //   activeTouches     (read only) the fingers down on the grid
 // Signals (after the engine got the touch; x/y normalised to the grid, y from the top):
 //   touchPressed(int id, real x, real y), touchReleased(int id, real x, real y)
@@ -39,7 +44,12 @@ Item {
     property bool inputEnabled: true
     property bool showNames: true
     property bool showMarkers: true
+    property bool showRings: true
+    property bool showRingLabels: true
+    property int markerSlots: Math.max(10, maximumTouchPoints)
     readonly property int activeTouches: touchArea.down
+    readonly property var touchList: showMarkers ? engine.touches : []
+    readonly property var ringSettings: engine.settings !== undefined ? engine.settings : ({})
     readonly property real cellWidth: width / Math.max(1, engine.columns)
     readonly property real cellHeight: height / Math.max(1, engine.rows)
     readonly property real gap: Math.max(theme.cellGapMin, Math.min(cellWidth, cellHeight) * theme.cellGapScale)
@@ -69,16 +79,41 @@ Item {
         }
     }
 
+    // The touch markers: a fixed pool (markerSlots), slot i drawing touchList[i] (the list is
+    // replaced every frame, the items stay)
     Repeater {
-        model: grid.showMarkers ? grid.engine.touches : []
+        model: grid.markerSlots
         delegate: TouchMarker {
-            required property var modelData
-            info: modelData
+            required property int index
+            info: index < grid.touchList.length ? grid.touchList[index] : null
             theme: grid.theme
             gridWidth: grid.width
             gridHeight: grid.height
             cellWidth: grid.cellWidth
+            cellHeight: grid.cellHeight
+            settings: grid.ringSettings
+            showRings: grid.showRings
+            showRingLabels: grid.showRingLabels
         }
+    }
+
+    // The velocity's flash: one per new touch, at its landing point
+    property var knownTouches: ({})
+    onTouchListChanged: {
+        var now = {}
+        for (var i = 0; i < touchList.length; i++) {
+            var t = touchList[i]
+            now[t.id] = true
+            if (!knownTouches[t.id] && showRings && t.velocity > 0)
+                flashComponent.createObject(grid, {cx: t.x0 * width, cy: t.y0 * height, velocity: t.velocity,
+                                                   maxRadius: Math.min(cellWidth, cellHeight),
+                                                   labels: showRingLabels})
+        }
+        knownTouches = now
+    }
+    Component {
+        id: flashComponent
+        VelocityFlash { anchors.fill: parent; theme: grid.theme }
     }
 
     MultiPointTouchArea {

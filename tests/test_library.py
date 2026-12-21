@@ -175,12 +175,33 @@ class ZynthianModesTest(unittest.TestCase):
         self.assertEqual(out.calls[-1], ("note_on", 4, 48, 100))
 
 
+class DisplaySettingsTest(unittest.TestCase):
+    def test_rings_keep_the_notes(self):
+        """touch_rings / touch_ring_labels only change the drawing: held notes play on, nothing is
+        sent, listeners get "settings"; touches carry the extra CC's value."""
+        out = RecordingOut()
+        inst = Instrument(out, Settings().updated(surface="drums", pad_angle_cc=20))
+        seen = []
+        inst.listeners.append(seen.append)
+        x, y = inst.pads.point(5, 0.5, 0.9)
+        inst.touch(TouchEvent("down", 1, x, y))
+        self.assertEqual(inst.touches_info()[0]["extra"], 32)  # straight up: a quarter turn
+        calls = len(out.calls)
+        seen.clear()
+        inst.apply_settings(touch_rings=False, touch_ring_labels=False)
+        self.assertIn(1, inst.touches)
+        self.assertEqual(len(out.calls), calls)
+        self.assertEqual(seen, ["settings"])
+        inst.apply_settings(touch_rings=True, scale="minor")  # with another key: released
+        self.assertEqual(inst.touches, {})
+
+
 class StateTest(unittest.TestCase):
     def test_round_trip(self):
         inst = Instrument(RecordingOut(), Settings().updated(scale="dorian", tonic="D", exclude_channels=[9],
                                                              mode="channel", channel=5))
         state = json.loads(json.dumps(inst.to_dict()))
-        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 4))
+        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 5))
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)
