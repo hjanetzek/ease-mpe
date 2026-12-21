@@ -283,6 +283,96 @@ class SurfaceTest(unittest.TestCase):
             qInstallMessageHandler(previous)
         self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
 
+    def type_into(self, item, text: str, enter: bool = True) -> None:
+        """Focus a text field and type (keys as on a keyboard; "," and "." as typed)."""
+        keys = {",": Qt.Key_Comma, ".": Qt.Key_Period, "-": Qt.Key_Minus}
+        item.forceActiveFocus()
+        QTest.qWait(20)
+        QTest.keyClick(self.window, Qt.Key_A, Qt.ControlModifier)
+        QTest.keyClick(self.window, Qt.Key_Backspace)
+        for ch in text:
+            QTest.keyClick(self.window, keys.get(ch) or getattr(Qt, f"Key_{ch}"))
+        if enter:
+            QTest.keyClick(self.window, Qt.Key_Return)
+        QTest.qWait(60)
+
+    def test_touch_debug_curve_entry(self):
+        """The mapping editor's curve: "1.4" and the decimal comma "1,4" are taken (Enter, or a
+        moment after the typing stops), shown as typed, the -/+ steps are 0.1; the plots'
+        scale buttons; the curve preview."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        debug = self.bridge.debug
+        try:
+            self.assertTrue(self.bridge.apply({"z_source": "area", "z_in_min": 50, "z_in_max": 90, "z_smooth": 80}))
+            debug.panel = True
+            debug.visible = True
+            QTest.qWait(80)
+            field = self.find_item("debugCurve")
+            self.assertIsNotNone(field)
+            self.assertEqual(field.property("text"), "1")
+            self.type_into(field, "1.4")
+            self.assertEqual(self.instrument.settings.z_curve, 1.4)
+            self.assertEqual(field.property("text"), "1.4")
+            self.type_into(field, "2,5")
+            self.assertEqual(self.instrument.settings.z_curve, 2.5)
+            self.assertEqual(field.property("text"), "2.5")
+            # Applied while typing, without Enter
+            self.type_into(field, "1,4", enter=False)
+            QTest.qWait(900)
+            self.assertEqual(self.instrument.settings.z_curve, 1.4)
+            # Not a number, out of range: refused, the setting shows again when the entry is left
+            self.type_into(field, "0")
+            self.assertEqual(self.instrument.settings.z_curve, 1.4)
+            self.assertEqual(field.property("text"), "1.4")
+            # The steps
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("debugCurveUp"))
+            QTest.qWait(60)
+            self.assertEqual(self.instrument.settings.z_curve, 1.5)
+            self.assertEqual(field.property("text"), "1.5")
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("debugCurveDown"))
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("debugCurveDown"))
+            QTest.qWait(60)
+            self.assertEqual(self.instrument.settings.z_curve, 1.3)
+            # The smoothing and the input range take a comma too
+            self.type_into(self.find_item("debugSmooth"), "42,5")
+            self.assertEqual(self.instrument.settings.z_smooth, 42.5)
+            self.type_into(self.find_item("debugInMax"), "95")
+            self.assertEqual((self.instrument.settings.z_in_min, self.instrument.settings.z_in_max), (50, 95))
+            self.type_into(self.find_item("debugInMin"), "120")  # above the max: refused
+            self.assertEqual(self.instrument.settings.z_in_min, 50)
+            self.assertEqual(self.find_item("debugInMin").property("text"), "50")
+            # The curve preview and the area plot's scale with a finger down (areas 24..120)
+            from ease_mpe.touch import TouchEvent
+            self.instrument.touch(TouchEvent("down", 3, 0.3, 0.5, 40, 6, 4))
+            self.instrument.touch(TouchEvent("move", 3, 0.3, 0.5, 60, 12, 10))
+            QTest.qWait(80)
+            preview = debug.curvePreview("z")
+            self.assertEqual((preview["inMin"], preview["inMax"]), (50, 95))
+            self.assertLess(preview["hi"], 200)
+            self.assertEqual(debug.scaleMode("area"), "auto")
+            button = self.find_item("scaleButton_area")
+            self.assertIsNotNone(button)
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("scaleButton_area"))
+            QTest.qWait(40)
+            self.assertEqual(debug.scaleMode("area"), "fixed")
+            debug.setScaleMode("area", "full")
+            self.assertEqual(button.property("text"), "full")
+            debug.setScaleMode("area", "auto")
+            self.instrument.touch(TouchEvent("up", 3, 0.3, 0.5, 60, 12, 10))
+            debug.visible = False
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
+    def centre_of(self, name: str) -> QPoint:
+        from PySide6.QtCore import QPointF
+        item = self.find_item(name)
+        self.assertIsNotNone(item, name)
+        p = item.mapToScene(QPointF(item.width() / 2, item.height() / 2))
+        return QPoint(round(p.x()), round(p.y()))
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class ScreenshotRunTest(unittest.TestCase):

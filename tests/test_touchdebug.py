@@ -3,7 +3,8 @@
 
 """The touch debug view's model (touchdebug.py, Qt-free): the history and its statistics, the
 replay of a touch probe recording (tests/data/probe_duet.csv: the Duet's pressure settling within
-0.3 s, then frozen; taps), the plot ranges and the mapping preview."""
+0.3 s of a landing, then steady for a finger held still; taps), the plot ranges (the autoscale)
+and the mapping's curve preview."""
 
 import os
 import tempfile
@@ -124,6 +125,84 @@ class DebugModelTest(unittest.TestCase):
         self.assertAlmostEqual(dbg.history.value("cell_x", dbg.history.active[0].last), 0.25)
         dbg.show(False)
         self.assertFalse(inst.sampling)
+
+
+    def area_session(self, settings: Settings):
+        """Two fingers on the Duet (its axes: major and minor 0..255): areas 24..120, touch major
+        6..12 (the live session of 2026-12-21)."""
+        inst = Instrument(NullOut(), settings)
+        dbg = td.TouchDebug(inst)
+        dbg.show(True)
+        dbg.set_device_info({"has_pressure": True, "pressure_min": 0, "pressure_max": 127, "has_major": True,
+                             "major_max": 255, "has_minor": True, "minor_max": 255})
+        t = 1_000_000
+        inst.touch(TouchEvent("down", 1, 0.3, 0.5, 45, 6, 4, t))
+        for k, (major, minor) in enumerate(((8, 6), (10, 8), (12, 10), (10, 10), (8, 8))):
+            inst.touch(TouchEvent("move", 1, 0.3, 0.5, 60 + k * 8, major, minor, t + 10_000 * (k + 1)))
+        dbg.tick(t + 100_000)
+        return inst, dbg
+
+    def test_autoscale(self):
+        inst, dbg = self.area_session(Settings())
+        self.assertEqual(dbg.full_range("area"), (0.0, 65025.0))
+        self.assertEqual(dbg.scale("area"), td.SCALE_AUTO)
+        lo, hi = dbg.plot_range("area")
+        # Follows the values 24..120 with some headroom, not 0..255²
+        self.assertLessEqual(lo, 24 - 5)
+        self.assertGreaterEqual(lo, 0)
+        self.assertGreaterEqual(hi, 120 + 5)
+        self.assertLessEqual(hi, 160)
+        self.assertEqual(dbg.plot_range("touch_major"), (4.0, 14.0))
+        self.assertEqual(dbg.plot_range("pressure"), (40.0, 100.0))
+        # full: the device's range; fixed: the range when fixed, also as the values change
+        dbg.set_scale("area", td.SCALE_FULL)
+        self.assertEqual(dbg.plot_range("area"), (0.0, 65025.0))
+        dbg.set_scale("area", td.SCALE_AUTO)
+        held = dbg.plot_range("area")
+        dbg.set_scale("area", td.SCALE_FIXED)
+        inst.touch(TouchEvent("move", 1, 0.3, 0.5, 90, 30, 20, 1_200_000))
+        dbg.tick(1_210_000)
+        self.assertEqual(dbg.plot_range("area"), held)
+        dbg.set_scale("area", td.SCALE_AUTO)
+        self.assertGreaterEqual(dbg.plot_range("area")[1], 600)
+        with self.assertRaises(ValueError):
+            dbg.set_scale("area", "log")
+        # The window empty: the last auto range stays
+        dbg.tick(20_000_000)
+        self.assertGreaterEqual(dbg.plot_range("area")[1], 600)
+
+    def test_autoscale_keeps_the_mapping_on_the_plot(self):
+        _, dbg = self.area_session(Settings().updated(z_source="area", z_in_min=50, z_in_max=300))
+        lo, hi = dbg.plot_range("area")
+        self.assertLessEqual(lo, 24)
+        self.assertGreaterEqual(hi, 300)
+        self.assertLess(hi, 1000)
+        dbg.set_scale("area", td.SCALE_FIXED)
+        dbg.instrument.apply_settings(z_in_max=2000)
+        self.assertGreaterEqual(dbg.plot_range("area")[1], 2000)
+
+    def test_auto_range(self):
+        self.assertEqual(td.auto_range(24, 120, (0, 65025)), (0.0, 150.0))
+        self.assertEqual(td.auto_range(0.2, 0.8, (0, 1)), (0.0, 1.0))
+        self.assertEqual(td.auto_range(50, 50, (0, 127)), (47.5, 52.5))
+        self.assertEqual([td.nice_step(v) for v in (0.03, 0.7, 1.2, 19.2, 300)], [0.05, 1, 2, 20, 500])
+
+    def test_curve_preview(self):
+        """The user's Duet mapping: area 50..90, curve 1.4, out 0..127, over the area's plot."""
+        _, dbg = self.area_session(Settings().updated(z_source="area", z_in_min=50, z_in_max=90, z_curve=1.4,
+                                                      z_out_min=0, z_out_max=127, z_smooth=80))
+        p = dbg.curve_preview("z")
+        self.assertEqual((p["key"], p["in_min"], p["in_max"], p["out_min"], p["out_max"]), ("area", 50, 90, 0, 127))
+        self.assertEqual((p["lo"], p["hi"]), dbg.plot_range("area"))
+        self.assertEqual(len(p["points"]), 65)
+        for raw, out in p["points"]:
+            level = min(1.0, max(0.0, (raw - 50) / 40))
+            self.assertEqual(out, round(127 * level ** 1.4), raw)
+        # A curve, not a step: a good share of the points lies between the ends
+        between = [out for _, out in p["points"] if 0 < out < 127]
+        self.assertGreaterEqual(len(between), 10)
+        self.assertEqual(dbg.mapped("z", 70), round(127 * 0.5 ** 1.4))
+        self.assertIsNone(dbg.curve_preview("velocity"))
 
 
 if __name__ == "__main__":

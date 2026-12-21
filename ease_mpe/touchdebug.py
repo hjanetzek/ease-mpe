@@ -68,6 +68,13 @@ VALUES = {v.key: v for v in (
     Value("z", "Z out", "output", 0, 127),
     Value("bend", "Pitch bend", "output", 0, 16383),
 )}
+SCALE_AUTO = "auto"
+SCALE_FIXED = "fixed"
+SCALE_FULL = "full"
+SCALES = (SCALE_AUTO, SCALE_FIXED, SCALE_FULL)
+"""A plot's y scale: ``auto`` follows the values in the window (with some headroom), ``fixed``
+holds the range it had when fixed, ``full`` is the value's whole range (the device's axis, e.g.
+0..255² for the Duet's area). Each keeps a mapping's input range on the plot (its handles)."""
 SOURCE_VALUES = {"pressure": "pressure", "size": "touch_major", "minor": "touch_minor", "area": "area"}
 """The mapping sources (settings.velocity_source / z_source) and the values they read."""
 DEFAULT_SELECTION = ("pressure", "touch_major", "area", "z")
@@ -95,6 +102,36 @@ def nice_ceil(value: float) -> float:
         if step * power >= value:
             return float(step * power)
     return float(10 * power)
+
+
+def nice_step(value: float) -> float:
+    """The next of 1, 2, 2.5, 5 times a power of ten at or above value (value > 0)."""
+    if not value > 0:
+        return 1.0
+    power = 10.0 ** math.floor(math.log10(value))
+    for step in (1, 2, 2.5, 5, 10):
+        if step * power >= value * (1 - 1e-9):
+            return step * power
+    return 10 * power
+
+
+def auto_range(lo: float, hi: float, bounds: tuple[float, float] | None = None, headroom: float = 0.1,
+               ticks: int = 5) -> tuple[float, float]:
+    """A plot range around the values lo..hi: ``headroom`` of the span added at both ends, rounded
+    out to a nice step (about ``ticks`` steps over the span), kept inside ``bounds`` (the value's
+    full range, which holds lo..hi)."""
+    span = hi - lo
+    if span <= 0:
+        span = max(abs(hi) * 0.2, 1e-6 if bounds is None else (bounds[1] - bounds[0]) * 0.02, 1e-6)
+    pad = span * headroom
+    step = nice_step((span + 2 * pad) / ticks)
+    a = math.floor((lo - pad) / step + 1e-9) * step
+    b = math.ceil((hi + pad) / step - 1e-9) * step
+    if bounds is not None:
+        a, b = max(a, min(bounds[0], lo)), min(b, max(bounds[1], hi))
+    if b <= a:
+        b = a + step
+    return float(a), float(b)
 
 
 def percentile(ordered: list, p: float):
@@ -395,6 +432,11 @@ class TouchDebug:
         """Plot ranges from the device's axes (set_device_info)."""
         self._cache: dict = {}
         """The plot ranges and statistics of this tick (the view asks several times per frame)."""
+        self.scales: dict[str, str] = {}
+        """The plots' y scales (SCALES) other than auto."""
+        self._fixed: dict[str, tuple[float, float]] = {}
+        self._last_auto: dict[str, tuple[float, float]] = {}
+        """Auto: the last range with values (kept while the window is empty)."""
 
     def show(self, on: bool) -> None:
         self.shown = bool(on)
@@ -416,6 +458,7 @@ class TouchDebug:
             if info.get("has_orientation") and info.get("orientation_max", 0) > info.get("orientation_min", 0):
                 ranges["orientation"] = (info["orientation_min"], info["orientation_max"])
         self.device_ranges = ranges
+        self._cache.clear()
 
     def load_replay(self, path: str, aspect: float = 1.0) -> ProbeReplay:
         import os
@@ -448,17 +491,76 @@ class TouchDebug:
             self._cache[k] = self.history.stats(key, lo, hi)
         return self._cache[k]
 
+    def scale(self, key: str) -> str:
+        """A plot's y scale (SCALES)."""
+        return self.scales.get(key, SCALE_AUTO)
+
+    def set_scale(self, key: str, mode: str) -> None:
+        """Set a plot's y scale: ``fixed`` holds the range shown now; ``auto`` starts afresh."""
+        if key not in VALUES or mode not in SCALES:
+            raise ValueError(f"scale {mode!r} of {key!r}")
+        if mode == SCALE_FIXED:
+            self._fixed[key] = self.plot_range(key)
+        self._last_auto.pop(key, None)
+        if mode == SCALE_AUTO:
+            self.scales.pop(key, None)
+        else:
+            self.scales[key] = mode
+        self._cache.clear()
+
     def plot_range(self, key: str) -> tuple[float, float]:
-        """The plot's range: the device's axis (raw values), else for the raw contact values the
-        data's (rounded up), else the value's default; widened to the data in the window and to
-        the input range of a mapping reading it (its handles stay on the plot). Cached for the
-        tick."""
+        """The plot's y range by its scale (``scale``): auto, the values in the window and the
+        input range of a mapping reading it, with 10 % headroom, rounded out to a nice step and
+        kept inside the full range; fixed, the range held; full, ``full_range``. A mapping's input
+        range always stays on the plot (its handles). Cached for the tick."""
         k = ("range", key, id(self.instrument.settings))
         if k not in self._cache:
             self._cache[k] = self._plot_range(key)
         return self._cache[k]
 
+    def _mapping_extent(self, key: str) -> tuple[float, float] | None:
+        """The input ranges of the mappings reading this value (None: none does)."""
+        s = self.instrument.settings
+        extent = None
+        for which, prefix in (("velocity", "velocity_"), ("z", "z_")):
+            if self.mapping_value(which) == key:
+                a, b = getattr(s, prefix + "in_min"), getattr(s, prefix + "in_max")
+                extent = (a, b) if extent is None else (min(extent[0], a), max(extent[1], b))
+        return extent
+
     def _plot_range(self, key: str) -> tuple[float, float]:
+        mode = self.scale(key)
+        full = self.full_range(key)
+        mapped = self._mapping_extent(key)
+        if mode == SCALE_FULL:
+            return full
+        if mode == SCALE_FIXED:
+            lo, hi = self._fixed.get(key, full)
+            if mapped is not None:
+                lo, hi = min(lo, mapped[0]), max(hi, mapped[1])
+            return float(lo), float(hi)
+        values = self.history.values(key)
+        if values:
+            lo, hi = min(values), max(values)
+            if mapped is not None:
+                lo, hi = min(lo, mapped[0]), max(hi, mapped[1])
+            result = auto_range(lo, hi, full)
+            self._last_auto[key] = result
+            return result
+        last = self._last_auto.get(key)
+        if last is not None:
+            lo, hi = last
+            if mapped is not None:
+                lo, hi = min(lo, mapped[0]), max(hi, mapped[1])
+            return float(lo), float(hi)
+        if mapped is not None:
+            return auto_range(mapped[0], mapped[1], full)
+        return full
+
+    def full_range(self, key: str) -> tuple[float, float]:
+        """The value's whole range: the device's axis (raw values), else for the raw contact values
+        the data's (rounded up), else the value's default; widened to the data in the window and
+        to the input range of a mapping reading it."""
         v = VALUES[key]
         values = self.history.values(key)
         if key in self.device_ranges:
@@ -490,6 +592,22 @@ class TouchDebug:
         if s.z_source == ex.SOURCE_OFF:
             return None
         return ex.output(ex.level(raw, s.z_in_min, s.z_in_max), s.z_curve, s.z_out_min, s.z_out_max)
+
+    def curve_preview(self, which: str, points: int = 64) -> dict | None:
+        """The mapping's transfer curve over its source's plot range (what the plot shows):
+        lo / hi (that range), in_min / in_max, out_min / out_max and ``points`` + 1 pairs (raw,
+        output) evenly over lo..hi, the output ``out_min + round(level ** curve * (out_max -
+        out_min))`` with the level clamped to the input range (``mapped``). None when off."""
+        key = self.mapping_value(which)
+        if key is None:
+            return None
+        s = self.instrument.settings
+        prefix = "velocity_" if which == "velocity" else "z_"
+        lo, hi = self.plot_range(key)
+        pairs = [(raw, self.mapped(which, raw)) for raw in (lo + (hi - lo) * i / points for i in range(points + 1))]
+        return {"key": key, "lo": lo, "hi": hi, "in_min": getattr(s, prefix + "in_min"),
+                "in_max": getattr(s, prefix + "in_max"), "out_min": getattr(s, prefix + "out_min"),
+                "out_max": getattr(s, prefix + "out_max"), "points": pairs}
 
     def mapping_value(self, which: str) -> str | None:
         """The value key a mapping reads (its handles are on that plot), None when off."""

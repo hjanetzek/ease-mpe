@@ -147,6 +147,9 @@ cell, Z's level and the outputs (velocity, CC74, channel pressure, pitch bend). 
 every finger's current value, the mapped output where a mapping reads it ("51 → Z 104"), for the
 raw values the strike's value and the value 300 ms later ("strike 18, 300 ms 51"), and over the
 window min, max, 5th / 50th / 95th percentile, with a histogram at the plot's right edge.
+Each plot's y axis follows the values in the window (**auto**, with some headroom and a mapping's
+input range kept on the plot); its button switches to **fixed** (the range shown then) and
+**full** (the device's whole axis, e.g. 0..255² for the Duet's area) and back to auto.
 
 - **Overlay** (default): semi-transparent over the lower half of the playing surface, which stays
   playable. With the evdev reader (`--native-device`) a touch on the overlay's own controls
@@ -170,9 +173,11 @@ or major² without a minor), an **input range** (the raw values for the output's
 a **curve** (`level ** curve`, as `--pad-curve`: below 1 rises early), an **output range** (it may
 be inverted), and for Z a **smoothing** time constant (a low-pass over the events' timestamps, ms)
 and "continuous" (off: Z only at the strike). On the source's plot two lines (orange: velocity,
-cyan: Z) show the input range; drag them, or type the numbers in the editor ("Mapping"). The
-editor shows the transfer curve with the fingers' values, and the mapping as a `--map` spec for
-the command line. A change applies like any setting: the held notes end.
+cyan: Z) show the input range; drag them, or type the numbers in the editor ("Mapping"; a
+decimal comma works as the point, a number applies on Enter, when the entry is left and a moment
+after the typing stops; the curve's −/+ step by 0.1). The editor shows the transfer curve over the
+source's plot range (the input range shaded, the fingers' values as dots), and the mapping as a
+`--map` spec for the command line. A change applies like any setting: the held notes end.
 
     --map SOURCE:TARGET[:MIN-MAX][:curve=C][:out=MIN-MAX][:smooth=MS][:strike]
 

@@ -15,7 +15,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QTransform
 from PySide6.QtQuick import QQuickPaintedItem
 
 from . import expression as ex
-from .touchdebug import DEFAULT_SELECTION, SETTLE_MS, SOURCE_VALUES, VALUES, ProbeError, TouchDebug
+from .touchdebug import DEFAULT_SELECTION, SCALES, SETTLE_MS, SOURCE_VALUES, VALUES, ProbeError, TouchDebug
 
 # Redraw at most every this many of the bridge's 16 ms ticks (about 30 frames per second)
 TICK_DIVIDER = 2
@@ -161,6 +161,24 @@ class DebugBridge(QObject):
         lo, hi = self.model.plot_range(key) if key in VALUES else (0.0, 1.0)
         return [lo, hi]
 
+    @Slot(str, result=str)
+    def scaleMode(self, key):
+        """The plot's y scale: "auto" (the values in the window), "fixed" or "full"."""
+        return self.model.scale(key) if key in VALUES else "auto"
+
+    @Slot(str, str)
+    def setScaleMode(self, key, mode):
+        if key in VALUES and mode in SCALES:
+            self.model.set_scale(key, mode)
+            self._revision += 1
+            self.revisionChanged.emit()
+
+    @Slot(str)
+    def cycleScale(self, key):
+        """auto -> fixed (the range shown now) -> full -> auto."""
+        mode = self.scaleMode(key)
+        self.setScaleMode(key, SCALES[(SCALES.index(mode) + 1) % len(SCALES)])
+
     @Slot(str, result="QVariantList")
     def readout(self, key):
         """The fingers down: {colour, value, text} with the mapped output where this is a
@@ -219,6 +237,16 @@ class DebugBridge(QObject):
         except (TypeError, ValueError):
             return None
         return self.model.mapped(which, raw)
+
+    @Slot(str, result="QVariantMap")
+    def curvePreview(self, which):
+        """The transfer curve for the editor (TouchDebug.curve_preview): lo, hi, inMin, inMax,
+        outMin, outMax, points [[raw, output], ...]; {} when the mapping is off."""
+        p = self.model.curve_preview(which)
+        if p is None:
+            return {}
+        return {"key": p["key"], "lo": p["lo"], "hi": p["hi"], "inMin": p["in_min"], "inMax": p["in_max"],
+                "outMin": p["out_min"], "outMax": p["out_max"], "points": [[x, y] for x, y in p["points"]]}
 
     @Property("QStringList", constant=True)
     def sourceNames(self):

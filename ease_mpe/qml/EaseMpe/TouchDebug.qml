@@ -6,6 +6,7 @@
 // gave: Z, the velocity, CC74), the current values with the mapped output, the window's
 // statistics and histogram, and the mapping's input range as two draggable lines on its source's
 // plot, with a small editor of the mapping (source, target, range, curve, output, smoothing).
+// The plots' y axes follow the values (auto; per plot also fixed or the device's full range).
 //
 // Two layouts: the overlay (panel false) lies semi-transparent over the lower part of the playing
 // surface, which stays playable (its own controls take the touches they get; with the evdev
@@ -32,8 +33,13 @@ Item {
     property bool chooserShown: false
     visible: dbg.visible
 
-    // A number for people: whole numbers as they are, else two decimals
-    function num(v) { return Number(v) === Math.round(v) ? String(Math.round(v)) : Number(v).toFixed(2) }
+    // A number for people: whole numbers as they are, else up to two decimals ("1.4", not "1.40")
+    function num(v) { return Number(v) === Math.round(v) ? String(Math.round(v)) : String(Number(Number(v).toFixed(2))) }
+    // A typed number: the decimal comma (a German keyboard, its keypad) as the point; NaN if not one
+    function parseNum(text) {
+        var t = String(text).trim().replace(",", ".")
+        return /^[-+]?(\d+\.?\d*|\.\d+)$/.test(t) ? Number(t) : NaN
+    }
 
     readonly property color velocityColour: "#f28c4e"
     readonly property color zColour: "#4ef2c3"
@@ -55,6 +61,26 @@ Item {
         font.pixelSize: root.theme.fontSize
         inputMethodHints: Qt.ImhFormattedNumbersOnly
         selectByMouse: true
+    }
+    // A number entry of a setting: shows ``value`` (unless being typed in), takes "1.4" and "1,4";
+    // applies (``committed``) a moment after the typing stops, on Enter and when it loses the
+    // focus; a refused value shows the setting again when the entry is left
+    component NumField: Field {
+        id: nf
+        property real value
+        signal committed(real value)
+        function apply() {
+            var v = root.parseNum(text)
+            if (!isNaN(v) && v !== value)
+                committed(v)
+        }
+        function display() { text = root.num(value) }
+        Component.onCompleted: display()
+        onValueChanged: if (!activeFocus || root.parseNum(text) !== value) display()
+        onTextEdited: typing.restart()
+        onAccepted: { typing.stop(); apply(); focus = false }
+        onActiveFocusChanged: if (!activeFocus) { typing.stop(); apply(); display() }
+        Timer { id: typing; interval: 700; onTriggered: nf.apply() }
     }
 
     // The area of the view: the overlay's lower part of the surface, or everything
@@ -239,6 +265,20 @@ Item {
             text: root.num(row.lo)
             font.pixelSize: 10
         }
+        // The y scale: auto (the values in the window) -> fixed (as now) -> full (the device's range)
+        Button {
+            objectName: "scaleButton_" + row.key
+            anchors.right: plot.right
+            anchors.top: plot.top
+            anchors.rightMargin: 52
+            height: Math.min(row.height, Math.max(22, root.target * 0.5))
+            width: 52
+            z: 2
+            text: { root.dbg.revision; return root.dbg.scaleMode(row.key) }
+            font.pixelSize: 11
+            opacity: 0.75
+            onClicked: root.dbg.cycleScale(row.key)
+        }
         Repeater {
             model: ["velocity", "z"]
             delegate: Item {
@@ -386,30 +426,39 @@ Item {
                     Label { text: "In"; height: root.target }
                     Row {
                         spacing: 4
-                        Field {
+                        NumField {
                             objectName: "debugInMin"
-                            text: Number(root.s[ed.prefix + "in_min"]).toString()
-                            onEditingFinished: if (!root.dbg.setRange(ed.which, Number(text), Number(root.s[ed.prefix + "in_max"])))
-                                                   text = Number(root.s[ed.prefix + "in_min"]).toString()
+                            value: root.s[ed.prefix + "in_min"]
+                            onCommitted: (v) => root.dbg.setRange(ed.which, v, Number(root.s[ed.prefix + "in_max"]))
                         }
                         Label { text: "–"; height: root.target }
-                        Field {
+                        NumField {
                             objectName: "debugInMax"
-                            text: Number(root.s[ed.prefix + "in_max"]).toString()
-                            onEditingFinished: if (!root.dbg.setRange(ed.which, Number(root.s[ed.prefix + "in_min"]), Number(text)))
-                                                   text = Number(root.s[ed.prefix + "in_max"]).toString()
+                            value: root.s[ed.prefix + "in_max"]
+                            onCommitted: (v) => root.dbg.setRange(ed.which, Number(root.s[ed.prefix + "in_min"]), v)
                         }
                     }
                     Label { text: "Curve"; height: root.target }
                     Row {
                         spacing: 4
-                        Btn { text: "−"; onClicked: ed.set("curve", Math.max(0.1, Math.round((root.s[ed.prefix + "curve"] - 0.1) * 10) / 10)) }
-                        Field {
-                            width: 64
-                            text: Number(root.s[ed.prefix + "curve"]).toString()
-                            onEditingFinished: ed.set("curve", Number(text))
+                        // Steps of 0.1 (0.1..10; from the setting now, not the binding of the last
+                        // tick: quick taps add up); the entry takes any value in between
+                        Btn {
+                            objectName: "debugCurveDown"
+                            text: "−"
+                            onClicked: ed.set("curve", Math.max(0.1, Math.round(Number(root.engine.settings[ed.prefix + "curve"]) * 10 - 1) / 10))
                         }
-                        Btn { text: "+"; onClicked: ed.set("curve", Math.min(10, Math.round((root.s[ed.prefix + "curve"] + 0.1) * 10) / 10)) }
+                        NumField {
+                            objectName: "debugCurve"
+                            width: 64
+                            value: root.s[ed.prefix + "curve"]
+                            onCommitted: (v) => ed.set("curve", v)
+                        }
+                        Btn {
+                            objectName: "debugCurveUp"
+                            text: "+"
+                            onClicked: ed.set("curve", Math.min(10, Math.round(Number(root.engine.settings[ed.prefix + "curve"]) * 10 + 1) / 10))
+                        }
                     }
                     Label { text: "Out"; height: root.target }
                     Row {
@@ -435,10 +484,11 @@ Item {
                     Row {
                         visible: ed.isZ
                         spacing: 4
-                        Field {
+                        NumField {
+                            objectName: "debugSmooth"
                             width: 64
-                            text: Number(root.s.z_smooth).toString()
-                            onEditingFinished: root.engine.set("z_smooth", Number(text))
+                            value: root.s.z_smooth
+                            onCommitted: (v) => root.engine.set("z_smooth", v)
                         }
                         Label { text: "ms"; height: root.target }
                         CheckBox {
@@ -451,9 +501,11 @@ Item {
                         }
                     }
                 }
-                // The transfer curve: input range -> output, the fingers' current values
+                // The transfer curve over the source's plot range (x) to 0..127 (y): the input range
+                // shaded, the curve (DebugBridge.curvePreview), the fingers' current values as dots
                 Canvas {
                     id: curve
+                    objectName: "debugCurvePreview"
                     width: col.width
                     height: 110
                     readonly property int rev: root.dbg.revision
@@ -465,33 +517,49 @@ Item {
                         c.reset()
                         c.fillStyle = "rgba(255,255,255,0.04)"
                         c.fillRect(0, 0, width, height)
-                        var key = root.dbg.mappingValue(ed.which)
-                        if (key === "") {
+                        var p = root.dbg.curvePreview(ed.which)
+                        if (p.points === undefined) {
                             c.fillStyle = "#7c7d86"
                             c.font = "12px sans-serif"
                             c.fillText(ed.isZ ? "Z is off" : "velocity fixed", 8, 20)
                             return
                         }
-                        var r = root.dbg.plotRange(key), lo = r[0], hi = r[1]
+                        var lo = p.lo, hi = p.hi
                         var sx = (width - 1) / ((hi - lo) || 1), sy = (height - 1) / 127
-                        c.strokeStyle = ed.isZ ? root.zColour : root.velocityColour
+                        function px(raw) { return (raw - lo) * sx }
+                        function py(out) { return height - 1 - out * sy }
+                        var colour = ed.isZ ? root.zColour : root.velocityColour
+                        // The input range
+                        c.fillStyle = "rgba(255,255,255,0.07)"
+                        c.fillRect(px(p.inMin), 0, px(p.inMax) - px(p.inMin), height)
+                        c.strokeStyle = colour
+                        c.globalAlpha = 0.5
+                        c.lineWidth = 1
+                        c.beginPath()
+                        c.moveTo(px(p.inMin) + 0.5, 0); c.lineTo(px(p.inMin) + 0.5, height)
+                        c.moveTo(px(p.inMax) - 0.5, 0); c.lineTo(px(p.inMax) - 0.5, height)
+                        c.stroke()
+                        c.globalAlpha = 1
+                        c.fillStyle = "#7c7d86"
+                        c.font = "10px sans-serif"
+                        c.fillText(root.num(lo), 2, height - 3)
+                        c.fillText(root.num(hi), width - 30, height - 3)
+                        // The curve
                         c.lineWidth = 2
                         c.beginPath()
-                        for (var i = 0; i <= 64; i++) {
-                            var raw = lo + (hi - lo) * i / 64
-                            var out = root.dbg.mapped(ed.which, raw)
-                            var px = (raw - lo) * sx, py = height - 1 - out * sy
-                            if (i === 0) c.moveTo(px, py); else c.lineTo(px, py)
+                        for (var i = 0; i < p.points.length; i++) {
+                            var x = px(p.points[i][0]), y = py(p.points[i][1])
+                            if (i === 0) c.moveTo(x, y); else c.lineTo(x, y)
                         }
                         c.stroke()
-                        var fingers = root.dbg.readout(key)
+                        var fingers = root.dbg.readout(p.key)
                         for (var k = 0; k < fingers.length; k++) {
                             var v = fingers[k].value
                             if (v === null || v === undefined) continue
                             var o = root.dbg.mapped(ed.which, v)
                             c.fillStyle = fingers[k].colour
                             c.beginPath()
-                            c.arc((v - lo) * sx, height - 1 - o * sy, 5, 0, 2 * Math.PI)
+                            c.arc(px(Math.min(Math.max(v, lo), hi)), py(o), 5, 0, 2 * Math.PI)
                             c.fill()
                         }
                     }
