@@ -190,7 +190,7 @@ class StateTest(unittest.TestCase):
             surface="handpan", handpan_scale="F Pygmy", handpan_transpose=-2, handpan_slap="D#2",
             pad_velocity="distance", pad_angle_cc=75, pad_bend="radial", drum_notes="36 38 C#2", drum_rows=2,
             handpan_hit_scale=1.5, handpan_hit_max=0, handpan_show_hit=True, handpan_fill="on", drum_hit_scale=1.1,
-            pad_distance_clamp=1.3))
+            pad_timbre_margin=0.05))
         state = json.loads(json.dumps(inst.to_dict()))
         other = Instrument(RecordingOut())
         other.from_dict(state)

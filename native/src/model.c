@@ -489,10 +489,18 @@ double pad_angle(const easempe_pad *p, double lx, double ly)
     return a;
 }
 
-double pad_clamp(const easempe_pad_settings *s, double d)
+double pad_expression_distance(const easempe_pad_settings *s, const easempe_pad *p, double lx, double ly)
 {
-    double c = s->distance_clamp > 1.0 ? s->distance_clamp : 1.0;  /* max(1.0, pad_distance_clamp) */
-    return c < d ? c : d;  /* Python's min(d, c) */
+    double u = lx / (p->rx + s->timbre_margin);
+    double v = ly / (p->ry + s->timbre_margin);
+    double e;
+    if (p->shape == EASEMPE_PAD_ELLIPSE) {
+        e = sqrt(u * u + v * v);
+    } else {
+        double au = fabs(u), av = fabs(v);
+        e = av > au ? av : au;  /* Python's max(abs(u), abs(v)) */
+    }
+    return e < 1.0 ? e : 1.0;  /* pads.py expression_distance */
 }
 
 static double shaped(double d, double curve)
@@ -662,15 +670,17 @@ static int pad_down(model *m, int32_t id, double x, double y, int from_device, u
     t.r0 = ly;
     t.x0 = t.x = x;
     t.y0 = t.y = y;
-    double d = pad_clamp(ps, pad_distance(p, lx, ly));
+    double d = pad_distance(p, lx, ly);
+    double e = pad_expression_distance(ps, p, lx, ly);
     t.distance0 = t.distance = d;
+    t.expression0 = e;
     t.angle = pad_angle(p, lx, ly);
-    t.timbre = pad_timbre(ps, d);
+    t.timbre = pad_timbre(ps, e);
     int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t.angle) : NONE;
     t.note = p->note;
     t.pitch = (double)p->note;
     t.bend = model_bend_value(0.0, m->bend_range);
-    t.velocity = ps->velocity_mode == EASEMPE_PAD_VELOCITY_DISTANCE ? pad_velocity(ps, d)
+    t.velocity = ps->velocity_mode == EASEMPE_PAD_VELOCITY_DISTANCE ? pad_velocity(ps, e)
                : model_velocity(&tab->s, pressure, size);
     t.from_device = from_device;
     t.raw_pressure = t.raw_major = t.raw_minor = -1;
@@ -694,11 +704,12 @@ static void pad_move(model *m, model_touch *t, double x, double y)
     const easempe_pad_settings *ps = &tab->pad;
     double lx, ly;
     pad_local(p, x * ps->aspect, y, &lx, &ly);
-    double d = pad_clamp(ps, pad_distance(p, lx, ly));
+    double d = pad_distance(p, lx, ly);
+    double e = pad_expression_distance(ps, p, lx, ly);
     t->distance = d;
     t->angle = pad_angle(p, lx, ly);
-    t->timbre = pad_timbre(ps, d);
-    double semitones = pad_bend(ps, p, t->u0, t->r0, t->distance0, lx, ly, d);
+    t->timbre = pad_timbre(ps, e);
+    double semitones = pad_bend(ps, p, t->u0, t->r0, t->expression0, lx, ly, e);
     t->pitch = (double)t->note + semitones;
     t->bend = model_bend_value(semitones, m->bend_range);
     int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t->angle) : NONE;
@@ -895,7 +906,7 @@ model_table *model_table_copy(const easempe_table *src, int *err)
             (ps->angle_cc != EASEMPE_NONE && (ps->angle_cc < 0 || ps->angle_cc > 127)) ||
             ps->bend_mode < EASEMPE_PAD_BEND_OFF || ps->bend_mode > EASEMPE_PAD_BEND_HORIZONTAL ||
             !(ps->hit_scale >= 0 && isfinite(ps->hit_scale)) || !(ps->hit_max >= 0 && isfinite(ps->hit_max)) ||
-            !(ps->distance_clamp >= 0 && isfinite(ps->distance_clamp)))
+            !(ps->timbre_margin >= 0 && isfinite(ps->timbre_margin)))
             return NULL;
         for (int32_t i = 0; i < src->pad_count; i++) {
             const easempe_pad *p = &src->pads[i];

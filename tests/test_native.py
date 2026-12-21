@@ -67,18 +67,22 @@ PAD_VARIANTS = [
       "pad_angle_cc": 16, "pad_bend": "vertical"}, 0.62),
     ({"surface": "handpan", "handpan_scale": "C3 D3 E3 G3 A3 C4 D4 E4 G4 A4 C5 D5 E5", "handpan_slap": 40,
       "velocity_source": "pressure", "velocity_in_max": 100}, 1.6),
-    # The hit areas: drawn only, wide, the reach off, a distance clamp, filled, portrait
+    # The hit areas: drawn only, wide, the reach off, the timbre margin off / wide, filled, portrait
     ({"surface": "handpan", "handpan_scale": "D Kurd 12", "handpan_slap": 39, "handpan_hit_scale": 1,
       "handpan_hit_max": 0}, 1.76),
-    ({"surface": "handpan", "handpan_hit_scale": 2, "handpan_hit_max": 3, "pad_distance_clamp": 1.5,
+    ({"surface": "handpan", "handpan_hit_scale": 2, "handpan_hit_max": 3, "pad_timbre_margin": 0.08,
       "pad_velocity": "distance", "pad_bend": "radial", "pad_timbre_edge": 90}, 1.3),
     ({"surface": "handpan", "handpan_scale": "D Kurd 12", "handpan_slap": 39, "handpan_fill": True,
       "handpan_hit_scale": 1.5, "handpan_hit_max": 1.5, "pad_angle_cc": 71}, 1.76),
-    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "handpan_hit_max": 2.5, "pad_distance_clamp": 1.2,
+    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "handpan_hit_max": 2.5, "pad_timbre_margin": 0,
       "pad_timbre_edge": 100}, 0.66),
     ({"surface": "drums", "drum_hit_scale": 1}, 1.6),
-    ({"surface": "drums", "drum_shape": "round", "drum_gap": 0.3, "drum_hit_scale": 2, "pad_distance_clamp": 2,
-      "pad_timbre_edge": 60, "pad_bend": "radial"}, 1.2),
+    ({"surface": "drums", "drum_shape": "rounded", "pad_timbre_margin": 0, "pad_velocity": "distance",
+      "pad_bend": "radial", "pad_curve": 1.7}, 0.7),
+    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "pad_timbre_margin": 0.2, "pad_bend": "radial",
+      "pad_velocity": "distance", "pad_curve": 3}, 0.62),
+    ({"surface": "drums", "drum_shape": "round", "drum_gap": 0.3, "drum_hit_scale": 2, "pad_timbre_margin": 0.15,
+      "pad_curve": 0.6, "pad_timbre_edge": 60, "pad_bend": "radial"}, 1.2),
 ]
 
 

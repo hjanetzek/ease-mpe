@@ -65,9 +65,10 @@ values, CC74 at the centre / edge, the angle CC, the bend mode), and reserved sp
 
 Still ABI 2, in reserved space (2026-12-21; the sizes unchanged, `_Static_assert` in `model.c`):
 the hit areas. `easempe_pad.hit` (`EASEMPE_PAD_HIT_FIELD` / `_BACKGROUND`) and
-`easempe_pad_settings.hit_scale`, `hit_max`, `distance_clamp`. Zero in them (a table of ABI 2's
+`easempe_pad_settings.hit_scale`, `hit_max`, `timbre_margin`. Zero in them (a table of ABI 2's
 first build) means what that build did: a field, the drawn shapes (`hit_scale` below 1 is 1),
-no reach (`hit_max` off), the distance clamped to 1. Only where drawn pads overlapped does the
+no reach (`hit_max` off), the edge's expression at the drawn edge (no margin; a rectangle's
+expression distance is now its max norm, the same on the axes). Only where drawn pads overlapped does the
 first build differ: it took the first pad in table order, now the nearest field wins and the
 background comes last.
 
@@ -237,16 +238,18 @@ covering the pan; the hit scale and reach per surface) in surface units, x `0..a
 
   A silent pad (`note` `EASEMPE_NONE`) takes the touch and plays nothing. The note stays with
   the touch-down pad while the finger slides on (into a neighbour's area too);
-- the strike: `d = min(sqrt((lx/rx)^2 + (ly/ry)^2), max(1, distance_clamp))`, normalised to the
-  drawn shape (0 at the centre, 1 on the drawn edge, the edge's value in the enlarged area by
-  default), `c = d^curve`; CC74 `round(timbre_centre + (timbre_edge - timbre_centre) c)` (within
-  0..127); the velocity from the distance (`velocity_centre .. velocity_edge`, within 1..127) or
-  as on the keygrid (fixed, pressure, size); the angle `atan2(-ly/ry, lx/rx)` in `[0, 2 pi)` as
-  `round(a / 2 pi * 127)` on `angle_cc`; the Note On's bend is the centre;
-- moves: CC74 and the angle CC from the landing pad's frame (also outside it, `d` clamped as at
-  the strike); the bend
-  (`bend_mode`) from the move since the touch-down in pad radii, clamped to ±1, times
-  `bend_range` semitones: radial `d - d0`, vertical `(ly0 - ly) / ry`, horizontal
+- the strike: the distance `d = sqrt((lx/rx)^2 + (ly/ry)^2)` (normalised to the drawn shape,
+  unclamped: the touch state's `distance`) and the expression's distance `e` to the shape
+  enlarged by `m = timbre_margin` (surface units; Python: `pad_timbre_margin` times the shorter
+  side), clamped to 1: an ellipse `min(sqrt((lx/(rx+m))^2 + (ly/(ry+m))^2), 1)`, a (rounded)
+  rectangle `min(max(|lx|/(rx+m), |ly|/(ry+m)), 1)` (`pad_expression_distance`); `c = e^curve`;
+  CC74 `round(timbre_centre + (timbre_edge - timbre_centre) c)` (within 0..127); the velocity
+  from `c` (`velocity_centre .. velocity_edge`, within 1..127) or as on the keygrid (fixed,
+  pressure, size); the angle `atan2(-ly/ry, lx/rx)` in `[0, 2 pi)` as `round(a / 2 pi * 127)` on
+  `angle_cc`; the Note On's bend is the centre;
+- moves: CC74 and the angle CC from the landing pad's frame (also outside it, `e` as at the
+  strike); the bend (`bend_mode`) from the move since the touch-down in pad radii, clamped to
+  ±1, times `bend_range` semitones: radial `e - e0`, vertical `(ly0 - ly) / ry`, horizontal
   `(lx - lx0) / rx`.
 
 The angle CC goes out with the expression (after bend, CC74 and pressure, before the Note On;

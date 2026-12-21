@@ -176,6 +176,22 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(self.bridge.pads[0]["hitOutline"], [])
         self.assertEqual([m for m in messages if "Error" in m], [])
 
+    def test_pad_curve_and_margin(self):
+        """The settings bar's pad curve and timbre margin: shown on the pads without a QML error."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.assertTrue(self.bridge.set("surface", "drums"))
+            QTest.qWait(30)
+            self.assertTrue(self.bridge.set("pad_curve", 1.5))
+            self.assertTrue(self.bridge.set("pad_timbre_margin", 0.05))
+            QTest.qWait(30)
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual((self.instrument.settings.pad_curve, self.instrument.settings.pad_timbre_margin), (1.5, 0.05))
+        self.assertEqual([m for m in messages if "TopBar" in m or "Error" in m], [])
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class ScreenshotRunTest(unittest.TestCase):

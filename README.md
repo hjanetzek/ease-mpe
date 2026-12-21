@@ -92,9 +92,12 @@ a dashed ellipse around the pad centre shows the distance while the finger stays
 pad plays within its drawn radii times the hit scale (`--handpan-hit-scale 1.35`,
 `--drum-hit-scale 1.25`; 1: only the drawn shape). Where enlarged areas meet, the touch goes to
 the pad it is nearest to in that pad's radii (bigger fields reach further; the space between
-them is split fairly, as in a weighted Voronoi diagram). Beyond its drawn edge a pad plays with
-the edge's expression: the distance stays normalised to the drawn shape and is clamped to 1
-(`--pad-distance-clamp 1.3` lets it go on a little past the edge's CC74 and velocity). The note
+them is split fairly, as in a weighted Voronoi diagram). The edge's CC74 and velocity come a
+fixed margin outside every drawn pad (`--pad-timbre-margin 0.025`, a part of the window's shorter
+side: about 3 mm on a 10" screen; 0: at the drawn edge), the same for big and small pads, and
+stay there further out; `--pad-curve 1` shapes the way from the centre to there (`e ** curve`:
+below 1 the timbre rises early, above 1 late). Both are in the settings bar ("Curve",
+"Margin"). The note
 stays with the pad the finger landed on while it slides on, also into a neighbour's area.
 
 - **drums**: a grid of pads, `--drum-columns 4 --drum-rows 4`, `--drum-gap 0.08`,

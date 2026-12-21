@@ -176,7 +176,7 @@ class HitTest(unittest.TestCase):
 
     def test_handpan_edges(self):
         """Just outside the rim the field beside it plays; the shoulder slaps; with the defaults
-        the edge's expression beyond the drawn edge."""
+        the edge's expression only a margin beyond the drawn edge."""
         inst, out = play({"surface": "handpan", "handpan_slap": 39, "pad_timbre_edge": 100}, 1280 / 726)
         sf = inst.pads
         cx, cy, r, _ = sf.pan
@@ -187,7 +187,8 @@ class HitTest(unittest.TestCase):
         inst.touch(TouchEvent("down", 1, (cx + dx * k) / sf.aspect, cy + dy * k))
         t = inst.touches_info()[0]
         self.assertEqual(t["pad"], top.index)
-        self.assertEqual((t["distance"], t["timbre"]), (1.0, 100))  # clamped: the edge's CC74
+        self.assertGreater(t["distance"], 1.0)  # beyond the drawn edge and the margin: the edge's CC74
+        self.assertEqual((t["expression"], t["timbre"]), (1.0, 100))
         # The shoulder between two fields' areas, near the rim: the slap
         inst.touch(TouchEvent("down", 2, (cx + 0.985 * r) / sf.aspect, cy - 0.04))
         self.assertEqual(inst.touches_info()[1]["note"], 39)
@@ -195,11 +196,67 @@ class HitTest(unittest.TestCase):
         inst.touch(TouchEvent("move", 1, *sf.point(top.index - 1)))
         self.assertEqual(inst.touches_info()[0]["note"], top.note)
 
-    def test_distance_clamp(self):
-        inst, out = play({"surface": "handpan", "pad_timbre_edge": 100, "pad_distance_clamp": 1.2}, 1.0)
-        inst.touch(TouchEvent("down", 1, *inst.pads.point(0, 0.5 + 0.65, 0.5)))  # 1.3 ding radii
+    def test_timbre_margin(self):
+        """The edge's CC74 a fixed margin outside the drawn field: below it at the drawn edge."""
+        inst, out = play({"surface": "handpan", "pad_timbre_edge": 100}, 1.6)
+        sf = inst.pads
+        m = 0.025  # the default, of the shorter side (the height, 1)
+        self.assertEqual(sf.timbre_margin, m)
+        ding = sf.pads[0]
+        r = ding.rx
+        inst.touch(TouchEvent("down", 1, *sf.point(0, 1.0, 0.5)))  # the drawn edge
         t = inst.touches_info()[0]
-        self.assertEqual((t["pad"], t["distance"], t["timbre"]), (0, 1.2, 120))
+        self.assertEqual((t["distance"], t["expression"]), (1.0, round(r / (r + m), 4)))
+        self.assertEqual(t["timbre"], round(100 * r / (r + m)))
+        self.assertLess(t["timbre"], 100)
+        inst.touch(TouchEvent("move", 1, *sf.point(0, 0.5 + (r + m) / (2 * r), 0.5)))  # edge + margin
+        t = inst.touches_info()[0]
+        self.assertEqual((t["expression"], t["timbre"]), (1.0, 100))
+        inst.touch(TouchEvent("move", 1, *sf.point(0, 0.5, 0.5 + 1.2 * (r + m) / (2 * r))))  # beyond: the max
+        t = inst.touches_info()[0]
+        self.assertEqual((t["expression"], t["timbre"]), (1.0, 100))
+        self.assertGreater(t["distance"], 1.2)  # the raw distance goes on
+        # In portrait the shorter side is the width
+        self.assertAlmostEqual(pd.build_surface(inst.settings, 0.6).timbre_margin, 0.6 * m)
+
+    def test_timbre_margin_zero(self):
+        """Margin 0: the edge's CC74 at the drawn edge (as before the margin)."""
+        inst, out = play({"surface": "handpan", "pad_timbre_edge": 100, "pad_timbre_margin": 0}, 1.0)
+        sf = inst.pads
+        inst.touch(TouchEvent("down", 1, *sf.point(0, 1.0, 0.5)))
+        inst.touch(TouchEvent("down", 2, *sf.point(1, 0.5, 0.8)))
+        t = inst.touches_info()
+        self.assertEqual([x["timbre"] for x in t], [100, round(100 * 0.6)])
+        self.assertEqual([x["expression"] for x in t], [1.0, 0.6])
+        inst.touch(TouchEvent("move", 1, *sf.point(0, 0.5 + 0.65, 0.5)))  # 1.3 radii: clamped
+        t = inst.touches_info()[0]
+        self.assertEqual((t["distance"], t["expression"], t["timbre"]), (1.3, 1.0, 100))
+
+    def test_timbre_margin_rect(self):
+        """A rectangle: the max norm on the enlarged rectangle (the corner as the edge)."""
+        inst, out = play({"surface": "drums", "drum_columns": 1, "drum_rows": 1, "drum_gap": 0.5,
+                          "pad_timbre_edge": 100, "pad_timbre_margin": 0.1}, 1.0)
+        pad = inst.pads.pads[0]
+        self.assertEqual(pad.rx, pad.ry)
+        r = pad.rx
+        inst.touch(TouchEvent("down", 1, *inst.pads.point(0, 1.0, 1.0)))  # the drawn corner
+        self.assertEqual(inst.touches_info()[0]["timbre"], round(100 * r / (r + 0.1)))
+        with self.assertRaises(SettingsError):
+            Settings().updated(pad_timbre_margin=-0.01)
+        with self.assertRaises(SettingsError):
+            Settings().updated(pad_timbre_margin=0.3)
+
+    def test_curve(self):
+        """pad_curve shapes the expression's distance: e ** curve."""
+        for curve, want in ((2.0, 25), (0.5, 71), (1.0, 50)):
+            inst, out = play({"surface": "handpan", "pad_timbre_edge": 100, "pad_timbre_margin": 0,
+                              "pad_curve": curve}, 1.0)
+            inst.touch(TouchEvent("down", 1, *inst.pads.point(0, 0.75, 0.5)))  # half way to the edge
+            self.assertEqual(inst.touches_info()[0]["timbre"], want, curve)
+        inst, out = play({"surface": "handpan", "pad_timbre_edge": 100, "pad_curve": 2.0}, 1.0)
+        r, m = inst.pads.pads[0].rx, inst.pads.timbre_margin
+        inst.touch(TouchEvent("down", 1, *inst.pads.point(0, 1.0, 0.5)))  # the drawn edge, with the margin
+        self.assertEqual(inst.touches_info()[0]["timbre"], round(100 * (r / (r + m)) ** 2))
 
     def test_drum_gaps(self):
         s = {"surface": "drums", "drum_columns": 2, "drum_rows": 1, "drum_gap": 0.2}
@@ -222,7 +279,8 @@ class HitTest(unittest.TestCase):
 
 class PlayTest(unittest.TestCase):
     def test_distance_to_cc74(self):
-        inst, out = play({"surface": "drums", "drum_columns": 2, "drum_rows": 1, "drum_gap": 0})
+        inst, out = play({"surface": "drums", "drum_columns": 2, "drum_rows": 1, "drum_gap": 0,
+                          "pad_timbre_margin": 0})
         pad = inst.pads.pads[0]
         inst.touch(TouchEvent("down", 1, *inst.pads.point(0)))        # the centre: CC74 0
         inst.touch(TouchEvent("down", 2, *inst.pads.point(1, 0.75)))  # half way to the edge: 64
@@ -238,7 +296,8 @@ class PlayTest(unittest.TestCase):
 
     def test_velocity_and_angle(self):
         inst, out = play({"surface": "drums", "drum_columns": 1, "drum_rows": 1, "pad_velocity": "distance",
-                          "pad_angle_cc": 75, "pad_timbre_centre": 127, "pad_timbre_edge": 0})
+                          "pad_angle_cc": 75, "pad_timbre_centre": 127, "pad_timbre_edge": 0,
+                          "pad_timbre_margin": 0})
         inst.touch(TouchEvent("down", 1, *inst.pads.point(0, 0.5, 1.0)))  # the top edge: soft, angle 1/4 turn
         msgs = out.messages
         self.assertEqual(msgs[1], bytes([0xB1, 74, 0]))            # the direction swapped: edge 0
@@ -251,7 +310,7 @@ class PlayTest(unittest.TestCase):
         for mode, point, sign in (("vertical", (0.5, 1.0), 1), ("horizontal", (0.0, 0.5), -1),
                                   ("radial", (1.0, 0.5), 1)):
             inst, out = play({"surface": "drums", "drum_columns": 1, "drum_rows": 1, "pad_bend": mode,
-                              "pad_bend_range": 2})
+                              "pad_bend_range": 2, "pad_timbre_margin": 0})
             inst.touch(TouchEvent("down", 1, *inst.pads.point(0)))
             inst.touch(TouchEvent("move", 1, *inst.pads.point(0, *point)))
             t = inst.touches_info()[0]

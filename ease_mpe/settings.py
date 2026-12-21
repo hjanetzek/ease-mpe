@@ -52,7 +52,7 @@ PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
 STATE_VERSION = 3
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
-handpan_hit_scale, handpan_hit_max, pad_distance_clamp, handpan_show_hit, handpan_fill). An
+handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill). An
 older state gets the newer keys' defaults."""
 
 
@@ -155,9 +155,10 @@ class Settings:
     of the distance), "vertical" (up: up), "horizontal" (right: up)."""
     pad_bend_range: float = 1.0
     """Semitones for a move of one pad radius (half axis), clamped to that much."""
-    pad_distance_clamp: float = 1.0
-    """The expression's distance is clamped to this (1..4; 1: the drawn edge's expression also
-    in the enlarged hit area)."""
+    pad_timbre_margin: float = 0.025
+    """The edge's expression (pad_timbre_edge, pad_velocity_edge) is reached this far outside the
+    drawn fields, a part of the surface's shorter side (0..0.2; 0: at the drawn edge; 0.025:
+    about 3 mm on a 10" screen; pads.py "Expression")."""
     handpan_scale: str = "D Kurd"
     """A preset (pads.HANDPAN_SCALES) or notes: "D3 | A3 Bb3 C4 D4 E4 F4 G4 A4" (the ding, the
     ring from low to high, optionally "| bottom notes")."""
@@ -314,8 +315,8 @@ class Settings:
             raise SettingsError("drum_hit_scale, handpan_hit_scale: 1..3")
         if not 0 <= self.handpan_hit_max <= 6:
             raise SettingsError("handpan_hit_max: 0..6")
-        if not 1 <= self.pad_distance_clamp <= 4:
-            raise SettingsError("pad_distance_clamp: 1..4")
+        if not 0 <= self.pad_timbre_margin <= 0.2:
+            raise SettingsError("pad_timbre_margin: 0..0.2")
         if self.handpan_slap is not None and not 0 <= self.handpan_slap <= 127:
             raise SettingsError("handpan_slap: a note 0..127, or none")
         from .pads import HandpanError, parse_handpan
@@ -402,7 +403,7 @@ def _convert(key: str, value):
                 return tuple(parse_note_name(v) for v in value.replace(",", " ").split())
             return tuple(parse_note_name(v) for v in value or ())
         if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
-                   "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_distance_clamp", "handpan_hit_scale",
+                   "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_timbre_margin", "handpan_hit_scale",
                    "handpan_hit_max"):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill"):

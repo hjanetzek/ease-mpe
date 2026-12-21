@@ -934,7 +934,7 @@ static void test_pads(void)
 }
 
 /* The hit areas: enlarged fields split by the weighted distance, a background, the reach, the
- * distance clamp (pads.py "hit test") */
+ * expression's margin (pads.py "hit test", "Expression") */
 static void test_pad_hit_areas(void)
 {
     table_buf b;
@@ -944,7 +944,7 @@ static void test_pad_hit_areas(void)
                             .hit = EASEMPE_PAD_HIT_BACKGROUND};
     src->pad.hit_scale = 1.3;
     src->pad.hit_max = 1.6;
-    src->pad.distance_clamp = 1.2;
+    src->pad.timbre_margin = 0.1;
     int err;
     model_table *t = model_table_copy(src, &err);
     CHECK(t != NULL && err == 0);
@@ -965,8 +965,22 @@ static void test_pad_hit_areas(void)
     CHECK_EQ(pad_hit(t, 0.25, 1.12, &lx, &ly), 0);        /* 1.55 radii, outside the background: the reach */
     CHECK_EQ(pad_hit(t, 0.25, 1.2, &lx, &ly), -1);        /* 1.75 radii: beyond it */
     CHECK_NEAR(pad_hit_distance(&t->pads[1], 0.2, -0.36), 0.9);
-    CHECK_NEAR(pad_clamp(&t->pad, 1.5), 1.2);
-    CHECK_NEAR(pad_clamp(&t->pad, 0.7), 0.7);
+    /* The expression's distance: to the shape enlarged by the margin (0.4 + 0.1), clamped to 1 */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.0, 0.0), 0.0);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.4, 0.0), 0.8);    /* the drawn edge */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.0, -0.5), 1.0);   /* edge + margin */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.7, 0.0), 1.0);    /* beyond: clamped */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.2, 0.3), sqrt(0.52));
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[1], 0.2, -0.45), 0.9);  /* rounded: the max norm */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[1], 0.4, 0.4), 0.8);
+    free(t);
+    /* Margin 0: the drawn shape (the edge's expression at the drawn edge) */
+    src->pad.timbre_margin = 0;
+    t = model_table_copy(src, &err);
+    CHECK(t != NULL && err == 0);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.4, 0.0), 1.0);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.2, 0.0), 0.5);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.24, 0.32), pad_distance(&t->pads[0], 0.24, 0.32));
     free(t);
     /* No reach unless above the scale; negative values are refused */
     src->pad.hit_max = 1.2;
@@ -976,6 +990,9 @@ static void test_pad_hit_areas(void)
     src->pad.hit_scale = -1;
     CHECK(model_table_copy(src, &err) == NULL);
     src->pad.hit_scale = 1.3;
+    src->pad.timbre_margin = -0.01;
+    CHECK(model_table_copy(src, &err) == NULL);
+    src->pad.timbre_margin = 0;
     pads[2].hit = 2;
     CHECK(model_table_copy(src, &err) == NULL);
 }

@@ -142,23 +142,27 @@ typedef struct easempe_pad {
 } easempe_pad;
 
 /* The pads' hit test and expression (ease_mpe.settings: the pad_* settings; pads.py "Expression"):
- * the distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root) clamped to
- * max(1, distance_clamp), c = d^curve. hit_scale, hit_max and distance_clamp took reserved space
- * of ABI 2's first build: 0 there means no enlargement, no nearest-field reach, the clamp 1. */
+ * the distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root, 1 on the drawn edge,
+ * unclamped); the expression's distance e with m = timbre_margin: an ellipse
+ * min(sqrt((lx/(rx+m))^2 + (ly/(ry+m))^2), 1), a (rounded) rectangle
+ * min(max(|lx|/(rx+m), |ly|/(ry+m)), 1): 1 (the edge's expression) m outside the drawn shape;
+ * c = e^curve. hit_scale, hit_max and timbre_margin took reserved space of ABI 2's first build:
+ * 0 there means no enlargement, no nearest-field reach, the edge's expression at the drawn edge. */
 typedef struct easempe_pad_settings {
     double aspect;              /* the surface's width / height, > 0 */
     double curve;               /* > 0 */
     double bend_range;          /* semitones per pad radius of a move */
     int32_t velocity_mode;      /* enum easempe_pad_velocity */
     int32_t velocity_centre, velocity_edge;  /* 1..127 */
-    int32_t timbre_centre, timbre_edge;      /* CC74 at d 0 and d >= 1, 0..127 */
+    int32_t timbre_centre, timbre_edge;      /* CC74 at e 0 and e 1, 0..127 */
     int32_t angle_cc;           /* the angle's controller (0..127), EASEMPE_NONE: off */
     int32_t bend_mode;          /* enum easempe_pad_bend */
     int32_t reserved0;
     double hit_scale;           /* the fields' active areas: h <= hit_scale (>= 0; below 1: 1) */
     double hit_max;             /* outside them and the background: the nearest field with
                                  * h <= hit_max (>= 0; off unless above max(1, hit_scale)) */
-    double distance_clamp;      /* the expression's distance clamp (>= 0; below 1: 1) */
+    double timbre_margin;       /* the expression's margin around the drawn shapes, surface
+                                 * units (>= 0) */
     double reserved1;
 } easempe_pad_settings;
 
@@ -282,7 +286,8 @@ typedef struct easempe_touch_state {
     double pitch;               /* the float note sounding */
     double x, y;                /* the position, grid-normalised */
     double x0, y0;              /* the touch-down position */
-    double distance, distance0; /* pads: the distance from the pad centre now and at the strike */
+    double distance, distance0; /* pads: the distance d from the pad centre (in its drawn radii,
+                                 * unclamped) now and at the strike */
     double angle;               /* pads: the angle around the centre, radians, 0..2 pi */
     uint64_t down_time_us;
 } easempe_touch_state;

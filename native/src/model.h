@@ -60,7 +60,8 @@ typedef struct model_touch {
     int32_t raw_pressure, raw_major, raw_minor;
     int32_t pad;                /* pads: the landing pad, else -1; u0 / r0 are its frame's lx0 / ly0 */
     double u0, r0, x0, y0, x, y, pitch;
-    double distance0, distance, angle;
+    double distance0, distance, angle;  /* pads: the distance d (unclamped), the angle */
+    double expression0;         /* pads: the expression's distance at the strike (e0) */
     uint64_t down_time_us;
 } model_touch;
 
@@ -96,7 +97,8 @@ int pad_contains(const easempe_pad *p, double lx, double ly);
 int pad_hit(const model_table *t, double x, double y, double *lx, double *ly);
 double pad_distance(const easempe_pad *p, double lx, double ly);
 double pad_hit_distance(const easempe_pad *p, double lx, double ly);
-double pad_clamp(const easempe_pad_settings *s, double d);
+/* The expression's distance e: to the shape enlarged by timbre_margin, clamped to 1 */
+double pad_expression_distance(const easempe_pad_settings *s, const easempe_pad *p, double lx, double ly);
 double pad_angle(const easempe_pad *p, double lx, double ly);
 int32_t pad_timbre(const easempe_pad_settings *s, double d);
 int32_t pad_velocity(const easempe_pad_settings *s, double d);

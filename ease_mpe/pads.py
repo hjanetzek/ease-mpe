@@ -32,24 +32,31 @@ order:
 3. else the field with the smallest h if h <= ``hit_max`` (larger than s, else off);
 4. else nothing.
 
-A field that is hit beyond its drawn edge plays with the edge's expression: the expression's
-distance is normalised to the drawn shape and clamped to ``pad_distance_clamp`` (default 1).
+A field that is hit beyond its drawn edge goes on towards the edge's expression, which it
+reaches ``pad_timbre_margin`` outside the drawn edge (the expression's distance e below).
 
 **Expression** (per touch, the landing pad's frame, also after the finger left it):
 
-- the distance d = min(sqrt((lx / rx)^2 + (ly / ry)^2), pad_distance_clamp): 0 at the centre,
-  1 on the drawn edge of an ellipse (and of a rectangle's inscribed ellipse; a rectangle's
-  corners go beyond 1), clamped (by default to 1: the edge's expression in the enlarged hit
-  area);
-- c = d ** pad_curve; CC74 = round(timbre_centre + (timbre_edge - timbre_centre) c) (beyond 1,
-  with a clamp above 1, it goes on past the edge's value, within 0..127), on the landing and
-  on every move;
+- the distance d = sqrt((lx / rx)^2 + (ly / ry)^2): 0 at the centre, 1 on the drawn edge of an
+  ellipse (and of a rectangle's inscribed ellipse), unclamped: the touch state's ``distance``
+  (for tuning);
+- the expression's distance e (``expression_distance``, model.c pad_expression_distance): the
+  normalised distance to the drawn shape enlarged by the margin m on both half axes, clamped to
+  1; an ellipse min(sqrt((lx / (rx + m))^2 + (ly / (ry + m))^2), 1), a (rounded) rectangle
+  min(max(|lx| / (rx + m), |ly| / (ry + m)), 1). So 0 at the centre and 1 (the edge's
+  expression) a fixed distance m outside every drawn field. m = ``pad_timbre_margin`` times the
+  surface's shorter side (``timbre_margin``; the same absolute size for all fields: the default
+  0.025 is about 3 mm on a 10" 1280x800 screen, about 2/3 of what a hit scale of 1.35 adds to a
+  mid-sized ring field); 0: the edge's expression at the drawn edge;
+- c = e ** pad_curve (the scaling curve: below 1 rises fast near the centre, above 1 late
+  towards the edge); CC74 = round(timbre_centre + (timbre_edge - timbre_centre) c), on the
+  landing and on every move;
 - the velocity, with pad_velocity "distance": round(velocity_centre + (velocity_edge -
   velocity_centre) c) at the landing (1..127); else the fixed (or pressure / size) velocity;
 - the angle a = atan2(-ly / ry, lx / rx) in [0, 2 pi) (0 at the right, counter-clockwise), as
   round(a / 2 pi * 127) on ``pad_angle_cc`` if set;
 - pitch bend (``pad_bend``, off by default) from the move since the touch-down, in pad radii,
-  clamped to [-1, 1], times ``pad_bend_range`` semitones: "radial" d - d0, "vertical"
+  clamped to [-1, 1], times ``pad_bend_range`` semitones: "radial" e - e0, "vertical"
   (ly0 - ly) / ry, "horizontal" (lx - lx0) / rx.
 """
 
@@ -192,6 +199,8 @@ class PadSurface:
     hit_max: float = 0.0
     """Beyond the active areas (and the background) the nearest field within h <= hit_max (off
     unless above hit_scale)."""
+    timbre_margin: float = 0.0
+    """The expression's margin m in surface units (``timbre_margin``)."""
 
     def hit(self, x: float, y: float) -> tuple[Pad, float, float] | None:
         """The pad under a normalised position and the position in its frame (the module's "hit
@@ -286,9 +295,21 @@ def angle(pad: Pad, lx: float, ly: float) -> float:
     return a
 
 
-def clamped(settings, d: float) -> float:
-    """The expression's distance: d clamped to pad_distance_clamp (model.c pad_clamp)."""
-    return min(d, max(1.0, settings.pad_distance_clamp))
+def timbre_margin(margin: float, aspect: float) -> float:
+    """pad_timbre_margin (a part of the surface's shorter side) in surface units."""
+    return margin * min(aspect, 1.0)
+
+
+def expression_distance(pad: Pad, margin: float, lx: float, ly: float) -> float:
+    """The expression's distance e: the normalised distance to the drawn shape enlarged by margin
+    (surface units) on both half axes, clamped to 1 (model.c pad_expression_distance)."""
+    u = lx / (pad.rx + margin)
+    v = ly / (pad.ry + margin)
+    if pad.shape == SHAPE_ELLIPSE:
+        e = math.sqrt(u * u + v * v)
+    else:
+        e = max(abs(u), abs(v))
+    return e if e < 1.0 else 1.0
 
 
 def _shaped(d: float, curve: float) -> float:
@@ -311,12 +332,13 @@ def angle_value(a: float) -> int:
     return max(0, min(127, round(a / (2 * math.pi) * 127)))
 
 
-def bend_semitones(settings, pad: Pad, lx0: float, ly0: float, d0: float, lx: float, ly: float, d: float) -> float:
+def bend_semitones(settings, pad: Pad, lx0: float, ly0: float, e0: float, lx: float, ly: float, e: float) -> float:
+    """The bend in semitones (e0 / e: the expression's distance at the strike and now)."""
     mode = BEND_MODES[settings.pad_bend]
     if mode == 0:
         return 0.0
     if mode == 1:
-        delta = d - d0
+        delta = e - e0
     elif mode == 2:
         delta = (ly0 - ly) / pad.ry
     else:
@@ -354,7 +376,8 @@ def drum_surface(settings, aspect: float) -> PadSurface:
             pads.append(Pad(i, note, (col + 0.5) * cw, 1.0 - (row + 0.5) * ch, rx, ry, 0.0, shape, corner, KIND_PAD,
                             drum_label(note) if note is not None else "",
                             "pad" if note is not None else "silent"))
-    return PadSurface("drums", aspect, pads, None, settings.drum_hit_scale, 0.0)
+    return PadSurface("drums", aspect, pads, None, settings.drum_hit_scale, 0.0,
+                      timbre_margin(settings.pad_timbre_margin, aspect))
 
 
 # ---- The handpan --------------------------------------------------------------------------
@@ -504,7 +527,7 @@ def handpan_surface(settings, aspect: float) -> PadSurface:
         pads.append(Pad(len(pads), slap if 0 <= slap <= 127 else None, cx, cy, pan_rx, pan_ry, 0.0, SHAPE_ELLIPSE,
                         0.0, KIND_SLAP, "slap", "slap", False, True))
     return PadSurface("handpan", aspect, pads, (cx, cy, pan_rx, pan_ry), settings.handpan_hit_scale,
-                      settings.handpan_hit_max)
+                      settings.handpan_hit_max, timbre_margin(settings.pad_timbre_margin, aspect))
 
 
 def build_surface(settings, aspect: float) -> PadSurface | None:

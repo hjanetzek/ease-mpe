@@ -4,8 +4,9 @@
 - **Handpan hit areas** (branch `handpan-hit`, after playing 0.4.0 on the Duet: edge hits got
   lost): active areas larger than the drawn fields (`--handpan-hit-scale 1.35`,
   `--drum-hit-scale 1.25`), overlaps to the nearest field in its radii, the shoulder, then the
-  nearest within `--handpan-hit-max 1.8`; the expression's distance clamped to the drawn edge
-  (`--pad-distance-clamp`); a larger pan and fields, bottom notes big on an arc beside the pan
+  nearest within `--handpan-hit-max 1.8`; the edge's expression a fixed margin outside the drawn
+  fields (`--pad-timbre-margin 0.025` of the shorter side, about 3 mm on the Duet), the curve
+  and the margin in the settings bar; a larger pan and fields, bottom notes big on an arc beside the pan
   (portrait: below / above), `--handpan-fill`, `--handpan-show-hit`; still ABI 2 (reserved
   space), state version 3. **Not yet played on the Duet.**
 - **Drums and handpan** (branch `drums-handpan`, 2026-12-21): `--mode keygrid|drums|handpan`

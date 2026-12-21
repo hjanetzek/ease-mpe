@@ -55,7 +55,7 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "drum_rows", "drum_gap", "drum_shape", "drum_base", "drum_notes", "handpan_scale", "handpan_transpose",
                 "handpan_slap", "pad_velocity", "pad_velocity_centre", "pad_velocity_edge", "pad_timbre_centre",
                 "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range", "drum_hit_scale",
-                "handpan_hit_scale", "handpan_hit_max", "pad_distance_clamp")
+                "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin")
 
 
 NO_CHANNEL = -1
@@ -120,8 +120,9 @@ def parse_args(argv=None):
                     help="handpan: the note of the shoulder (the pan outside the fields; default: silent)")
     sf.add_argument("--drum-hit-scale", type=float, default=d.drum_hit_scale,
                     help="drums: the pads' active areas in their drawn half axes (1..3; gaps go to the nearest)")
-    sf.add_argument("--pad-distance-clamp", type=float, default=d.pad_distance_clamp,
-                    help="pads: the expression's distance clamped to this (1: the drawn edge)")
+    sf.add_argument("--pad-timbre-margin", type=float, default=d.pad_timbre_margin,
+                    help="pads: the edge's CC74 and velocity this far outside the drawn fields, a part of the "
+                         "shorter window side (0..0.2; 0: at the drawn edge; 0.025: about 3 mm on a 10\" screen)")
     sf.add_argument("--pad-velocity", default=d.pad_velocity, choices=PAD_VELOCITIES,
                     help="pads: the velocity fixed (--velocity) or from the strike's distance to the centre")
     sf.add_argument("--pad-velocity-centre", type=int, default=d.pad_velocity_centre, help="pads: at the centre")

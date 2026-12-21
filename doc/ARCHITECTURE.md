@@ -113,9 +113,11 @@ rounded rect; rotated ellipses for the handpan's fields, the long axis radial) h
 larger than its drawn shape (`drum_hit_scale`, `handpan_hit_scale` times its half axes); where
 those overlap, the field nearest in its own radii wins; else the background (the handpan's
 shoulder); else the nearest field within `handpan_hit_max` radii. It plays that pad's note with the
-expression of its position in the pad's frame (pads.py "Expression"): the distance d from the
-centre, normalised to the drawn half axes and clamped to `pad_distance_clamp` (1: the edge's
-expression in the enlarged area), gives CC74 (centre 0, edge 127 by default, `pad_curve`),
+expression of its position in the pad's frame (pads.py "Expression"): the expression's distance e
+from the centre, normalised to the drawn half axes enlarged by a fixed margin
+(`pad_timbre_margin`, a part of the surface's shorter side, the same for all pads; 0: the drawn
+shape) and clamped to 1, gives CC74 (centre 0, edge 127 by default, the curve `pad_curve`:
+e ** curve),
 optionally the velocity (centre loud), the angle an extra CC; the move after the strike updates
 CC74 (and the angle CC) on the note's channel; a pitch bend only if `pad_bend` is set (from the
 move since the touch-down: radial, vertical, horizontal). The outputs carry the extra CC as a

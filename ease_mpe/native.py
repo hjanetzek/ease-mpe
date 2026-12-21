@@ -66,7 +66,7 @@ class PadSettings(ctypes.Structure):
     _fields_ = [("aspect", ctypes.c_double), ("curve", ctypes.c_double), ("bend_range", ctypes.c_double)] + \
         [(name, ctypes.c_int32) for name in ("velocity_mode", "velocity_centre", "velocity_edge", "timbre_centre",
                                              "timbre_edge", "angle_cc", "bend_mode", "reserved0")] + \
-        [(name, ctypes.c_double) for name in ("hit_scale", "hit_max", "distance_clamp", "reserved1")]
+        [(name, ctypes.c_double) for name in ("hit_scale", "hit_max", "timbre_margin", "reserved1")]
 
 
 class Table(ctypes.Structure):
@@ -340,7 +340,7 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
         ps.angle_cc = NONE if settings.pad_angle_cc is None else settings.pad_angle_cc
         ps.bend_mode = BEND_MODES[settings.pad_bend]
         ps.hit_scale, ps.hit_max = pads.hit_scale, pads.hit_max
-        ps.distance_clamp = settings.pad_distance_clamp
+        ps.timbre_margin = pads.timbre_margin
     return t, (cells, notes, pad_array)
 
 

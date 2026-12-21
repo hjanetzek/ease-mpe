@@ -2,12 +2,13 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
-// drums, handpan; per surface its own settings, the handpan's hit areas); the keygrid's scale,
-// tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode, out-of-scale
-// cells shown or hidden, snap. The controls wrap into more rows on narrow windows; every one is at least
-// theme.touchTarget high. The gear (or key S) folds it to a thin strip (tap it to open); a window
-// too small for the bar and the grid lays it over the grid (Main.qml). A host
-// can leave the bar out and set the same settings through engine.set / engine.apply.
+// drums, handpan; per surface its own settings, the handpan's hit areas, the pads' curve and
+// timbre margin); the keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the
+// octave, the MIDI mode, out-of-scale cells shown or hidden, snap. The controls wrap into more
+// rows on narrow windows; every one is at least theme.touchTarget high. The gear (or key S) folds
+// it to a thin strip (tap it to open); a window too small for the bar and the grid lays it over
+// the grid (Main.qml). A host can leave the bar out and set the same settings through
+// engine.set / engine.apply.
 
 import QtQuick
 import QtQuick.Controls
@@ -175,6 +176,29 @@ Rectangle {
                 currentIndex: model.indexOf(bar.s.pad_bend)
                 onActivated: (i) => bar.engine.set("pad_bend", model[i])
                 width: 124
+            }
+        }
+        // Both pad surfaces: CC74's (and the velocity's) curve from the centre to the edge, and the
+        // margin outside the drawn fields where the edge's value is reached (of the shorter side)
+        Group {
+            visible: !bar.keygrid
+            Label { text: "Curve" }
+            Box {
+                readonly property var values: [0.5, 0.75, 1.0, 1.5, 2.0]
+                model: values.map((v) => v.toFixed(2))
+                currentIndex: values.indexOf(bar.s.pad_curve)
+                displayText: Number(bar.s.pad_curve).toFixed(2)
+                onActivated: (i) => bar.engine.set("pad_curve", values[i])
+                width: 96
+            }
+            Label { text: "Margin" }
+            Box {
+                readonly property var values: [0.0, 0.0125, 0.025, 0.05, 0.075, 0.1]
+                model: values.map((v) => "+" + (v * 100).toFixed(1) + "%")
+                currentIndex: values.indexOf(bar.s.pad_timbre_margin)
+                displayText: "+" + (bar.s.pad_timbre_margin * 100).toFixed(1) + "%"
+                onActivated: (i) => bar.engine.set("pad_timbre_margin", values[i])
+                width: 106
             }
         }
         Group {

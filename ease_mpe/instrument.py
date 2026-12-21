@@ -105,9 +105,13 @@ class ActiveTouch:
     """A pad surface: the landing pad's index (cell is (pad, 0)); u0 / r0 are then the
     touch-down position in the pad's frame (lx0, ly0)."""
     distance0: float = 0.0
+    """Pads: the distance from the pad centre in its drawn radii (pads.py d), at the strike and
+    now."""
     distance: float = 0.0
     angle: float = 0.0
     extra: int | None = None
+    expression0: float = 0.0
+    """Pads: the expression's distance at the strike (pads.py e0)."""
 
 
 class Instrument:
@@ -397,13 +401,14 @@ class Instrument:
             return
         s = self.settings
         pad, lx, ly = hit
-        d = pd.clamped(s, pd.distance(pad, lx, ly))
+        d = pd.distance(pad, lx, ly)
+        e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
         a = pd.angle(pad, lx, ly)
-        timbre = pd.timbre(s, d)
+        timbre = pd.timbre(s, e)
         extra = pd.angle_value(a) if s.pad_angle_cc is not None else None
         note = pad.note
         bend = bend_value(0.0, self.midi.bend_range)
-        velocity = pd.distance_velocity(s, d) if s.pad_velocity == PAD_VELOCITY_DISTANCE else self._velocity(event)
+        velocity = pd.distance_velocity(s, e) if s.pad_velocity == PAD_VELOCITY_DISTANCE else self._velocity(event)
         if self.velocity_curve is not None:
             velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
         channel, stolen = self.midi.note_on(event.id, note, velocity, bend, timbre, 0, extra)
@@ -411,18 +416,20 @@ class Instrument:
             self.touches[stolen].stolen = True
         self.touches[event.id] = ActiveTouch(event.id, Cell(pad.index, 0, float(note), pad.role), channel, note, lx,
                                              ly, event.x, event.y, event.x, event.y, float(note), bend, timbre, 0,
-                                             velocity, pad=pad.index, distance0=d, distance=d, angle=a, extra=extra)
+                                             velocity, pad=pad.index, distance0=d, distance=d, angle=a, extra=extra,
+                                             expression0=e)
         self._changed("touches")
 
     def _pad_move(self, t: ActiveTouch, event: TouchEvent) -> None:
         s = self.settings
         pad = self.pads.pads[t.pad]
         lx, ly = self.pads.local(pad, event.x, event.y)
-        d = pd.clamped(s, pd.distance(pad, lx, ly))
+        d = pd.distance(pad, lx, ly)
+        e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
         t.distance = d
         t.angle = pd.angle(pad, lx, ly)
-        t.timbre = pd.timbre(s, d)
-        semitones = pd.bend_semitones(s, pad, t.u0, t.r0, t.distance0, lx, ly, d)
+        t.timbre = pd.timbre(s, e)
+        semitones = pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e)
         t.pitch = t.note + semitones
         t.bend = bend_value(semitones, self.midi.bend_range)
         t.extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
@@ -541,7 +548,8 @@ class Instrument:
                 "timbre": t.timbre, "pressure": t.pressure, "velocity": t.velocity,
                 "x": round(t.x, 4), "y": round(t.y, 4), "x0": round(t.x0, 4),
                 "y0": round(t.y0, 4), "stolen": t.stolen, "pad": t.pad, "distance": round(t.distance, 4),
-                "distance0": round(t.distance0, 4), "angle": round(t.angle, 4)}
+                "distance0": round(t.distance0, 4), "angle": round(t.angle, 4),
+                "expression": round(self._expression(t.pad, t.x, t.y), 4)}
 
     def touches_info(self) -> list[dict]:
         with self.lock:
@@ -559,7 +567,15 @@ class Instrument:
                 "x": round(t["x"], 4), "y": round(t["y"], 4), "x0": round(t["x0"], 4),
                 "y0": round(t["y0"], 4), "stolen": bool(t["stolen"]), "pad": t["pad"],
                 "distance": round(t["distance"], 4), "distance0": round(t["distance0"], 4),
-                "angle": round(t["angle"], 4)}
+                "angle": round(t["angle"], 4), "expression": round(self._expression(t["pad"], t["x"], t["y"]), 4)}
+
+    def _expression(self, index: int, x: float, y: float) -> float:
+        """The expression's distance (pads.py e) of a touch on pad index at (x, y) (0 off the pads)."""
+        if self.pads is None or not 0 <= index < len(self.pads.pads):
+            return 0.0
+        pad = self.pads.pads[index]
+        lx, ly = self.pads.local(pad, x, y)
+        return pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
 
     def zone(self) -> dict:
         """The MIDI channels in use (0-based): mode "mpe" with master and members, or "channel"
