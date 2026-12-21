@@ -164,6 +164,17 @@ class SurfaceTest(unittest.TestCase):
         QTest.qWait(60)
         self.assertEqual(len(self.bridge.pads[0]["hitOutline"]), 72)
         self.assertNotEqual(self.bridge.pan["rx"], self.bridge.pan["ry"])
+        # Hiding them again: empty outlines, without a QML error (an empty path)
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.assertTrue(self.bridge.set("handpan_show_hit", False))
+            QTest.qWait(60)
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual(self.bridge.pads[0]["hitOutline"], [])
+        self.assertEqual([m for m in messages if "Error" in m], [])
 
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")

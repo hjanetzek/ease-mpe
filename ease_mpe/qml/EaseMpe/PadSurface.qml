@@ -101,6 +101,9 @@ Item {
                     path: {
                         var points = []
                         var outline = area.modelData.hitOutline
+                        // No outline (the areas hidden): an empty path
+                        if (!outline || outline.length === 0)
+                            return points
                         for (var i = 0; i <= outline.length; i++) {
                             var p = outline[i % outline.length]
                             points.push(Qt.point(p.x * surface.unit, p.y * surface.unit))
