@@ -1,0 +1,55 @@
+#!/bin/sh
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+# Keep ease-mpe running in the niri session: whenever niri runs and ease-mpe doesn't, start it
+# through niri (so it gets the kiosk session's environment, realtime limits and input access) and
+# make its window fullscreen (zynthian's niri setup opens it as a half-width tile).
+# Arguments: ease-mpe's options (default: the native engine on the touchscreen, JACK out).
+#   ease-mpe-keeper [ease-mpe options]       (run by the user service ease-mpe.service)
+
+RUN=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+LOG=${EASE_MPE_LOG:-/tmp/ease-mpe.log}
+[ $# -eq 0 ] && set -- --native-device auto --jack --rotation 90 --fullscreen
+
+running() { pgrep -u "$(id -u)" -f "bin/ease-mpe( |$)" >/dev/null; }
+
+fullscreen() {
+	# The window id and size of ease-mpe, and the output's logical size; fullscreen if smaller
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		sleep 1
+		info=$(niri msg --json windows 2>/dev/null | python3 -c '
+import json, sys
+for w in json.load(sys.stdin):
+    if w.get("app_id") == "ease-mpe":
+        size = (w.get("layout") or {}).get("window_size") or [0, 0]
+        print(w["id"], size[0], size[1]); break
+') || continue
+		[ -n "$info" ] || continue
+		set -- $info
+		out=$(niri msg --json outputs 2>/dev/null | python3 -c '
+import json, sys
+for o in json.load(sys.stdin).values():
+    l = o.get("logical") or {}
+    print(l.get("width", 0), l.get("height", 0)); break
+')
+		set -- "$@" $out
+		if [ "$2" -lt "$4" ] || [ "$3" -lt "$5" ]; then
+			niri msg action fullscreen-window --id "$1" >/dev/null 2>&1
+		fi
+		return
+	done
+}
+
+while true; do
+	sock=$(ls "$RUN"/niri.wayland-*.sock 2>/dev/null | head -n 1)
+	if [ -n "$sock" ] && ! running; then
+		export NIRI_SOCKET="$sock"
+		# Give a freshly started session (zynthian, JACK) a moment
+		sleep 5
+		running || {
+			echo "$(date '+%F %T') starting ease-mpe $*" >> "$LOG"
+			niri msg action spawn -- sh -c "exec ease-mpe $* >> $LOG 2>&1" && fullscreen
+		}
+	fi
+	sleep 3
+done

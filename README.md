@@ -223,6 +223,19 @@ With `--native-device` the window must cover the screen: if the compositor didn'
 fullscreen, the app asks niri (its IPC), else maps the touches through the window or falls back
 to Qt's touch input, with a note in the status line (doc/NATIVE.md "Fullscreen").
 
+To keep it running across session restarts (e.g. zynthian's niri kiosk on the Duet), there is a
+user service in `tools/session/`. `ease-mpe-keeper` checks every 3 s: if niri runs and ease-mpe
+doesn't, it starts it through niri's spawn (the session's limits and input access) and makes the
+window fullscreen when niri opened it smaller:
+
+    install -Dm755 tools/session/ease-mpe-keeper ~/.local/bin/ease-mpe-keeper
+    install -Dm644 tools/session/ease-mpe.service ~/.config/systemd/user/ease-mpe.service
+    systemctl --user daemon-reload && systemctl --user enable --now ease-mpe
+
+Its default options are `--native-device auto --jack --rotation 90 --fullscreen` (the Duet); other
+options go after `ExecStart=…/ease-mpe-keeper` in the unit. The log is `/tmp/ease-mpe.log`
+(`EASE_MPE_LOG`). `systemctl --user stop ease-mpe` stops the keeper, not a running ease-mpe.
+
 `ease-mpe-touch-probe` (or `python3 -m ease_mpe.touch_probe`) measures what a touchscreen reports
 through evdev (rate, pressure, contact size, jitter); see its `--help`.
 

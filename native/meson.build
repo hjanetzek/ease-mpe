@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 project('easempe', 'c',
-  version: '0.3.0',
+  version: '0.4.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.60',
   default_options: ['c_std=gnu11', 'warning_level=3', 'buildtype=debugoptimized'])
