@@ -295,13 +295,19 @@ class RunTest(unittest.TestCase):
             with self.subTest(gui=gui):
                 dump = os.path.join(self.runtime, "ease-mpe-state.json")
                 argv = [sys.executable, "-m", "ease_mpe", "--no-alsa", "--control", "auto", "--no-save",
-                        "--quit-after", "20"]
+                        "--quit-after", "90"]
                 if not gui:
                     argv.insert(3, "--no-gui")
                 proc = subprocess.Popen(argv, cwd=ROOT, env=self.env, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
                 try:
-                    self.assertTrue(wait_for(lambda: os.path.exists(self.socket), 20), "no socket")
+                    # Slow build chroots: a GUI start may take long; say why if it ends early
+                    up = wait_for(lambda: os.path.exists(self.socket) or proc.poll() is not None, 60)
+                    if not os.path.exists(self.socket):
+                        if proc.poll() is None:
+                            proc.kill()
+                        out, err = proc.communicate(timeout=10)
+                        self.fail(f"no socket (waited: {up}, exit {proc.returncode}):\n{out}\n{err}")
                     os.kill(proc.pid, signal.SIGUSR1)
                     self.assertTrue(wait_for(lambda: os.path.exists(dump)), "no dump")
                     self.assertIsNone(proc.poll())
