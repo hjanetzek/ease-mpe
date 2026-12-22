@@ -83,6 +83,12 @@ Still ABI 2, in reserved space and new functions (2026-12-21; the sizes unchange
 `easempe_read_samples` (`easempe_sample`), `easempe_samples_dropped`. `easempe_sizeof` knows
 "mapping", "expression", "touch_input" and "sample".
 
+Still ABI 2, in reserved space (2026-12-22; the sizes unchanged): the hands' microtonal fields.
+`easempe_pad.detune` (the pad's former `reserved`): the field's pitch above `note` in
+1/`EASEMPE_PAD_DETUNE_UNIT` (10000) semitone, at most one semitone either way (else the table is
+refused). The note starts with that bend (`pitch = note + detune / 10000`, the bend value of
+it), and a pad bend adds to it; 0 (a table of the earlier builds) is the plain note.
+
 ### Loading from Python
 
 `ease_mpe/native.py` loads the library through ctypes, in this order:
@@ -226,12 +232,13 @@ evdev timestamp.
 Not in C: `Instrument.velocity_curve` (a Python hook; the native engine doesn't call it), the
 role colours and the lit cells (Python computes those from the touches it polls).
 
-### Pads (drums, the handpan)
+### Pads (drums, the handpan, the hands)
 
 With `surface` `EASEMPE_SURFACE_PADS` the touches play the `pads` instead of the cells (the
 keygrid's fields are still filled and checked). Python lays the pads out (`ease_mpe/pads.py`:
 the drum grid, the handpan's ding, ring and bottom fields, the shoulder as a background pad
-covering the pan; the hit scale and reach per surface) in surface units, x `0..aspect`, y
+covering the pan, the hands' fingertip fields with their detune; the hit scale and reach per
+surface) in surface units, x `0..aspect`, y
 `0..1`; C does the rest with the same formulas:
 
 - the hit test: the touch at grid `(x, y)` is at `(x * aspect, y)`; per pad its frame

@@ -176,6 +176,54 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(self.bridge.pads[0]["hitOutline"], [])
         self.assertEqual([m for m in messages if "Error" in m], [])
 
+    def test_hands(self):
+        """Switching to the hands: the clusters drawn without a QML error, a touch plays its
+        field's note, the settings bar's hands entries; too small fields warn in the status."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.window.setWidth(1280)
+            self.window.setHeight(800)
+            self.assertTrue(self.bridge.set("surface", "hands"))
+            QTest.qWait(150)
+            pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+            self.assertTrue(pads.isVisible())
+            self.assertAlmostEqual(self.instrument.aspect, pads.width() / pads.height(), places=3)
+            self.assertEqual(len(self.bridge.pads), 30)
+            self.assertEqual(len(self.bridge.padGroups), 6)
+            self.assertEqual(self.bridge.padGroups[1]["hand"], "right")
+            self.assertEqual(self.bridge.target_note(), "")
+            for name in ("handsAssignBox", "handsRowsBox", "handsRowOffsetBox", "handsSizeBox"):
+                box = self.window.findChild(QtQuick.QQuickItem, name)
+                self.assertIsNotNone(box, name)
+                self.assertTrue(box.isVisible(), name)
+            device = QTest.createTouchDevice()
+            QTest.touchEvent(self.window, device).press(0, self.pad_point(7)).commit()  # the right middle finger
+            QTest.qWait(40)
+            self.assertEqual(self.notes_on(), [(1, 60)])
+            self.assertEqual(self.bridge.padLit(7), "held")
+            QTest.touchEvent(self.window, device).release(0, self.pad_point(7)).commit()
+            QTest.qWait(20)
+            self.sent.clear()
+            self.assertTrue(self.bridge.apply({"hands_assign": "mirror", "hands_show_degrees": True,
+                                               "handpan_show_hit": True, "scale": "17-TET"}))
+            QTest.qWait(80)
+            self.assertEqual(len(self.bridge.pads[0]["hitOutline"]), 72)
+            QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(6))
+            QTest.qWait(20)
+            QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(6))
+            self.assertEqual(self.notes_on(), [(1, 61)])  # 17-TET step 1 above C4: C#4-29 cents
+            # A small window with four rows: the fields get too small, the status line says so
+            self.assertTrue(self.bridge.set("hands_rows", 4))
+            self.window.setWidth(480)
+            self.window.setHeight(320)
+            QTest.qWait(80)
+            self.assertIn("Hands: fields", self.bridge.statusText)
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
     def test_pad_curve_and_margin(self):
         """The settings bar's pad curve and timbre margin: shown on the pads without a QML error."""
         from PySide6.QtCore import qInstallMessageHandler

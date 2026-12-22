@@ -100,7 +100,8 @@ class Controller:
             fx, fy = _number(request, "fx", 0.5), _number(request, "fy", 0.5)
             pads = self.instrument.pads
             if pads is not None:
-                # Drums: the pad in column C, row R; the handpan: field C (0 the ding), R 0
+                # Drums: the pad in column C, row R; the handpan: field C (0 the ding), R 0; the
+                # hands: field C (row * 10 + hand * 5 + finger: left 0, right 1; thumb 0 .. little 4)
                 s = self.instrument.settings
                 index = row * s.drum_columns + col if s.surface == "drums" and col < s.drum_columns else \
                     col if row == 0 else -1

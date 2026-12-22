@@ -78,8 +78,8 @@ line from its touch-down point, a bar for the bend and the bend and CC74 values.
 
 ### Drums and handpan
 
-`--mode` (or "Play" in the settings bar) chooses what is played: `keygrid` (above), `drums` or
-`handpan`. On both pad surfaces **the distance from the pad centre** is the expression: 0 at
+`--mode` (or "Play" in the settings bar) chooses what is played: `keygrid` (above), `drums`,
+`handpan` or `hands` (below). On the pad surfaces **the distance from the pad centre** is the expression: 0 at
 the centre, 1 at the edge (normalised to an ellipse on oblong pads). It sends CC74 (centre 0,
 edge 127; `--pad-timbre-centre/-edge` swap or narrow it, `--pad-curve` bends it: distance **
 curve), on the strike and as the finger moves on (per note in MPE mode). Options:
@@ -136,8 +136,44 @@ stays with the pad the finger landed on while it slides on, also into a neighbou
   for tuning them (the outline of each field's area reached from its centre).
 
 The scripted touches take `cell=C,R` as the drum pad in column C, row R (0, 0 at the bottom
-left), and on the handpan `cell=I,0` as field I (0 the ding, then the ring from the lowest),
-fx/fy inside the pad's box.
+left), on the handpan `cell=I,0` as field I (0 the ding, then the ring from the lowest), and on
+the hands `cell=I,0` as field I = row × 10 + hand × 5 + finger (hand 0 left, 1 right; finger 0
+the thumb .. 4 the little finger), fx/fy inside the pad's box.
+
+### Hands
+
+`--mode hands` ("Play: hands") lays out an ergonomic keyboard shaped like two hands: per row a
+cluster of five elliptical fields for each hand, where the fingertips of a relaxed hand rest:
+index, middle and ring finger on an arc with the middle finger highest, the little finger lower
+and a little further out, the thumb lower and further in (towards the other hand). The left
+cluster is the mirror image of the right; each field leans along its finger (away from the
+palm), and a faint band joins each hand's fields so the two hands read as hands. The fields
+play **in-key notes** of the keygrid's `--scale`, `--tonic` and `--octave` (also microtonal:
+17-TET, 19-TET, Bohlen-Pierce; such a field starts its note with the bend to its pitch), named
+on the field, the tonic in the keygrid's blue; `--hands-show-degrees` ("Degrees") adds the scale
+degree. Rows of hand pairs are stacked from the bottom. Everything the pads have works here: the
+enlarged hit areas (`--hands-hit-scale 1.35`, "Hit", "Areas"), the distance → CC74 with
+`--pad-timbre-margin` and `--pad-curve`, Z (`--map`), the velocity, the bends, the expression
+rings. The options, all in the saved settings (and the first ones in the settings bar):
+
+- `--hands-assign` ("Notes"): `consecutive` (default; ascending left to right: the left hand
+  from the little finger to the thumb degrees 1–5, the right from the thumb to the little finger
+  6–10, a row is 10 consecutive degrees), `mirror` (two piano five-finger positions: left little
+  .. thumb 1–5, right thumb .. little 1–5, the left an octave below the right),
+  `mirror-symmetric` (each hand from the thumb outwards 1–5, the same fingering plays the same
+  degrees; the left an octave lower). `--octave` is the lowest row's degree 1 (the left hand's).
+- `--hands-rows 3` ("Rows", 1..4) and `--hands-row-offset octave` ("+"): from row to row an
+  `octave` (the scale's period: 7 degrees in major, 5 in a pentatonic, 17 in 17-TET), a `fifth`
+  or a `fourth` (the degrees nearest 7 or 5 semitones: 4 / 3 in major, 3 / 2 in a pentatonic, 10
+  / 7 in 17-TET), or a number of scale degrees (1..24).
+- The geometry (manual until a calibration comes): `--hands-size 0.15` ("Size": the distance of
+  neighbouring fingertips, a part of the window's shorter side; 0.15 is about 18 mm on a 10"
+  1280×800 screen), shrunk until all rows fit; `--hands-spread 1.6` ("Spread": the thumbs'
+  distance in fingertip distances), `--hands-arc 1` (the fingertips' curvature: 0 a line, up to
+  2), `--hands-thumb 1` (the thumb's offset, lower and further in: 0.5..2).
+
+On a 1280×800 window the default (three rows) has fields about 75 px across; when the fields
+get smaller than 44 px (many rows in a small window) the status line says so.
 
 The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,

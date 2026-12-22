@@ -40,13 +40,15 @@ from PySide6.QtGui import QGuiApplication
 
 from .scaler import NOTE_NAMES, SCALES
 from .pads import HANDPAN_SCALES
-from .settings import (DRUM_SHAPES, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, SettingsError,
-                       Y_MODES)
+from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, HANDS_ROW_OFFSETS, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS,
+                       PAD_VELOCITIES, SURFACES, SettingsError, Y_MODES)
 from .touch import DOWN, MOVE, UP, TouchEvent, TouchSource
 
 LOG_LINES = 400
 # The display refresh of lit cells and touch markers (the MIDI goes out at once)
 TICK_MS = 16
+# The least field size across in px (the hands warn below it; EaseTheme.touchTarget)
+TOUCH_TARGET = 44
 
 
 def _ranges(channels: list[int]) -> list[str]:
@@ -88,6 +90,7 @@ class EaseBridge(QObject):
         self._lit: list[str] = []
         self._pads: list[dict] = []
         self._pan: dict = {}
+        self._pad_groups: list[dict] = []
         self._pad_lit: list[str] = []
         self._touches: list[dict] = []
         self._log: deque[str] = deque(maxlen=LOG_LINES)
@@ -143,11 +146,13 @@ class EaseBridge(QObject):
                         "note": c.note} for c in self.instrument.grid.cells]
         pads = self.instrument.pads
         self._pads = [p.info() for p in pads.pads] if pads is not None else []
-        show_hit = pads is not None and pads.kind == "handpan" and self.instrument.settings.handpan_show_hit
+        show_hit = pads is not None and pads.kind in ("handpan", "hands") and self.instrument.settings.handpan_show_hit
         for info in self._pads:
             info["hitOutline"] = [{"x": x, "y": y} for x, y in pads.hit_outline(info["index"])] if show_hit else []
         self._pan = {"cx": pads.pan[0], "cy": pads.pan[1], "rx": pads.pan[2], "ry": pads.pan[3]} \
             if pads is not None and pads.pan else {}
+        self._pad_groups = [dict(g, points=[{"x": x, "y": y} for x, y in g["points"]])
+                            for g in (pads.groups if pads is not None else [])]
         self._layout_revision += 1
 
     def _update_lit(self) -> None:
@@ -170,6 +175,7 @@ class EaseBridge(QObject):
         if "cells" in dirty:
             self._rebuild_cells()
             self.layoutChanged.emit()
+            self.statusChanged.emit()  # the touch target note
         if "settings" in dirty:
             self.settingsChanged.emit()
             self.statusChanged.emit()
@@ -226,7 +232,7 @@ class EaseBridge(QObject):
 
     @Property(str, notify=layoutChanged)
     def surface(self):
-        """"keygrid", "drums" or "handpan"."""
+        """"keygrid", "drums", "handpan" or "hands"."""
         return self.instrument.settings.surface
 
     @Property("QVariantList", notify=layoutChanged)
@@ -236,6 +242,23 @@ class EaseBridge(QObject):
         the field's active area, points {x, y}) in surface units: pixels = units * the surface's
         height."""
         return self._pads
+
+    @Property("QVariantList", notify=layoutChanged)
+    def padGroups(self):
+        """The hands' clusters (pads.PadSurface.groups: row, hand, fields, points {x, y}, margin,
+        band; surface units), empty for the other surfaces."""
+        return self._pad_groups
+
+    def target_note(self) -> str:
+        """A warning when the pads' smallest field is below a touch target (44 px across) at the
+        surface's size in pixels, else ""."""
+        pads = self.instrument.pads
+        if pads is None or self._geometry is None or pads.kind != "hands":
+            return ""
+        px = pads.smallest_field() * self._geometry[3]
+        if px >= TOUCH_TARGET:
+            return ""
+        return f"Hands: fields {px:.0f} px across (< {TOUCH_TARGET}): fewer rows, a smaller spread or a larger window"
 
     @Property("QVariantMap", notify=layoutChanged)
     def pan(self):
@@ -337,6 +360,7 @@ class EaseBridge(QObject):
         if width > 0 and height > 0:
             self.instrument.set_aspect(width / height)
         self._push_transform()
+        self.statusChanged.emit()  # the touch target note
 
     def _push_transform(self) -> None:
         engine = self.instrument.native
@@ -385,6 +409,15 @@ class EaseBridge(QObject):
     @Property("QStringList", constant=True)
     def handpanScales(self):
         return list(HANDPAN_SCALES)
+
+    @Property("QStringList", constant=True)
+    def handsAssigns(self):
+        return list(HANDS_ASSIGNS)
+
+    @Property("QStringList", constant=True)
+    def handsRowOffsets(self):
+        """The row spacings offered in the settings bar: the named ones, then 1..14 degrees."""
+        return list(HANDS_ROW_OFFSETS) + [str(n) for n in range(1, 15)]
 
     @Property("QStringList", constant=True)
     def drumShapes(self):
@@ -448,6 +481,9 @@ class EaseBridge(QObject):
         parts = [self._midi_status, self.zoneText]
         if self._fit_note:
             parts.append(self._fit_note)
+        target = self.target_note()
+        if target:
+            parts.append(target)
         if self._message:
             parts.append(self._message)
         return "   |   ".join(parts)

@@ -49,6 +49,8 @@ QtObject {
     property color panTonic: "#3c5f9e"
     property color panField: "#43464f"
     property color ripple: "#f2c14e"
+    // The hands: the faint patch under each hand's fields
+    property color handGroup: "#1f2229"
     // The bars around the grid (settings, status)
     property color bar: "#1b1c20"
 

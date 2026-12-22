@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Hannes Janetzek
 // Licensed under GPLv3 or later - see COPYING
 
-// The pad surfaces (drums, handpan): engine.pads drawn in surface units (pixels = units *
-// height; ease_mpe/pads.py), the handpan's dark pan (engine.pan), the touches as rings with a
+// The pad surfaces (drums, handpan, hands): engine.pads drawn in surface units (pixels = units *
+// height; ease_mpe/pads.py), the handpan's dark pan (engine.pan), the hands' clusters
+// (engine.padGroups: a faint band through each hand's fields), the touches as rings with a
 // strike ripple, and one MultiPointTouchArea over everything (as KeyGrid).
 //
 // Properties: engine (the bridge: pads, pan, padLit(index), revision, touches,
@@ -34,6 +35,8 @@ Item {
     readonly property int activeTouches: touchArea.down
     readonly property real unit: height
     readonly property bool handpan: engine.pan.rx !== undefined
+    readonly property bool hands: engine.surface === "hands"
+    readonly property var groups: engine.padGroups !== undefined ? engine.padGroups : []
     property bool showRings: true
     property bool showRingLabels: true
     property int markerSlots: Math.max(10, maximumTouchPoints)
@@ -52,6 +55,7 @@ Item {
         if (lit === "sounding") return theme.sounding
         if (pad.role === "silent") return theme.outside
         if (handpan) return pad.role === "tonic" ? theme.panTonic : theme.panField
+        if (hands) return pad.role === "tonic" ? theme.tonic : theme.inScale
         return theme.pad
     }
 
@@ -90,6 +94,54 @@ Item {
         }
         border.width: Math.max(3, width * 0.012)
         border.color: slapLit ? surface.theme.held : surface.theme.panRim
+    }
+
+    // The hands: each hand's fields on one faint patch (the fields enlarged and a band through
+    // them, thumb to little, in one colour: they merge), so the two hands read as hands
+    Repeater {
+        model: surface.groups
+        delegate: Item {
+            id: group
+            required property var modelData
+            anchors.fill: parent
+            Shape {
+                anchors.fill: parent
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeWidth: group.modelData.band * surface.unit
+                    strokeColor: surface.theme.handGroup
+                    fillColor: "transparent"
+                    capStyle: ShapePath.RoundCap
+                    joinStyle: ShapePath.RoundJoin
+                    PathPolyline {
+                        path: group.modelData.points.map((p) => Qt.point(p.x * surface.unit, p.y * surface.unit))
+                    }
+                }
+            }
+            Repeater {
+                model: group.modelData.fields
+                delegate: Shape {
+                    id: patch
+                    required property int modelData
+                    readonly property var pad: surface.engine.pads[modelData]
+                    readonly property real m: group.modelData.margin
+                    x: pad.cx * surface.unit
+                    y: pad.cy * surface.unit
+                    rotation: pad.angle * 180 / Math.PI
+                    transformOrigin: Item.TopLeft
+                    preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        strokeColor: "transparent"
+                        fillColor: surface.theme.handGroup
+                        PathAngleArc {
+                            radiusX: (patch.pad.rx + patch.m) * surface.unit
+                            radiusY: (patch.pad.ry + patch.m) * surface.unit
+                            startAngle: 0; sweepAngle: 360
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // The fields' active areas (handpan_show_hit): faint dashed outlines, larger than the drawn
@@ -181,18 +233,22 @@ Item {
                 rotation: -padItem.rotation
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: surface.handpan ? padItem.modelData.name : padItem.modelData.label
+                    text: surface.handpan || surface.hands ? padItem.modelData.name : padItem.modelData.label
                     color: padItem.lit !== "" ? surface.theme.textOnLit : surface.theme.text
                     font.family: surface.theme.fontFamily
                     font.bold: padItem.modelData.role === "tonic"
                     font.pixelSize: Math.max(surface.theme.cellLabelMin,
-                                             Math.min(padItem.width, padItem.height) * (surface.handpan ? 0.26 : 0.14))
+                                             Math.min(padItem.width, padItem.height)
+                                             * (surface.handpan || surface.hands ? 0.26 : 0.14))
                 }
                 Text {
                     visible: !surface.handpan && padItem.modelData.note !== null
+                             && (!surface.hands || surface.ringSettings.hands_show_degrees === true)
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: padItem.modelData.name
-                    color: padItem.lit !== "" ? surface.theme.textOnLit : surface.theme.textDim
+                    text: surface.hands ? String(padItem.modelData.degree + 1) : padItem.modelData.name
+                    color: padItem.lit !== "" ? surface.theme.textOnLit
+                                              : surface.hands ? surface.theme.text : surface.theme.textDim
+                    opacity: surface.hands ? 0.75 : 1
                     font.family: surface.theme.fontFamily
                     font.pixelSize: Math.max(surface.theme.cellLabelMin, Math.min(padItem.width, padItem.height) * 0.1)
                 }

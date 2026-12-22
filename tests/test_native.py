@@ -73,6 +73,11 @@ MAPPING_VARIANTS = [
       "mode": "channel", "channel": 9, "pad_angle_cc": 75}, 1.0),
     ({"surface": "drums", "drum_shape": "round", "z_source": "pressure", "z_continuous": False,
       "z_target": "cc", "z_cc": 1}, 0.7),
+    # The hands: the user's Duet mapping (area to Z), microtonal with Z to CC74
+    ({"surface": "hands", "z_source": "area", "z_in_min": 50, "z_in_max": 90, "z_curve": 1.4, "z_smooth": 80,
+      "pad_velocity": "distance"}, 1280 / 648),
+    ({"surface": "hands", "scale": "17-TET", "z_source": "size", "z_target": "timbre", "pad_bend": "radial",
+      "velocity_source": "area", "velocity_in_max": 900}, 1.6),
 ]
 
 # The pad surfaces (each on top of the defaults), with the surface's aspect
@@ -108,6 +113,20 @@ PAD_VARIANTS = [
       "pad_velocity": "distance", "pad_curve": 3}, 0.62),
     ({"surface": "drums", "drum_shape": "round", "drum_gap": 0.3, "drum_hit_scale": 2, "pad_timbre_margin": 0.15,
       "pad_curve": 0.6, "pad_timbre_edge": 60, "pad_bend": "radial"}, 1.2),
+    # The hands: the assignments, row offsets, microtonal (detuned fields) with bends, the
+    # geometry's options, the hit areas, portrait
+    ({"surface": "hands"}, 1280 / 648),
+    ({"surface": "hands", "hands_assign": "mirror", "hands_rows": 2, "hands_row_offset": "fifth",
+      "pad_velocity": "distance", "pad_curve": 1.4}, 1.6),
+    ({"surface": "hands", "scale": "17-TET", "hands_rows": 4, "pad_bend": "horizontal", "pad_bend_range": 2,
+      "pad_angle_cc": 71}, 1280 / 648),
+    ({"surface": "hands", "scale": "minor pentatonic", "tonic": "A", "hands_assign": "mirror-symmetric",
+      "hands_row_offset": 3, "hands_hit_scale": 1, "pad_bend": "radial", "mode": "channel", "channel": 4}, 1.33),
+    ({"surface": "hands", "scale": "Bohlen-Pierce", "hands_spread": 4, "hands_arc": 0, "hands_thumb": 2,
+      "hands_hit_scale": 2, "pad_timbre_margin": 0.1, "pad_bend": "vertical", "bend_range": 24}, 0.62),
+    ({"surface": "hands", "scale": "19-TET", "octave": 8, "hands_size": 0.25, "hands_rows": 1,
+      "hands_calibration": (0.3, 0.05, 0.0, 0.0, -0.25, 0.18), "pad_bend": "horizontal", "mode": "channel",
+      "channel": 0, "channel_bend_range": 2}, 2.0),
 ]
 
 
@@ -718,6 +737,9 @@ class AppTest(unittest.TestCase):
                   "--touch", "down id=2 cell=3,2"],
         "handpan": ["--touch", "down id=1 cell=0,0", "--touch", "down id=2 cell=4,0 fx=0.9",
                     "--touch", "glide id=2 cell=4,0 fx=0.2 fy=0.8 ms=60 steps=4", "--touch", "down id=3 x=0.5 y=0.02"],
+        "hands": ["--touch", "down id=1 cell=7,0", "--touch", "down id=2 cell=13,0 fx=0.9 fy=0.2",
+                  "--touch", "glide id=2 cell=13,0 fx=0.1 fy=0.9 ms=60 steps=4",
+                  "--touch", "down id=3 cell=26,0 fx=1.1"],
     }
 
     def run_app(self, extra, tmp, name, touches=None):
@@ -751,6 +773,8 @@ class AppTest(unittest.TestCase):
         self.compare(["--no-gui", "--mode", "drums", "--pad-angle-cc", "75"], self.PAD_TOUCHES["drums"], 2, 60)
         self.compare(["--no-gui", "--mode", "handpan", "--handpan-slap", "39", "--pad-bend", "radial"],
                      self.PAD_TOUCHES["handpan"], 3, 60)
+        self.compare(["--no-gui", "--mode", "hands", "--scale", "17-TET", "--pad-bend", "horizontal",
+                      "--map", "pressure:z:10-90:smooth=30"], self.PAD_TOUCHES["hands"], 3, 50)
 
     def test_pads_offscreen_window(self):
         try:
@@ -759,6 +783,9 @@ class AppTest(unittest.TestCase):
             self.skipTest("no PySide6")
         self.compare(["--size", "1280x800", "--mode", "handpan", "--handpan-scale", "D Kurd 12", "--handpan-slap", "39",
                       "--pad-velocity", "distance"], self.PAD_TOUCHES["handpan"], 3, 60)
+        self.compare(["--size", "1280x800", "--mode", "hands", "--hands-assign", "mirror", "--hands-rows", "4",
+                      "--pad-velocity", "distance", "--map", "area:z:50-90:curve=1.4:smooth=80"],
+                     self.PAD_TOUCHES["hands"], 3, 50)
 
     def test_headless(self):
         self.compare(["--no-gui"])

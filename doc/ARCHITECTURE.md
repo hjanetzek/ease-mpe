@@ -40,7 +40,7 @@ window drives.
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
 | `expression.py` | the expression mapping of the contact values: the source's raw value (pressure, touch major / minor, area), the input range, Z's low-pass, the curve, the output range; the velocity, `ZFollower`; `--map` specs (`parse_map`, `describe_map`) |
-| `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the expression (distance, angle, CC74, velocity, bend) |
+| `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the hands (`HandGeometry`, the calibration's geometry, the notes per assignment and row offset), the expression (distance, angle, CC74, velocity, bend) |
 | `mapper.py` | `Keygrid`: cells with physical and musical coordinates, notes, roles, shown/hidden out-of-scale cells; `hit(x, y)` → cell and position in the cell (fx from the left, fy from the bottom) |
 | `voices.py` | `VoiceAllocator`: over a given list of member channels; free channels by least recent release (never used first, in order); steals the oldest note |
 | `mpe_out.py` | the output modes: `MpeOut` (RPN 6 (MCM) then RPN 0 on members (±48) and master (±2), each closed with the null RPN, if `send_config`; note on = bend, CC74, pressure, Note On; updates without repeats) and `ChannelOut` (one channel, the latest held touch's expression channel-wide, back to the previous one or the rest values); `bend_value` |
@@ -143,10 +143,10 @@ drawing, not the points), at about 30 fps while something changes. `TouchDebug.q
 plots, the range handles (a drag applies the input range when let go) and the mapping editor,
 as an overlay over the surface or as a panel.
 
-## Pads (drums, handpan)
+## Pads (drums, handpan, hands)
 
 `Settings.surface` chooses what the touches play: the keygrid, or a `pads.PadSurface` the
-instrument builds (`Instrument.pads`) for "drums" or "handpan". Pads live in surface units (x
+instrument builds (`Instrument.pads`) for "drums", "handpan" or "hands". Pads live in surface units (x
 `0..aspect`, y `0..1`), so the handpan stays round: the bridge gives the instrument the
 surface's aspect (`set_aspect`, from `setGridGeometry`), which lays the pads out again (held
 notes end) when it changes.
@@ -178,11 +178,32 @@ gets what the fields' active areas don't. Scales (`pads.HANDPAN_SCALES`) are "di
 bottom" note lists, parsed with the scaler's note names (`scaler.parse_note_name`); roles colour
 the ding's pitch class like a tonic.
 
-`PadSurface.qml` draws them: the pan (a disc with a rim that lights for the slap), the fields
-as dimples (a radial gradient in a Shape ellipse) or rounded rectangles, labels upright,
-markers with the distance ellipse and a ripple per strike; with `handpan_show_hit` the active
+The hands (`pads.hands_surface`, pads.py "The hands"): per row a left and a right cluster of
+five fingertip fields (rotated ellipses, the long axis along the finger, away from the palm
+centre), the left the mirror image of the right. A `pads.HandGeometry` describes the right hand
+in its own frame, in *pitches* (the fingertips' distance): the fingertips on a parabola through
+the middle finger (`arc`), the little finger lower and out at 1.95, the thumb's offset
+(`thumb`, at least 1.25 from the index finger), a `tilt`. The settings give it (`hands_size`,
+`hands_arc`, `hands_thumb`), or a calibration (`hands_calibration`: three touches of one hand,
+little, middle, thumb; `calibration_geometry` derives the pitch, the tilt and the thumb, its
+inverse `calibration_touches`; prepared, no UI yet). The two hands' thumbs are `hands_spread`
+pitches apart; the rows are stacked as close as their shapes allow with a gap of 0.32 pitches
+between the rows' fields (twice the fingers' gap; `_row_profile`, from the fields' vertical
+extents per x); the pitch is `hands_size` of the shorter side, shrunk until all rows fit. The
+notes come from the keygrid's scaler in scale steps (`hands_degrees` per assignment,
+`row_offset_degrees`: the period, the degree count nearest a fifth / fourth, or N); a field's
+pitch is its MIDI note and a `detune` in 1/10000 semitone (microtonal scales), which the note
+starts with as a bend (in C `easempe_pad.detune`, the pad's former reserved field: ABI 2 stays).
+Pads are ordered row, hand, finger (index = row × 10 + hand × 5 + finger); `PadSurface.groups`
+lists each hand's fields for the drawing. `PadSurface.smallest_field` lets the bridge warn in
+the status line below 44 px.
+
+`PadSurface.qml` draws them: the pan (a disc with a rim that lights for the slap), the hands'
+patches (`engine.padGroups`: each field enlarged and a band through the hand's fields, thumb to
+little, in one faint colour, so they merge into one shape per hand), the fields as dimples (a radial gradient in a Shape ellipse) or rounded rectangles, labels upright,
+markers with the distance ellipse and a ripple per strike; with `handpan_show_hit` (handpan and hands) the active
 areas' outlines (`PadSurface.hit_outline`: per ray from the field's centre the farthest point
-still hitting it, computed in Python when the layout changes).
+still hitting it, computed in Python when the layout changes, against the pads within reach).
 
 The touch markers (KeyGrid's TouchMarker, PadSurface's) are a fixed pool of `markerSlots`
 items, slot i drawing `engine.touches[i]`: the list is replaced on every change, the items

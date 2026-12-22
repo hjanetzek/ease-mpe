@@ -1,6 +1,18 @@
 # ease-mpe: status
 
-**Where to pick up (2026-12-21):**
+**Where to pick up (2026-12-22):**
+- **Hands** (branch `touch-debug`, the user's idea from the handpan): `--mode hands`, an
+  ergonomic in-key layout of two mirrored five-finger clusters per row (fingertip fields:
+  index, middle, ring on an arc, the little finger lower and out, the thumb lower and in), 1..4
+  rows (default 3) stacked from the bottom. Options to try (settings bar and CLI, saved; state
+  version 6): `--hands-assign consecutive|mirror|mirror-symmetric`, `--hands-row-offset
+  octave|fifth|fourth|N`, `--hands-rows`, `--hands-size` (shrunk to fit), `--hands-spread`,
+  `--hands-arc`, `--hands-thumb`, `--hands-hit-scale`, `--hands-show-degrees`. Microtonal scales
+  via a per-field detune (`easempe_pad.detune` in the former reserved field; ABI 2). The
+  calibration from three touches (little, middle, thumb) is prepared (`pads.calibration_geometry`,
+  `hands_calibration`), not built. Checked: layout, notes (major, pentatonic, 17-TET), hit tests,
+  byte parity Python / C (scripts, fuzz, mappings, the app headless and offscreen), a GUI test,
+  offscreen screenshots at 1280×800. **Not yet played on the Duet.**
 - **Touch debug view and expression mapping** (branch `touch-debug`): key D / "Debug" /
   `--touch-debug [overlay|panel]`: the raw contact values per finger over the last seconds
   (pressure, touch major / minor, area, widths, orientation, position; the pads' distances, the

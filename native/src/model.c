@@ -769,8 +769,9 @@ static int pad_down(model *m, int32_t id, double x, double y, int from_device, u
     t.timbre = pad_timbre(ps, e);
     int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t.angle) : NONE;
     t.note = p->note;
-    t.pitch = (double)p->note;
-    t.bend = model_bend_value(0.0, m->bend_range);
+    double detune = p->detune / 10000.0;  /* the hands' microtonal fields start bent */
+    t.pitch = (double)p->note + detune;
+    t.bend = model_bend_value(detune, m->bend_range);
     t.velocity = ps->velocity_mode == EASEMPE_PAD_VELOCITY_DISTANCE ? pad_velocity(ps, e)
                : model_table_velocity(tab, raw);
     t.from_device = from_device;
@@ -809,7 +810,7 @@ static void pad_move(model *m, model_touch *t, double x, double y, const model_r
     t->expression = e;
     t->angle = pad_angle(p, lx, ly);
     t->timbre = pad_timbre(ps, e);
-    double semitones = pad_bend(ps, p, t->u0, t->r0, t->expression0, lx, ly, e);
+    double semitones = p->detune / 10000.0 + pad_bend(ps, p, t->u0, t->r0, t->expression0, lx, ly, e);
     t->pitch = (double)t->note + semitones;
     t->bend = model_bend_value(semitones, m->bend_range);
     int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t->angle) : NONE;
@@ -1048,7 +1049,8 @@ model_table *model_table_copy(const easempe_table *src, int *err)
                   p->corner <= p->ry) ||
                 p->shape < EASEMPE_PAD_RECT || p->shape > EASEMPE_PAD_ROUNDED ||
                 p->hit < EASEMPE_PAD_HIT_FIELD || p->hit > EASEMPE_PAD_HIT_BACKGROUND ||
-                (p->note != EASEMPE_NONE && (p->note < 0 || p->note > 127)))
+                (p->note != EASEMPE_NONE && (p->note < 0 || p->note > 127)) ||
+                p->detune < -EASEMPE_PAD_DETUNE_UNIT || p->detune > EASEMPE_PAD_DETUNE_UNIT)
                 return NULL;
         }
         npads = (size_t)src->pad_count;

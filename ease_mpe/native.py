@@ -58,7 +58,7 @@ class Cell(ctypes.Structure):
 
 class Pad(ctypes.Structure):
     _fields_ = [(name, ctypes.c_double) for name in ("cx", "cy", "rx", "ry", "angle", "corner")] + \
-        [("shape", ctypes.c_int32), ("note", ctypes.c_int32), ("hit", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+        [("shape", ctypes.c_int32), ("note", ctypes.c_int32), ("hit", ctypes.c_int32), ("detune", ctypes.c_int32)]
 
 
 class PadSettings(ctypes.Structure):
@@ -414,6 +414,7 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
             c.shape = p.shape
             c.note = NONE if p.note is None else p.note
             c.hit = 1 if p.background else 0
+            c.detune = p.detune
         t.surface = 1
         t.pad_count = len(pads.pads)
         t.pads = pad_array

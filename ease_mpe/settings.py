@@ -48,19 +48,22 @@ Z_TARGETS = ("pressure", "timbre", "cc")
 SURFACE_KEYGRID = "keygrid"
 SURFACE_DRUMS = "drums"
 SURFACE_HANDPAN = "handpan"
-SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN)
+SURFACE_HANDS = "hands"
+SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN, SURFACE_HANDS)
+HANDS_ASSIGNS = ("consecutive", "mirror", "mirror-symmetric")
+HANDS_ROW_OFFSETS = ("octave", "fifth", "fourth")
 DRUM_SHAPES = ("rounded", "round", "square")
 PAD_VELOCITY_FIXED = "fixed"
 PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 5
+STATE_VERSION = 6
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
-"area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels). An older state
-gets the newer keys' defaults."""
+"area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels); 6: the hands surface
+(hands_*). An older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -206,6 +209,35 @@ class Settings:
     """Outline the fields' active areas (a hint for tuning the hit areas)."""
     handpan_fill: bool = False
     """The pan a little elliptical, filling more of a wide (or tall) window."""
+    hands_assign: str = "consecutive"
+    """The hands' notes (pads.py "The hands"): "consecutive" (left little finger .. thumb degrees
+    1..5, right thumb .. little 6..10), "mirror" (two piano five-finger positions: left little ..
+    thumb 1..5, right thumb .. little 1..5 an octave up), "mirror-symmetric" (each hand from the
+    thumb outwards 1..5, the left an octave lower). Scale, tonic and octave as the keygrid's
+    (``octave``: the lowest row's degree 1)."""
+    hands_row_offset: str = "octave"
+    """From row to row: "octave" (the scale's period in degrees), "fifth", "fourth" (the degree
+    count nearest 7 / 5 semitones) or a number of scale degrees 1..24."""
+    hands_rows: int = 3
+    """Rows of hand pairs, 1..4, the lowest at the bottom."""
+    hands_size: float = 0.15
+    """The distance between neighbouring fingertips, a part of the surface's shorter side
+    (0.05..0.4; 0.15 about 18 mm on a 10" 1280x800 screen), shrunk until all rows fit."""
+    hands_spread: float = 1.6
+    """The distance between the two hands' thumbs, in fingertip distances (0.8..8)."""
+    hands_arc: float = 1.0
+    """The fingertips' curvature (0: on a line, 1: a relaxed hand, up to 2)."""
+    hands_thumb: float = 1.0
+    """The thumb's offset from the fingers, lower and further in (0.5..2; 1: a relaxed hand)."""
+    hands_hit_scale: float = 1.35
+    """The fields' active areas, in their drawn radii (1..3; overlaps go to the nearest)."""
+    hands_show_degrees: bool = False
+    """Display only: the scale degree under the note name."""
+    hands_calibration: tuple[float, ...] | None = None
+    """Prepared for a calibration (not built yet): three touches of one hand, the little finger,
+    the middle finger and the thumb (lx, ly, mx, my, tx, ty in parts of the surface's shorter
+    side, y down); the hand's size, tilt and thumb come from them instead of hands_size and
+    hands_thumb (pads.calibration_geometry). None: off."""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -374,6 +406,28 @@ class Settings:
             raise SettingsError("pad_timbre_margin: 0..0.2")
         if self.handpan_slap is not None and not 0 <= self.handpan_slap <= 127:
             raise SettingsError("handpan_slap: a note 0..127, or none")
+        if self.hands_assign not in HANDS_ASSIGNS:
+            raise SettingsError(f"hands_assign: {', '.join(HANDS_ASSIGNS)}")
+        if self.hands_row_offset not in HANDS_ROW_OFFSETS and not (
+                self.hands_row_offset.isdigit() and 1 <= int(self.hands_row_offset) <= 24):
+            raise SettingsError(f"hands_row_offset: {', '.join(HANDS_ROW_OFFSETS)} or 1..24 scale degrees")
+        if not 1 <= self.hands_rows <= 4:
+            raise SettingsError("hands_rows: 1..4")
+        if not 0.05 <= self.hands_size <= 0.4:
+            raise SettingsError("hands_size: 0.05..0.4 (of the shorter side)")
+        if not 0.8 <= self.hands_spread <= 8:
+            raise SettingsError("hands_spread: 0.8..8 fingertip distances")
+        if not 0 <= self.hands_arc <= 2:
+            raise SettingsError("hands_arc: 0..2")
+        if not 0.5 <= self.hands_thumb <= 2:
+            raise SettingsError("hands_thumb: 0.5..2")
+        if not 1 <= self.hands_hit_scale <= 3:
+            raise SettingsError("hands_hit_scale: 1..3")
+        if self.hands_calibration is not None:
+            c = self.hands_calibration
+            if len(c) != 6 or abs(c[0] - c[2]) + abs(c[1] - c[3]) < 1e-3:
+                raise SettingsError("hands_calibration: lx ly mx my tx ty (the little finger, the middle "
+                                    "finger, the thumb; apart), or none")
         from .pads import HandpanError, parse_handpan
         try:
             parse_handpan(self.handpan_scale)
@@ -440,7 +494,7 @@ def _convert(key: str, value):
         if key in ("octave", "columns", "rows", "velocity", "member_count", "bend_range", "master_bend_range",
                    "channel_bend_range", "drum_columns", "drum_rows", "pad_velocity_centre", "pad_velocity_edge",
                    "pad_timbre_centre", "pad_timbre_edge", "handpan_transpose", "velocity_out_min",
-                   "velocity_out_max", "z_cc", "z_out_min", "z_out_max"):
+                   "velocity_out_max", "z_cc", "z_out_min", "z_out_max", "hands_rows"):
             return int(value)
         if key == "drum_base":
             return parse_note_name(value)
@@ -460,11 +514,32 @@ def _convert(key: str, value):
             return tuple(parse_note_name(v) for v in value or ())
         if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
                    "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_timbre_margin", "handpan_hit_scale",
-                   "handpan_hit_max", "velocity_curve", "z_in_min", "z_in_max", "z_curve", "z_smooth"):
+                   "handpan_hit_max", "velocity_curve", "z_in_min", "z_in_max", "z_curve", "z_smooth", "hands_size",
+                   "hands_spread", "hands_arc", "hands_thumb", "hands_hit_scale"):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
-                   "touch_rings", "touch_ring_labels"):
+                   "touch_rings", "touch_ring_labels", "hands_show_degrees"):
             return _bool(value)
+        if key == "hands_row_offset":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if value != int(value):
+                    raise SettingsError(f"hands_row_offset: whole scale degrees, got {value!r}")
+                return str(int(value))
+            text = str(value).strip().lower()
+            try:
+                number = float(text)
+            except ValueError:
+                return text
+            return str(int(number)) if number == int(number) else text
+        if key == "hands_assign":
+            text = str(value).strip().lower().replace("_", "-")
+            return "mirror-symmetric" if text in ("symmetric", "mirror-symmetric") else text
+        if key == "hands_calibration":
+            if value is None or str(value).strip().lower() in ("", "none", "off"):
+                return None
+            if isinstance(value, str):
+                value = value.replace(",", " ").split()
+            return tuple(float(v) for v in value)
         if key in ("velocity_source", "z_source"):
             text = str(value).strip().lower()
             return "size" if text == "major" else ("off" if key == "z_source" and text in ("", "none") else text)

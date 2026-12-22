@@ -1042,6 +1042,40 @@ static void test_pads(void)
     CHECK(model_table_copy(src, &err) == NULL);
 }
 
+/* A detuned pad (the hands' microtonal fields): the note starts bent by the detune, a bend adds
+ * to it; out of range is refused */
+static void test_pad_detune(void)
+{
+    table_buf b;
+    easempe_pad pads[2];
+    easempe_table *src = two_pads(&b, pads);
+    pads[0].detune = -2941;  /* 17-TET: 0.2941 semitone below the note */
+    src->pad.bend_mode = EASEMPE_PAD_BEND_HORIZONTAL;
+    src->pad.bend_range = 1.0;
+    int err;
+    model_table *t = model_table_copy(src, &err);
+    CHECK(t != NULL && err == 0);
+    bytes_log l = {0};
+    model m;
+    model_init(&m, model_log, &l);
+    model_set_table(&m, t);
+    model_input(&m, EASEMPE_DOWN, 1, 0.25, 0.5, 0, 0, -1, -1);
+    CHECK_EQ(m.touches[0].note, 36);
+    CHECK_NEAR(m.touches[0].pitch, 36 - 0.2941);
+    CHECK_EQ(m.touches[0].bend, model_bend_value(-0.2941, m.bend_range));
+    model_input(&m, EASEMPE_MOVE, 1, 0.35, 0.5, 0, 0, -1, -1);  /* half a radius right: +0.5 */
+    CHECK_NEAR(m.touches[0].pitch, 36 - 0.2941 + 0.5);
+    model_release_all(&m);
+    model_set_table(&m, NULL);
+    free(t);
+    pads[0].detune = EASEMPE_PAD_DETUNE_UNIT + 1;
+    CHECK(model_table_copy(src, &err) == NULL);
+    pads[0].detune = -EASEMPE_PAD_DETUNE_UNIT;
+    t = model_table_copy(src, &err);
+    CHECK(t != NULL);
+    free(t);
+}
+
 /* The hit areas: enlarged fields split by the weighted distance, a background, the reach, the
  * expression's margin (pads.py "hit test", "Expression") */
 static void test_pad_hit_areas(void)
@@ -1258,6 +1292,7 @@ int main(void)
     test_caps();
     test_list();
     test_pads();
+    test_pad_detune();
     test_pad_hit_areas();
     test_replay();
     test_device_input();

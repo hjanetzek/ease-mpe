@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Hannes Janetzek
 # Licensed under GPLv3 or later - see COPYING
 
-"""The pad surfaces: drums (a grid of pads) and the handpan (a ding and a ring of tone fields),
-their layout, hit test and the expression from the strike position (doc/ARCHITECTURE.md "Pads").
+"""The pad surfaces: drums (a grid of pads), the handpan (a ding and a ring of tone fields) and
+the hands (two clusters of five fingertip fields per row, in key; "The hands" below), their
+layout, hit test and the expression from the strike position (doc/ARCHITECTURE.md "Pads").
 Qt-free; the C model (native/src/model.c) runs the same hit test and expression on the table
 native.py builds from these pads (tests/test_native.py keeps them byte-identical).
 
@@ -77,6 +78,7 @@ KIND_DING = "ding"
 KIND_TONE = "tone"
 KIND_BOTTOM = "bottom"
 KIND_SLAP = "slap"
+KIND_FINGER = "finger"
 
 BEND_MODES = {"off": 0, "radial": 1, "vertical": 2, "horizontal": 3}
 # The pan's radius as a part of the surface's smaller side's half
@@ -135,6 +137,18 @@ class Pad:
     background: bool = False
     """The hit test's background (the handpan's shoulder): it only gets what no field's active
     area holds, with its drawn shape."""
+    detune: int = 0
+    """The pitch above ``note`` in 1/10000 semitone (-10000..10000; the hands' microtonal scales):
+    the note starts with that bend (model.c easempe_pad.detune)."""
+    degree: int | None = None
+    """The hands: the scale degree (0 the tonic, within the period)."""
+    group: int = -1
+    """The hands: the hand cluster (PadSurface.groups) the field belongs to."""
+
+    @property
+    def pitch(self) -> float:
+        """The field's pitch: the note and its detune (as model.c computes it)."""
+        return float(self.note) + self.detune / 10000 if self.note is not None else 0.0
 
     def local(self, px: float, py: float) -> tuple[float, float]:
         """A point in surface units in the pad's frame (model.c pad_local)."""
@@ -180,15 +194,17 @@ class Pad:
     def info(self) -> dict:
         return {"index": self.index, "note": self.note, "cx": self.cx, "cy": self.cy, "rx": self.rx, "ry": self.ry,
                 "angle": self.angle, "shape": SHAPE_NAMES[self.shape], "corner": self.corner, "kind": self.kind,
-                "label": self.label, "name": (self.label if self.kind in (KIND_DING, KIND_TONE, KIND_BOTTOM) else
-                                              note_name(self.note)) if self.note is not None else "",
-                "role": self.role, "drawn": self.drawn, "background": self.background}
+                "label": self.label,
+                "name": (self.label if self.kind in (KIND_DING, KIND_TONE, KIND_BOTTOM, KIND_FINGER)
+                         else note_name(self.note)) if self.note is not None else "",
+                "role": self.role, "drawn": self.drawn, "background": self.background, "detune": self.detune,
+                "degree": self.degree, "group": self.group}
 
 
 @dataclass
 class PadSurface:
     kind: str
-    """"drums" or "handpan"."""
+    """"drums", "handpan" or "hands"."""
     aspect: float
     pads: list[Pad] = field(default_factory=list)
     pan: tuple[float, float, float, float] | None = None
@@ -201,6 +217,15 @@ class PadSurface:
     unless above hit_scale)."""
     timbre_margin: float = 0.0
     """The expression's margin m in surface units (``timbre_margin``)."""
+    groups: list[dict] = field(default_factory=list)
+    """The hands: per hand cluster {"row", "hand" ("left" / "right"), "fields" (pad indices,
+    thumb to little), "points" (the fields' centres in that order), "margin" (the faint outline
+    around the fields, surface units), "band" (the width of the band through the centres)}."""
+
+    def smallest_field(self) -> float:
+        """The smallest drawn field's smaller diameter, surface units (the touch target check)."""
+        sizes = [2 * min(p.rx, p.ry) for p in self.pads if p.drawn and not p.background]
+        return min(sizes) if sizes else 0.0
 
     def hit(self, x: float, y: float) -> tuple[Pad, float, float] | None:
         """The pad under a normalised position and the position in its frame (the module's "hit
@@ -238,10 +263,15 @@ class PadSurface:
             return []
         reach = max(1.0, self.hit_scale, self.hit_max) * 1.02
         steps = 24
+        # Only the pads that can reach the rays' points take part (the same answers, faster)
+        span = reach * max(pad.rx, pad.ry)
+        near = PadSurface(self.kind, self.aspect, [p for p in self.pads if p.background or math.hypot(
+            p.cx - pad.cx, p.cy - pad.cy) <= span + reach * max(p.rx, p.ry)], self.pan, self.hit_scale,
+            self.hit_max, self.timbre_margin)
 
         def hits(lx, ly):
             px, py = pad.surface_point(lx, ly)
-            got = self.hit(px / self.aspect, py)
+            got = near.hit(px / self.aspect, py)
             return got is not None and got[0] is pad
 
         points = []
@@ -530,12 +560,253 @@ def handpan_surface(settings, aspect: float) -> PadSurface:
                       settings.handpan_hit_max, timbre_margin(settings.pad_timbre_margin, aspect))
 
 
+# ---- The hands ----------------------------------------------------------------------------
+#
+# Per row two clusters of five elliptical fields where the fingertips of a relaxed hand rest, the
+# left hand the mirror image of the right. The geometry of the right hand, in its own frame (x to
+# the right, y up, in *pitches*: the distance between neighbouring fingertips; the origin at the
+# middle fingertip):
+#
+#   index (-1, -0.18 arc), middle (0, 0), ring (1, -0.18 arc), little (1.95, -0.18 arc 1.95^2):
+#   on a parabola, the middle finger highest, the little finger lower and a little further out;
+#   the thumb (-1 - 0.85 thumb, -1.25 thumb): lower and further in, towards the body's centre (at
+#   least 1.25 from the index finger: pushed away from it).
+#
+# Each field's long axis points away from the palm centre (0.35, -3.2); the whole hand may be turned
+# by a tilt (clockwise on the screen; the left hand mirrored). A field is an ellipse, rx across the
+# finger, ry along it (HAND_FIELDS, in pitches). The rows are stacked as close as their shapes allow
+# with HANDS_ROW_GAP between the fields of neighbouring rows (they interlock: a row's thumbs and
+# little fingers reach down beside the lower row's fingers); the two hands' thumbs are hands_spread
+# pitches apart (at least HANDS_FINGER_GAP between their fields). The pitch is hands_size (a part of
+# the surface's shorter side), shrunk until everything fits.
+#
+# The calibration (prepared, not built): three touches of one hand, the little finger L, the
+# middle finger M and the thumb T, give the pitch (|L - M| over the default little finger's
+# distance at the arc), the tilt (the angle of L - M against the default) and the thumb's offset
+# (T - M in the hand's frame, in pitches): ``calibration_geometry``; ``calibration_touches`` is its
+# inverse. Settings.hands_calibration holds the three points (x, y in parts of the shorter side).
+
+FINGERS = ("thumb", "index", "middle", "ring", "little")
+HAND_NAMES = ("left", "right")
+HANDS_ASSIGNS = ("consecutive", "mirror", "mirror-symmetric")
+HANDS_ROW_OFFSETS = ("octave", "fifth", "fourth")
+# The fields' half axes (across, along the finger) in pitches
+HAND_FIELDS = {"thumb": (0.46, 0.52), "index": (0.42, 0.54), "middle": (0.42, 0.55), "ring": (0.41, 0.53),
+               "little": (0.38, 0.48)}
+HAND_PALM = (0.35, -3.2)
+HAND_ARC = 0.18
+HAND_THUMB_INDEX = 1.25
+"""The least distance of the thumb's centre from the index finger's, in pitches."""
+HAND_LITTLE_X = 1.95
+HANDS_ROW_GAP = 0.32
+HANDS_FINGER_GAP = 0.16
+"""The least gap between the two hands' thumbs, in pitches (hands_spread below it is widened)."""
+"""The least gap between the fields of neighbouring rows, in pitches (the fingers' gap is 0.16)."""
+HANDS_OUTLINE = 0.12
+"""The faint outline around a hand's fields, in pitches."""
+HANDS_EDGE = 0.01
+"""The least room to the surface's edges, a part of the shorter side."""
+HANDS_MAX_ROWS = 4
+
+
+@dataclass(frozen=True)
+class HandGeometry:
+    """A right hand's fingertips (the left is its mirror image); the module's "The hands"."""
+    pitch: float = 0.15
+    """The distance between neighbouring fingertips, a part of the surface's shorter side."""
+    arc: float = 1.0
+    """The fingertips' curvature: 0 a straight line, 1 a relaxed hand."""
+    thumb: tuple[float, float] = (-1.85, -1.25)
+    """The thumb's centre relative to the middle fingertip, in pitches (x to the right, y up)."""
+    tilt: float = 0.0
+    """The hand's turn, radians, clockwise on the screen (the left hand's anticlockwise)."""
+
+    def tips(self) -> list[tuple[float, float]]:
+        """The fields' centres, thumb to little, in the hand's untilted frame (pitches, y up); the
+        thumb at least HAND_THUMB_INDEX from the index finger (pushed away from it)."""
+        def arc_y(x):
+            return -HAND_ARC * self.arc * x * x
+        index = (-1.0, arc_y(-1.0))
+        tx, ty = self.thumb
+        dx, dy = tx - index[0], ty - index[1]
+        d = math.hypot(dx, dy)
+        if d < HAND_THUMB_INDEX:
+            if d < 1e-9:
+                dx, dy, d = -1.0, -1.0, math.sqrt(2)
+            tx, ty = index[0] + dx / d * HAND_THUMB_INDEX, index[1] + dy / d * HAND_THUMB_INDEX
+        return [(tx, ty), index, (0.0, 0.0), (1.0, arc_y(1.0)), (HAND_LITTLE_X, arc_y(HAND_LITTLE_X))]
+
+    def fields(self) -> list[tuple[float, float, float, float, float]]:
+        """The right hand's fields, thumb to little: (x, y, rx, ry, angle) in pitches on the screen
+        (y down, the middle fingertip at 0, 0; angle clockwise, the tilt included)."""
+        result = []
+        c, s = math.cos(self.tilt), math.sin(self.tilt)
+        for finger, (x, y) in zip(FINGERS, self.tips()):
+            rx, ry = HAND_FIELDS[finger]
+            a = math.atan2(x - HAND_PALM[0], y - HAND_PALM[1])
+            vx, vy = x, -y
+            result.append((vx * c - vy * s, vx * s + vy * c, rx, ry, a + self.tilt))
+        return result
+
+
+def thumb_offset(thumb: float) -> tuple[float, float]:
+    """hands_thumb (1: a relaxed hand) as the thumb's offset from the middle fingertip."""
+    return (-1.0 - 0.85 * thumb, -1.25 * thumb)
+
+
+def hand_geometry(settings) -> HandGeometry:
+    """The settings' hand: hands_calibration if set, else hands_size, hands_arc, hands_thumb."""
+    if settings.hands_calibration is not None:
+        return calibration_geometry(settings.hands_calibration, settings.hands_arc)
+    return HandGeometry(settings.hands_size, settings.hands_arc, thumb_offset(settings.hands_thumb))
+
+
+def calibration_geometry(points, arc: float = 1.0) -> HandGeometry:
+    """The hand of three touches (lx, ly, mx, my, tx, ty: the little finger, the middle finger and
+    the thumb of one hand, screen coordinates in parts of the shorter side, y down); a left hand
+    (the little finger left of the middle) is mirrored."""
+    lx, ly, mx, my, tx, ty = (float(v) for v in points)
+    if lx < mx:
+        lx, mx, tx = -lx, -mx, -tx
+    # In the hand's frame y is up
+    dx, dy = lx - mx, -(ly - my)
+    ref = (HAND_LITTLE_X, -HAND_ARC * arc * HAND_LITTLE_X * HAND_LITTLE_X)
+    pitch = math.hypot(dx, dy) / math.hypot(*ref)
+    turn = math.atan2(dy, dx) - math.atan2(ref[1], ref[0])  # anticlockwise in the y-up frame
+    c, s = math.cos(-turn), math.sin(-turn)
+    ux, uy = (tx - mx) / pitch, -(ty - my) / pitch
+    return HandGeometry(pitch, arc, (ux * c - uy * s, ux * s + uy * c), -turn)
+
+
+def calibration_touches(geometry: HandGeometry) -> tuple[float, ...]:
+    """The three touches (little, middle, thumb; as calibration_geometry takes them) of a right
+    hand with its middle fingertip at 0, 0: the inverse of calibration_geometry."""
+    fields = geometry.fields()
+    little, thumb = fields[4], fields[0]
+    p = geometry.pitch
+    return (little[0] * p, little[1] * p, 0.0, 0.0, thumb[0] * p, thumb[1] * p)
+
+
+def row_offset_degrees(scale, value) -> int:
+    """hands_row_offset in scale degrees: "octave" the degrees of the scale's period (7 in major,
+    5 in a pentatonic, 17 in 17-TET), "fifth" / "fourth" the degree count nearest 7 / 5
+    semitones, or a number of degrees."""
+    if value == "octave":
+        return scale.degrees
+    if value in ("fifth", "fourth"):
+        target = 7.0 if value == "fifth" else 5.0
+        return min(range(1, scale.degrees + 1), key=lambda d: (abs(scale.offset(d) - target), d))
+    return int(value)
+
+
+def hands_degrees(assign: str, degrees: int) -> list[list[int]]:
+    """The scale degrees of one row (relative to its first), [left, right], each thumb to little.
+    consecutive: left little .. thumb 0..4, right thumb .. little 5..9; mirror: as two piano
+    five-finger positions, left little .. thumb 0..4, right thumb .. little a period up;
+    mirror-symmetric: each hand from the thumb outwards 0..4, the left a period lower than the
+    right (degrees: per period)."""
+    if assign == "consecutive":
+        return [[4, 3, 2, 1, 0], [5, 6, 7, 8, 9]]
+    if assign == "mirror":
+        return [[4, 3, 2, 1, 0], [degrees + k for k in range(5)]]
+    return [[k for k in range(5)], [degrees + k for k in range(5)]]
+
+
+def _row_profile(fields: list[tuple], margin: float) -> float:
+    """The least row-to-row distance (pitches) for which no field of a row comes within ``margin``
+    of one of the row above: the largest gap of the fields' vertical extents over x."""
+    bins: dict[int, list[float]] = {}
+    width = 0.02
+    for x, y, rx, ry, a in fields:
+        c, s = math.cos(a), math.sin(a)
+        for k in range(180):
+            t = 2 * math.pi * k / 180
+            lx, ly = (rx + margin) * math.cos(t), (ry + margin) * math.sin(t)
+            px, py = x + c * lx - s * ly, y + s * lx + c * ly
+            b = bins.setdefault(math.floor(px / width), [math.inf, -math.inf])
+            b[0] = min(b[0], py)
+            b[1] = max(b[1], py)
+    # The row above is the same shape moved up by D: its lowest point (largest y) above this
+    # row's highest (smallest y) in every column, and the neighbouring columns (the sampling)
+    need = 0.0
+    for key, (top, _) in bins.items():
+        for k in (key - 1, key, key + 1):
+            if k in bins:
+                need = max(need, bins[k][1] - top)
+    return need
+
+
+def hands_surface(settings, aspect: float) -> PadSurface:
+    """hands_rows rows of a left and a right hand cluster (module "The hands"): row 0 at the
+    bottom; pads in the order row, hand (left, right), finger (thumb .. little): the index is
+    row * 10 + hand * 5 + finger (piano fingering minus 1)."""
+    from .scaler import SCALES, STEPS, Scaler
+    scale = SCALES[settings.scale]
+    scaler = Scaler(scale, settings.tonic, settings.octave, 0.0, STEPS, STEPS)
+    rows = settings.hands_rows
+    offset = row_offset_degrees(scale, settings.hands_row_offset)
+    per_row = hands_degrees(settings.hands_assign, scale.degrees)
+    geometry = hand_geometry(settings)
+    right = geometry.fields()
+    left = [(-x, y, rx, ry, -a) for x, y, rx, ry, a in right]
+    # The thumbs at least a finger gap apart (their extents across)
+    x, y, rx, ry, a = right[0]
+    thumb_half = math.hypot(rx * math.cos(a), ry * math.sin(a))
+    spread = max(settings.hands_spread, 2 * thumb_half + HANDS_FINGER_GAP)
+    # One row in pitches: the hands' thumbs spread apart around x = 0
+    shift = spread / 2 - right[0][0]
+    row = [(x - shift, y, rx, ry, a) for x, y, rx, ry, a in left] + \
+          [(x + shift, y, rx, ry, a) for x, y, rx, ry, a in right]
+    step = _row_profile(row, HANDS_ROW_GAP / 2)
+    # The extent of all rows (with the outline), in pitches
+    xs, ys = [], []
+    for x, y, rx, ry, a in row:
+        c, s = math.cos(a), math.sin(a)
+        hx = math.hypot((rx + HANDS_OUTLINE) * c, (ry + HANDS_OUTLINE) * s)
+        hy = math.hypot((rx + HANDS_OUTLINE) * s, (ry + HANDS_OUTLINE) * c)
+        xs += [x - hx, x + hx]
+        ys += [y - hy - step * (rows - 1), y + hy]
+    width, height = max(xs) - min(xs), max(ys) - min(ys)
+    short = min(aspect, 1.0)
+    edge = HANDS_EDGE * short
+    pitch = min(geometry.pitch * short, (aspect - 2 * edge) / width, (1.0 - 2 * edge) / height)
+    ox = aspect / 2 - pitch * (max(xs) + min(xs)) / 2
+    oy = 0.5 - pitch * (max(ys) + min(ys)) / 2
+    pads: list[Pad] = []
+    groups: list[dict] = []
+    for r in range(rows):
+        for h in range(2):
+            indices = []
+            for f in range(5):
+                x, y, rx, ry, a = row[5 * h + f]
+                degree = per_row[h][f] + r * offset
+                value = scaler.note(0, degree)
+                note = round(value)
+                detune = round((value - note) * 10000)
+                if not 0 <= note <= 127:
+                    note, detune = None, 0
+                index = degree % scale.degrees
+                role = "silent" if note is None else ("tonic" if index == 0 else "scale")
+                label = note_name(value) if note is not None else ""
+                indices.append(len(pads))
+                pads.append(Pad(len(pads), note, ox + pitch * x, oy + pitch * y - pitch * step * r, pitch * rx,
+                                pitch * ry, a, SHAPE_ELLIPSE, 0.0, KIND_FINGER, label, role, True, False, detune,
+                                index, len(groups)))
+            groups.append({"row": r, "hand": HAND_NAMES[h], "fields": indices,
+                           "points": [(pads[i].cx, pads[i].cy) for i in indices],
+                           "margin": pitch * HANDS_OUTLINE, "band": pitch * 0.5})
+    return PadSurface("hands", aspect, pads, None, settings.hands_hit_scale, 0.0,
+                      timbre_margin(settings.pad_timbre_margin, aspect), groups)
+
+
 def build_surface(settings, aspect: float) -> PadSurface | None:
     """The pads of the settings' surface (None for the keygrid)."""
     if settings.surface == "drums":
         return drum_surface(settings, aspect)
     if settings.surface == "handpan":
         return handpan_surface(settings, aspect)
+    if settings.surface == "hands":
+        return hands_surface(settings, aspect)
     return None
 
 

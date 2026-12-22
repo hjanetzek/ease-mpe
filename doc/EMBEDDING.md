@@ -268,11 +268,12 @@ for the rings.
 
 ### PadSurface
 
-The drums and the handpan (`Settings.surface`): the same properties and signals as KeyGrid
+The drums, the handpan and the hands (`Settings.surface`): the same properties and signals as KeyGrid
 (`engine`, `theme`, `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `inputEnabled`,
 `showNames`, `showMarkers`, `showRings`, `showRingLabels`, `markerSlots`, `activeTouches`,
 `touchPressed`, `touchReleased`; the rings at most two pad radii); the engine adds
-`pads`, `pan`, `padLit(index)` and `surface`. A host shows KeyGrid or PadSurface by
+`pads`, `pan`, `padLit(index)` and `surface`, optionally `padGroups` (the hands' clusters) and
+`settings.hands_show_degrees`; the theme's `handGroup` colours the hands' patches. A host shows KeyGrid or PadSurface by
 `bridge.surface` and passes the shown one's geometry to `setGridGeometry` (its aspect lays out
 the pads; without a bridge: `Instrument.set_aspect(width / height)`).
 

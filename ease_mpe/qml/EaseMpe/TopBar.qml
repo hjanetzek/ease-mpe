@@ -2,14 +2,14 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
-// drums, handpan; per surface its own settings, the handpan's hit areas, the pads' curve and
-// timbre margin); the keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the
-// octave, the MIDI mode, out-of-scale cells shown or hidden, snap; the touches' expression rings
-// and their values. The controls wrap into more
-// rows on narrow windows; every one is at least theme.touchTarget high. The gear (or key S) folds
-// it to a thin strip (tap it to open); a window too small for the bar and the grid lays it over
-// the grid (Main.qml). "Debug" (key D) shows the touch debug view. A host can leave the bar out
-// and set the same settings through engine.set / engine.apply.
+// drums, handpan, hands; per surface its own settings, the handpan's and the hands' hit areas, the
+// hands' notes, rows, row spacing, size and spread, the pads' curve and timbre margin); the
+// keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode,
+// out-of-scale cells shown or hidden, snap; the touches' expression rings and their values. The
+// controls wrap into more rows on narrow windows; every one is at least theme.touchTarget high. The
+// gear (or key S) folds it to a thin strip (tap it to open); a window too small for the bar and the
+// grid lays it over the grid (Main.qml). "Debug" (key D) shows the touch debug view. A host can
+// leave the bar out and set the same settings through engine.set / engine.apply.
 
 import QtQuick
 import QtQuick.Controls
@@ -22,6 +22,7 @@ Rectangle {
     readonly property bool keygrid: s.surface === "keygrid"
     readonly property bool drums: s.surface === "drums"
     readonly property bool handpan: s.surface === "handpan"
+    readonly property bool hands: s.surface === "hands"
     readonly property bool open: engine.settingsVisible
     readonly property real target: theme.touchTarget
     readonly property real openHeight: flow.implicitHeight + 8
@@ -161,7 +162,86 @@ Rectangle {
                 font.pixelSize: bar.theme.fontSize
             }
         }
-        // Both pad surfaces: the velocity from the distance, the bend
+        // The hands: the notes' assignment, the rows and their spacing
+        Group {
+            visible: bar.hands
+            Label { text: "Notes" }
+            Box {
+                objectName: "handsAssignBox"
+                model: bar.engine.handsAssigns
+                currentIndex: model.indexOf(bar.s.hands_assign)
+                onActivated: (i) => bar.engine.set("hands_assign", model[i])
+                width: 170
+            }
+            Label { text: "Rows" }
+            SpinBox {
+                objectName: "handsRowsBox"
+                from: 1; to: 4
+                value: bar.s.hands_rows
+                onValueModified: bar.engine.set("hands_rows", value)
+                width: 110; height: bar.target
+                font.pixelSize: bar.theme.fontSize
+            }
+            Label { text: "+" }
+            Box {
+                objectName: "handsRowOffsetBox"
+                model: bar.engine.handsRowOffsets
+                currentIndex: model.indexOf(bar.s.hands_row_offset)
+                displayText: currentIndex < 0 ? bar.s.hands_row_offset : currentText
+                onActivated: (i) => bar.engine.set("hands_row_offset", model[i])
+                width: 104
+            }
+        }
+        // The hands' size (the fingertips' distance, of the shorter side; shrunk to fit), the
+        // thumbs' distance, the hit areas, the degrees on the fields
+        Group {
+            visible: bar.hands
+            Label { text: "Size" }
+            Box {
+                objectName: "handsSizeBox"
+                readonly property var values: [0.1, 0.12, 0.15, 0.18, 0.21, 0.25]
+                model: values.map((v) => (v * 100).toFixed(0) + "%")
+                currentIndex: values.indexOf(bar.s.hands_size)
+                displayText: (bar.s.hands_size * 100).toFixed(0) + "%"
+                onActivated: (i) => bar.engine.set("hands_size", values[i])
+                width: 92
+            }
+            Label { text: "Spread" }
+            Box {
+                readonly property var values: [1.0, 1.3, 1.6, 2.0, 2.5, 3.0, 4.0]
+                model: values.map((v) => v.toFixed(1))
+                currentIndex: values.indexOf(bar.s.hands_spread)
+                displayText: Number(bar.s.hands_spread).toFixed(1)
+                onActivated: (i) => bar.engine.set("hands_spread", values[i])
+                width: 86
+            }
+            Label { text: "Hit" }
+            Box {
+                readonly property var values: [1.0, 1.2, 1.35, 1.5, 1.75, 2.0]
+                model: values.map((v) => "×" + v.toFixed(2))
+                currentIndex: values.indexOf(bar.s.hands_hit_scale)
+                displayText: "×" + Number(bar.s.hands_hit_scale).toFixed(2)
+                onActivated: (i) => bar.engine.set("hands_hit_scale", values[i])
+                width: 100
+            }
+            CheckBox {
+                text: "Areas"
+                height: bar.target
+                checked: bar.s.handpan_show_hit
+                onToggled: bar.engine.set("handpan_show_hit", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            CheckBox {
+                text: "Degrees"
+                height: bar.target
+                checked: bar.s.hands_show_degrees
+                onToggled: bar.engine.set("hands_show_degrees", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+        }
+        // The pad surfaces: the velocity from the distance, the bend
         Group {
             visible: !bar.keygrid
             Label { text: "Velocity" }
@@ -203,7 +283,7 @@ Rectangle {
             }
         }
         Group {
-            visible: bar.keygrid
+            visible: bar.keygrid || bar.hands
             Label { text: "Scale" }
             Box {
                 model: bar.engine.scaleNames
@@ -259,7 +339,7 @@ Rectangle {
             }
         }
         Group {
-            visible: bar.keygrid
+            visible: bar.keygrid || bar.hands
             Label { text: "Octave" }
             Btn { text: "−"; onClicked: bar.engine.set("octave", bar.s.octave - 1) }
             Label { text: bar.s.octave; color: bar.theme.text; width: 16; horizontalAlignment: Text.AlignHCenter }

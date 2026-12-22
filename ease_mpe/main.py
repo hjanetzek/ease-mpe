@@ -24,8 +24,8 @@ from .expression import MapError, parse_map
 from .instrument import Instrument
 from .scaler import SCALES
 from .pads import HANDPAN_SCALES
-from .settings import (DRUM_SHAPES, LAYOUTS, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, Settings, SettingsError,
-                       Y_MODES, parse_channels)
+from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, LAYOUTS, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, Settings,
+                       SettingsError, Y_MODES, parse_channels)
 from .touch import ScriptError, parse_touch
 
 DEFAULT_CLIENT = "ease-mpe"
@@ -59,7 +59,9 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "drum_rows", "drum_gap", "drum_shape", "drum_base", "drum_notes", "handpan_scale", "handpan_transpose",
                 "handpan_slap", "pad_velocity", "pad_velocity_centre", "pad_velocity_edge", "pad_timbre_centre",
                 "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range", "drum_hit_scale",
-                "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin", "touch_rings", "touch_ring_labels")
+                "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin", "touch_rings", "touch_ring_labels",
+                "hands_assign", "hands_row_offset", "hands_rows", "hands_size", "hands_spread", "hands_arc",
+                "hands_thumb", "hands_hit_scale", "hands_show_degrees")
 
 
 NO_CHANNEL = -1
@@ -114,7 +116,8 @@ def build_parser() -> argparse.ArgumentParser:
     sf = p.add_argument_group("what is played: the keygrid, drum pads or a handpan")
     sf.add_argument("--mode", dest="surface", default=d.surface, choices=SURFACES,
                     help="keygrid: the isomorphic grid; drums: a grid of pads, CC74 from the distance to the pad "
-                         "centre; handpan: a ding and a ring of tone fields")
+                         "centre; handpan: a ding and a ring of tone fields; hands: rows of two five-finger "
+                         "clusters in key (--scale, --tonic, --octave)")
     sf.add_argument("--drum-columns", type=int, default=d.drum_columns, help="drums: pads per row")
     sf.add_argument("--drum-rows", type=int, default=d.drum_rows, help="drums: rows of pads")
     sf.add_argument("--drum-gap", type=float, default=d.drum_gap, help="drums: the gap, a part of a pad cell's side")
@@ -135,6 +138,25 @@ def build_parser() -> argparse.ArgumentParser:
     sf.add_argument("--handpan-show-hit", action="store_true", help="handpan: outline the fields' active areas")
     sf.add_argument("--handpan-fill", action="store_true",
                     help="handpan: a slightly elliptical pan filling more of a wide or tall window")
+    sf.add_argument("--hands-assign", default=d.hands_assign, choices=HANDS_ASSIGNS,
+                    help="hands: consecutive (left little..thumb degrees 1-5, right thumb..little 6-10), mirror "
+                         "(two five-finger positions, the left an octave lower), mirror-symmetric (each hand from "
+                         "the thumb outwards 1-5, the left an octave lower)")
+    sf.add_argument("--hands-row-offset", default=d.hands_row_offset, metavar="OFFSET",
+                    help="hands: from row to row: octave (the scale's period), fifth, fourth or N scale degrees")
+    sf.add_argument("--hands-rows", type=int, default=d.hands_rows, help="hands: rows of hand pairs (1..4)")
+    sf.add_argument("--hands-size", type=float, default=d.hands_size,
+                    help="hands: the fingertips' distance, a part of the shorter side (shrunk to fit)")
+    sf.add_argument("--hands-spread", type=float, default=d.hands_spread,
+                    help="hands: the thumbs' distance in fingertip distances")
+    sf.add_argument("--hands-arc", type=float, default=d.hands_arc,
+                    help="hands: the fingertips' curvature (0 a line, 1 a relaxed hand, 2)")
+    sf.add_argument("--hands-thumb", type=float, default=d.hands_thumb,
+                    help="hands: the thumb's offset, lower and further in (0.5..2)")
+    sf.add_argument("--hands-hit-scale", type=float, default=d.hands_hit_scale,
+                    help="hands: the fields' active areas in their drawn radii (1..3; overlaps go to the nearest)")
+    sf.add_argument("--hands-show-degrees", action=argparse.BooleanOptionalAction, default=d.hands_show_degrees,
+                    help="hands: the scale degree under each note name")
     sf.add_argument("--touch-rings", action=argparse.BooleanOptionalAction, default=d.touch_rings,
                     help="around each touch a ring per expression dimension it sends (Z, CC74, the extra CC, the "
                          "bend as an arc, the velocity's flash); the settings bar's \"Rings\"")
@@ -255,7 +277,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--touch", action=_AppendTouch, metavar="ACTION", dest="touches", default=[],
                    help="a scripted touch, repeatable, run in order: \"down id=1 x=0.3 y=0.5\", \"move id=1 cell=3,2 "
                         "fx=0.7\", \"glide id=1 x=0.5 y=0.5 ms=300 steps=10\", \"up id=1\", \"tap cell=0,0\", "
-                        "\"wait 200\" (x/y normalised, y from the top; cell=C,R 0-based, row 0 at the bottom)")
+                        "\"wait 200\" (x/y normalised, y from the top; cell=C,R 0-based, row 0 at the bottom; "
+                        "the handpan and the hands: cell=I,0 field I, the hands' I = row * 10 + hand * 5 + finger, "
+                        "hand 0 left, finger 0 the thumb)")
     r.add_argument("--touch-delay", type=float, default=0.5, help="seconds before the first --touch")
     r.add_argument("--touch-gap", type=float, default=0.05, help="seconds between the --touch actions")
     r.add_argument("--quit-when-done", action="store_true",

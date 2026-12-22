@@ -62,7 +62,7 @@ SAMPLES = 4096
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
-DISPLAY_KEYS = ("touch_rings", "touch_ring_labels")
+DISPLAY_KEYS = ("touch_rings", "touch_ring_labels", "hands_show_degrees")
 """Settings only the surfaces' drawing reads: changing them keeps the held notes."""
 CHANNEL_KEYS = ("mode", "master", "member_count", "member_channels", "exclude_channels", "channel",
                 "send_config", "bend_range", "master_bend_range", "channel_bend_range")
@@ -162,7 +162,7 @@ class Instrument:
                            sc.STEPS if in_key else sc.SEMITONES)
         self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside)
         self.pads = pd.build_surface(s, self.aspect)
-        """The pads (pads.PadSurface) on the drums and handpan surfaces, None on the keygrid."""
+        """The pads (pads.PadSurface) on the drums, handpan and hands surfaces, None on the keygrid."""
         self.midi = make_out(self._tap, s)
         if self.native is not None:
             self.native.set_table(self.grid, s, self.pads)
@@ -473,7 +473,8 @@ class Instrument:
         timbre = pd.timbre(s, e)
         extra = pd.angle_value(a) if s.pad_angle_cc is not None else None
         note = pad.note
-        bend = bend_value(0.0, self.midi.bend_range)
+        detune = pad.detune / 10000  # the hands' microtonal fields start bent (model.c pad_down)
+        bend = bend_value(detune, self.midi.bend_range)
         velocity = pd.distance_velocity(s, e) if s.pad_velocity == PAD_VELOCITY_DISTANCE else self._velocity(event)
         if self.velocity_curve is not None:
             velocity = max(1, min(127, int(self.velocity_curve(event, velocity))))
@@ -483,7 +484,7 @@ class Instrument:
         if stolen is not None and stolen in self.touches:
             self.touches[stolen].stolen = True
         self.touches[event.id] = ActiveTouch(event.id, Cell(pad.index, 0, float(note), pad.role), channel, note, lx,
-                                             ly, event.x, event.y, event.x, event.y, float(note), bend, timbre,
+                                             ly, event.x, event.y, event.x, event.y, float(note) + detune, bend, timbre,
                                              pressure or 0, velocity, pad=pad.index, distance0=d, distance=d, angle=a,
                                              extra=extra, expression0=e, expression=e, zf=zf)
         self._changed("touches")
@@ -498,7 +499,7 @@ class Instrument:
         t.expression = e
         t.angle = pd.angle(pad, lx, ly)
         timbre = pd.timbre(s, e)
-        semitones = pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e)
+        semitones = pad.detune / 10000 + pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e)
         t.pitch = t.note + semitones
         t.bend = bend_value(semitones, self.midi.bend_range)
         extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
@@ -615,7 +616,7 @@ class Instrument:
             pitches = [p for _, p in touches]
             if self.pads is not None:
                 for pad in self.pads.pads:
-                    if pad.note is not None and any(abs(pad.note - p) <= LIT_TOLERANCE for p in pitches):
+                    if pad.note is not None and any(abs(pad.pitch - p) <= LIT_TOLERANCE for p in pitches):
                         result[(pad.index, 0)] = "sounding"
                 for cell, _ in touches:
                     result[cell] = "held"

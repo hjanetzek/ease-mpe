@@ -148,8 +148,11 @@ typedef struct easempe_pad {
     int32_t shape;              /* enum easempe_pad_shape */
     int32_t note;               /* 0..127, EASEMPE_NONE: silent (a touch there plays nothing) */
     int32_t hit;                /* enum easempe_pad_hit (0: a field) */
-    int32_t reserved;
+    int32_t detune;             /* the pitch above note in 1/EASEMPE_PAD_DETUNE_UNIT semitone, at most one
+                                 * semitone either way: the note starts with that bend (the hands'
+                                 * microtonal scales; took the reserved field of ABI 2's first build) */
 } easempe_pad;
+#define EASEMPE_PAD_DETUNE_UNIT 10000
 
 /* The pads' hit test and expression (ease_mpe.settings: the pad_* settings; pads.py "Expression"):
  * the distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root, 1 on the drawn edge,
