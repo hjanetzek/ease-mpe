@@ -1,6 +1,11 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-22):**
+- **Played on the Duet (2026-12-22):** hands, the rotation and the calibration work (calibration
+  confirmed by the user). **Open, for later: the stacking of the rows.** With the default fan
+  (2.0) the rows hang like branches of a V and leave a large empty triangle between the hands at
+  the bottom (screenshot of the user's 3-row chromatic setup); the rows should interlock better.
+  The expression rings could be a bit smaller (user: "can be tweaked later").
 - **Hands** (branch `touch-debug`, the user's idea from the handpan): `--mode hands`, an
   ergonomic in-key layout of two mirrored five-finger clusters per row (fingertip fields:
   index, middle, ring on an arc, the little finger lower and out, the thumb lower and in), 1..4
