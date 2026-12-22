@@ -5,14 +5,25 @@
   ergonomic in-key layout of two mirrored five-finger clusters per row (fingertip fields:
   index, middle, ring on an arc, the little finger lower and out, the thumb lower and in), 1..4
   rows (default 3) stacked from the bottom. Options to try (settings bar and CLI, saved; state
-  version 6): `--hands-assign consecutive|mirror|mirror-symmetric`, `--hands-row-offset
-  octave|fifth|fourth|N`, `--hands-rows`, `--hands-size` (shrunk to fit), `--hands-spread`,
-  `--hands-arc`, `--hands-thumb`, `--hands-hit-scale`, `--hands-show-degrees`. Microtonal scales
-  via a per-field detune (`easempe_pad.detune` in the former reserved field; ABI 2). The
-  calibration from three touches (little, middle, thumb) is prepared (`pads.calibration_geometry`,
-  `hands_calibration`), not built. Checked: layout, notes (major, pentatonic, 17-TET), hit tests,
-  byte parity Python / C (scripts, fuzz, mappings, the app headless and offscreen), a GUI test,
-  offscreen screenshots at 1280×800. **Not yet played on the Duet.**
+  version 7): `--hands-assign consecutive|mirror|mirror-symmetric`, `--hands-row-offset
+  octave|fifth|fourth|N`, `--hands-rows`, `--hands-size` (shrunk to fit), `--hands-rotate`,
+  `--hands-spread` (the gap between the hands), `--hands-row-fan`, `--hands-arc`, `--hands-thumb`,
+  `--hands-hit-scale`, `--hands-show-degrees`. Microtonal scales via a per-field detune
+  (`easempe_pad.detune` in the former reserved field; ABI 2). **Played on the Duet
+  (2026-12-22):** "looking good; the hands could be more rotated towards each other, much space
+  between the thumbs". Since then: the hands turned towards each other (default 20°), the
+  thumbs side by side in the highest row (gap 0.3 pitches), the rows in a V (fan 2) so they
+  interlock (1280×800: 74 px fields with 3 rows, 63 px with 4; before 70 / 53), and the
+  **calibration** ("Calibrate", `ease-mpe-ctl calibrate`): little finger, middle finger and thumb
+  held still a second; the hand's size, turn and thumb in mm (evdev resolution or screen DPI),
+  saved, "Reset"; a calibrated hand keeps its size, the rows that don't fit are left out (status
+  line); nothing plays meanwhile (native: the engine disabled, the touches from its sample ring).
+  Checked: layout (symmetry, gaps, no overlaps, fit), notes, hit tests, the calibration (roles
+  in any order, either hand, turns, mm, persistence, reset, timeout, no MIDI on both paths), byte
+  parity Python / C with the new geometry, a GUI test with real touch events, offscreen
+  screenshots at 1280×800. **Not yet played on the Duet: the turned layout and the calibration.**
+  The Duet's saved settings.json holds the first version's `hands_spread` 1.6 (then the thumbs'
+  centre distance, now the gap): set it to 0.3 there.
 - **Touch debug view and expression mapping** (branch `touch-debug`): key D / "Debug" /
   `--touch-debug [overlay|panel]`: the raw contact values per finger over the last seconds
   (pressure, touch major / minor, area, widths, orientation, position; the pads' distances, the

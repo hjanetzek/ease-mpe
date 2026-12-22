@@ -13,6 +13,7 @@ import random
 import unittest
 
 from ease_mpe import native
+from ease_mpe import pads as pd
 from ease_mpe.instrument import Instrument
 from ease_mpe.output import RecordingOut
 from ease_mpe.settings import Settings
@@ -125,8 +126,17 @@ PAD_VARIANTS = [
     ({"surface": "hands", "scale": "Bohlen-Pierce", "hands_spread": 4, "hands_arc": 0, "hands_thumb": 2,
       "hands_hit_scale": 2, "pad_timbre_margin": 0.1, "pad_bend": "vertical", "bend_range": 24}, 0.62),
     ({"surface": "hands", "scale": "19-TET", "octave": 8, "hands_size": 0.25, "hands_rows": 1,
-      "hands_calibration": (0.3, 0.05, 0.0, 0.0, -0.25, 0.18), "pad_bend": "horizontal", "mode": "channel",
+      "hands_calibration": (30, 5, 0.0, 0.0, -25, 18), "pad_bend": "horizontal", "mode": "channel",
       "channel": 0, "channel_bend_range": 2}, 2.0),
+    # The turned hands: the old upright geometry, turned far with a gap of 0 and a wide fan,
+    # turned outwards; a calibrated left hand (as a right hand's, mm) with three rows of which
+    # fewer fit
+    ({"surface": "hands", "hands_rotate": 0, "hands_row_fan": 0, "hands_spread": 1.0}, 1280 / 648),
+    ({"surface": "hands", "hands_rotate": 45, "hands_spread": 0, "hands_row_fan": 3, "hands_rows": 4,
+      "pad_bend": "radial"}, 1.6),
+    ({"surface": "hands", "hands_rotate": -15, "hands_row_fan": 0.5, "hands_rows": 2, "hands_arc": 2}, 0.75),
+    ({"surface": "hands", "hands_calibration": (36.5, 14.2, 0.0, 0.0, -33.0, 26.0), "hands_rows": 3,
+      "pad_velocity": "distance"}, 1280 / 648),
 ]
 
 
@@ -615,6 +625,89 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(inst.read_samples(), [])
         finally:
             engine.close()
+
+
+@unittest.skipUnless(available(), "libeasempe not available")
+class CalibrationTest(unittest.TestCase):
+    """The hands' calibration with the native engine: its touches (the device's and injected
+    ones) reach the calibration through the sample ring, nothing plays meanwhile (as on the
+    Python path), the engine plays again after it; the debug view's samples still arrive."""
+
+    def hand(self, at):
+        """A right hand's three touches (little, middle, thumb), mm on the screen."""
+        g = pd.HandGeometry(16.0, 1.0, pd.thumb_offset(1.0), -math.radians(15))
+        lx, ly, mx, my, tx, ty = pd.calibration_touches(g)
+        return [(at[0] + lx, at[1] + ly), at, (at[0] + tx, at[1] + ty)]
+
+    def run_both(self, inject):
+        aspect, height = 1280 / 648, 110.0
+        width = aspect * height
+        points = self.hand((120.0, 45.0))
+        results = []
+        for use_native in (False, True):
+            got = []
+            now = [50.0]
+            engine = native.NativeEngine(sink=lambda t, data: got.append(data)) if use_native else None
+            rec = RecordingOut()
+            try:
+                inst = Instrument(None if use_native else rec, Settings().updated(surface="hands", hands_rows=1))
+                inst.clock = lambda: now[0]
+                inst.set_aspect(aspect)
+                inst.set_surface_mm(height, "evdev")
+                if engine is not None:
+                    inst.attach_native(engine, send_config=False)
+                    engine.set_device_info(native.device_info(7200, 11520, slots=10, resolution=53))
+                    engine.set_transform(native.make_transform())
+                    inst.set_native_enabled(True)
+                inst.set_sampling(True)  # the debug view shown meanwhile
+                inst.start_calibration()
+                if engine is not None and not inject:
+                    events = []
+                    for slot, (x, y) in enumerate(points):
+                        events += [(10, 0, EV_ABS, ABS_MT_SLOT, slot), (10, 0, EV_ABS, ABS_MT_TRACKING_ID, 40 + slot),
+                                   (10, 0, EV_ABS, ABS_MT_POSITION_X, round(x / width * 7200)),
+                                   (10, 0, EV_ABS, ABS_MT_POSITION_Y, round(y / height * 11520))]
+                    engine.feed_events(events + [(10, 0, EV_SYN, SYN_REPORT, 0)])
+                    engine.sync()
+                else:
+                    for i, (x, y) in enumerate(points):
+                        inst.touch(TouchEvent("down", i, x / width, y / height))
+                    if engine is not None:
+                        engine.sync()
+                for _ in range(70):
+                    now[0] += 0.02
+                    inst.poll()
+                self.assertFalse(inst.calibrating, (use_native, inject))
+                samples = inst.read_samples()
+                self.assertGreaterEqual(len([s for s in samples if s["kind"] == "down"]), 3)
+                self.assertTrue(all(not s["playing"] for s in samples))
+                if engine is not None:
+                    engine.sync()
+                self.assertEqual(got, [])
+                self.assertEqual(rec.messages, [])
+                results.append(inst.settings.hands_calibration)
+                # Playing again: a new touch on a field
+                inst.touch(TouchEvent("down", 77, *inst.pads.point(7)))
+                if engine is not None:
+                    engine.sync()
+                    self.assertTrue(any(m[0] & 0xF0 == 0x90 for m in got))
+                    self.assertTrue(engine.state()["enabled"])
+                else:
+                    self.assertTrue(any(m[0] & 0xF0 == 0x90 for m in rec.messages))
+            finally:
+                if engine is not None:
+                    engine.close()
+        for a, b in zip(*results):
+            self.assertAlmostEqual(a, b, delta=0.1)
+        g = pd.calibration_geometry(results[1])
+        self.assertAlmostEqual(g.pitch, 16.0, delta=0.1)
+        self.assertAlmostEqual(g.rotate, 15.0, delta=0.5)
+
+    def test_device_touches(self):
+        self.run_both(inject=False)
+
+    def test_injected_touches(self):
+        self.run_both(inject=True)
 
 
 @unittest.skipUnless(available(), "libeasempe not available")

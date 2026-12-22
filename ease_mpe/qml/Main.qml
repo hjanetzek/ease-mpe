@@ -107,6 +107,16 @@ ApplicationWindow {
         anchors.fill: keyGrid
     }
 
+    // The hands' calibration over the playing surface (while it runs; the touches go through)
+    HandCalibration {
+        id: handCalibration
+        objectName: "handCalibration"
+        z: 3
+        engine: ease
+        theme: easeTheme
+        anchors.fill: padSurface
+    }
+
     // The touch debug view: over the playing surface (the overlay) or over everything but the
     // status line (the panel; the surface doesn't play meanwhile)
     TouchDebug {

@@ -3,7 +3,8 @@
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
 // drums, handpan, hands; per surface its own settings, the handpan's and the hands' hit areas, the
-// hands' notes, rows, row spacing, size and spread, the pads' curve and timbre margin); the
+// hands' notes, rows, row spacing, size, rotation, gap and fan, their calibration, the pads'
+// curve and timbre margin); the
 // keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode,
 // out-of-scale cells shown or hidden, snap; the touches' expression rings and their values. The
 // controls wrap into more rows on narrow windows; every one is at least theme.touchTarget high. The
@@ -192,13 +193,33 @@ Rectangle {
                 width: 104
             }
         }
-        // The hands' size (the fingertips' distance, of the shorter side; shrunk to fit), the
-        // thumbs' distance, the hit areas, the degrees on the fields
+        // The hands' geometry: the size (the fingertips' distance, of the shorter side; shrunk to
+        // fit) and the rotation, or the calibration instead; the gap between the hands, the rows'
+        // fan
         Group {
             visible: bar.hands
-            Label { text: "Size" }
+            readonly property bool calibrated: bar.s.hands_calibration !== null && bar.s.hands_calibration !== undefined
+            Btn {
+                objectName: "handsCalibrateButton"
+                text: "Calibrate"
+                onClicked: bar.engine.startCalibration("auto")
+            }
+            Label {
+                objectName: "handsCalibratedLabel"
+                visible: parent.calibrated
+                text: "✓ calibrated"
+                color: bar.theme.held
+            }
+            Btn {
+                objectName: "handsResetCalibrationButton"
+                visible: parent.calibrated
+                text: "Reset"
+                onClicked: bar.engine.resetCalibration()
+            }
+            Label { text: "Size"; visible: !parent.calibrated }
             Box {
                 objectName: "handsSizeBox"
+                visible: !parent.calibrated
                 readonly property var values: [0.1, 0.12, 0.15, 0.18, 0.21, 0.25]
                 model: values.map((v) => (v * 100).toFixed(0) + "%")
                 currentIndex: values.indexOf(bar.s.hands_size)
@@ -206,15 +227,41 @@ Rectangle {
                 onActivated: (i) => bar.engine.set("hands_size", values[i])
                 width: 92
             }
-            Label { text: "Spread" }
+            Label { text: "Rotate"; visible: !parent.calibrated }
             Box {
-                readonly property var values: [1.0, 1.3, 1.6, 2.0, 2.5, 3.0, 4.0]
+                objectName: "handsRotateBox"
+                visible: !parent.calibrated
+                readonly property var values: [0, 10, 15, 20, 25, 30, 40]
+                model: values.map((v) => v + "°")
+                currentIndex: values.indexOf(bar.s.hands_rotate)
+                displayText: Number(bar.s.hands_rotate).toFixed(0) + "°"
+                onActivated: (i) => bar.engine.set("hands_rotate", values[i])
+                width: 86
+            }
+            Label { text: "Gap" }
+            Box {
+                objectName: "handsSpreadBox"
+                readonly property var values: [0.0, 0.2, 0.3, 0.5, 1.0, 1.5, 2.0, 3.0]
                 model: values.map((v) => v.toFixed(1))
                 currentIndex: values.indexOf(bar.s.hands_spread)
                 displayText: Number(bar.s.hands_spread).toFixed(1)
                 onActivated: (i) => bar.engine.set("hands_spread", values[i])
                 width: 86
             }
+            Label { text: "Fan" }
+            Box {
+                objectName: "handsFanBox"
+                readonly property var values: [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+                model: values.map((v) => v.toFixed(1))
+                currentIndex: values.indexOf(bar.s.hands_row_fan)
+                displayText: Number(bar.s.hands_row_fan).toFixed(1)
+                onActivated: (i) => bar.engine.set("hands_row_fan", values[i])
+                width: 86
+            }
+        }
+        // The hit areas, the degrees on the fields
+        Group {
+            visible: bar.hands
             Label { text: "Hit" }
             Box {
                 readonly property var values: [1.0, 1.2, 1.35, 1.5, 1.75, 2.0]

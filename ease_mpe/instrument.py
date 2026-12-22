@@ -31,7 +31,8 @@ Expression (doc/ARCHITECTURE.md "Expression"):
 The host's API (doc/EMBEDDING.md): ``Instrument(output, settings)``; ``touch(event)`` (or a
 ``TouchSource`` connected to it); ``apply_settings(**changes)``, ``apply_channel_mode(dict)``;
 ``output`` (swappable at runtime); ``to_dict()`` / ``from_dict()``; ``add_listener(fn)`` for
-change notifications ("cells", "touches", "settings", "midi", "output", "playable"); ``playable``
+change notifications ("cells", "touches", "settings", "midi", "output", "playable", "calibration");
+``playable``
 (False: no engine takes the notes, the grid plays silently); ``attach_native(engine)``: the native
 realtime path (native.py, doc/NATIVE.md) plays instead, fed with this instrument's table. Every
 public method takes
@@ -46,6 +47,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
+from . import calibration as cal
 from . import expression as ex
 from . import pads as pd
 from . import scaler as sc
@@ -53,7 +55,7 @@ from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
 from .output import MidiOut, TapOut, as_output
-from .settings import IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, Settings, Y_ABSOLUTE
+from .settings import IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, Settings, SettingsError, Y_ABSOLUTE
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
 
 MIDI_LOG = 64
@@ -134,7 +136,7 @@ class Instrument:
         self.settings = settings or Settings()
         self.listeners: list[Listener] = []
         """Called with what changed: "cells" (the layout), "touches", "settings", "midi",
-        "output", "playable" (playable changed)."""
+        "output", "playable" (playable changed), "calibration" (the hands' calibration)."""
         self.monitor: Callable[[bytes, str], None] | None = None
         """Called with every message sent and its description (the MIDI monitor)."""
         self.velocity_curve: VelocityCurve | None = None
@@ -149,6 +151,18 @@ class Instrument:
         self._samples: deque[dict] = deque(maxlen=SAMPLES)
         self.aspect = 1.0
         """The playing surface's width / height in pixels (set_aspect): the pads' geometry."""
+        self.surface_mm: float | None = None
+        """The playing surface's height in mm (set_surface_mm; None: unknown, pads.DEFAULT_SURFACE_MM):
+        the hands' calibration in surface units."""
+        self.mm_source = "default"
+        """Where surface_mm comes from: "evdev", "screen" or "default"."""
+        self.calibration: cal.HandCalibration | None = None
+        """The hands' calibration while it runs (start_calibration): nothing plays meanwhile."""
+        self.calibration_note = ""
+        """The last calibration's outcome for the status line ("" none)."""
+        self._native_enabled = True
+        self.clock: Callable[[], float] = time.monotonic
+        """The calibration's clock (seconds; tests replace it)."""
         self._output = as_output(output)
         self._tap = TapOut(self._output, self._sent)
         self._build()
@@ -161,7 +175,7 @@ class Instrument:
         scaler = sc.Scaler(sc.SCALES[s.scale], s.tonic, s.octave, s.row_offset, s.row_unit,
                            sc.STEPS if in_key else sc.SEMITONES)
         self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside)
-        self.pads = pd.build_surface(s, self.aspect)
+        self.pads = pd.build_surface(s, self.aspect, self.surface_mm)
         """The pads (pads.PadSurface) on the drums, handpan and hands surfaces, None on the keygrid."""
         self.midi = make_out(self._tap, s)
         if self.native is not None:
@@ -181,9 +195,135 @@ class Instrument:
             self._build()
             self._changed("cells")
 
+    def set_surface_mm(self, height_mm: float | None, source: str = "screen") -> None:
+        """The surface's height in mm (the bridge gives it from the touch device's resolution or
+        the screen's DPI): a calibrated hands layout is laid out again (held notes end) when it
+        changed by more than 0.5 %."""
+        with self.lock:
+            if height_mm is not None and not height_mm > 0:
+                height_mm = None
+            self.mm_source = source if height_mm is not None else "default"
+            old = self.surface_mm
+            if old == height_mm or (old is not None and height_mm is not None
+                                    and abs(height_mm - old) <= 5e-3 * old):
+                return
+            self.surface_mm = height_mm
+            if self.settings.surface == "hands" and self.settings.hands_calibration is not None:
+                self.release_all()
+                self._build()
+                self._changed("cells")
+
     @property
     def surface(self) -> str:
         return self.settings.surface
+
+    # The hands' calibration (calibration.py)
+
+    @property
+    def calibrating(self) -> bool:
+        return self.calibration is not None
+
+    def start_calibration(self, hand: str = "auto", timeout: float = cal.TIMEOUT) -> None:
+        """Start the hands' calibration: held notes end, nothing plays until it ends (the native
+        engine disabled, its touches read from its sample ring); the touches go to it. ``hand``:
+        "auto", "right" or "left". SettingsError off the hands surface."""
+        with self.lock:
+            if self.settings.surface != "hands":
+                raise SettingsError("calibrate: on the hands surface (--mode hands)")
+            if hand not in pd.CALIBRATION_HANDS:
+                raise SettingsError(f"calibrate: hand {', '.join(pd.CALIBRATION_HANDS)}")
+            self.release_all()
+            height = self.surface_mm or pd.DEFAULT_SURFACE_MM
+            self.calibration = cal.HandCalibration((self.aspect * height, height), hand,
+                                                   self.clock(), timeout,
+                                                   mm_source=self.mm_source)
+            self.calibration_note = ""
+            if self.native is not None:
+                self.native.enable(False)
+                self.native.set_sampling(True)
+                self.native.read_samples()  # what came before
+            self._changed("calibration")
+
+    def cancel_calibration(self) -> None:
+        """End the calibration without a result."""
+        with self.lock:
+            if self.calibration is not None:
+                self.calibration.cancel()
+                self._end_calibration()
+
+    def reset_calibration(self) -> Settings:
+        """Back to the manual geometry (hands_size, hands_rotate, hands_thumb)."""
+        with self.lock:
+            self.calibration_note = ""
+            self._changed("calibration")
+            return self.apply_settings(hands_calibration=None)
+
+    def calibration_info(self) -> dict:
+        """The calibration's state (calibration.HandCalibration.info; {"active": False, "note"} when
+        none runs)."""
+        with self.lock:
+            if self.calibration is None:
+                return {"active": False, "phase": "", "note": self.calibration_note,
+                        "calibrated": self.settings.hands_calibration is not None}
+            info = self.calibration.info(self.aspect, self.settings.hands_arc)
+            info["note"] = self.calibration_note
+            info["calibrated"] = self.settings.hands_calibration is not None
+            return info
+
+    def _calibration_touch(self, kind: str, key, x, y) -> None:
+        self.calibration.touch(kind, key, x, y, self.clock())
+        self._changed("calibration")
+
+    def _calibration_tick(self) -> None:
+        c = self.calibration
+        if c is None:
+            return
+        if self.native is not None:
+            self._drain_native()
+        if c.tick(self.clock()):
+            self._changed("calibration")
+        if c.finished:
+            self._end_calibration()
+
+    def _end_calibration(self) -> None:
+        c = self.calibration
+        self.calibration = None
+        if self.native is not None:
+            self._drain_native()
+            self.native.set_sampling(self._sampling)
+            self.native.enable(self._native_enabled)
+        if c.phase == cal.DONE and c.result is not None:
+            hand, values = c.result
+            g = pd.calibration_geometry(values, self.settings.hands_arc)
+            self.apply_settings(hands_calibration=tuple(round(v, 2) for v in values))
+            self.calibration_note = (f"Hands calibrated ({hand} hand, {c.mm_source}): fingertips {g.pitch:.1f} mm "
+                                     f"apart, turned {g.rotate:.0f}°")
+        elif c.phase == cal.TIMED_OUT:
+            self.calibration_note = "Hands calibration: timed out (three fingers held still for a second)"
+        else:
+            self.calibration_note = ""
+        self._changed("calibration")
+        self._changed("settings")
+
+    def set_native_enabled(self, enabled: bool) -> None:
+        """The native engine plays (the screen is shown and on top); while calibrating it stays off
+        and takes this when the calibration ends."""
+        with self.lock:
+            self._native_enabled = bool(enabled)
+            if self.native is not None and self.calibration is None:
+                self.native.enable(self._native_enabled)
+
+    def _drain_native(self) -> None:
+        """The native engine's samples: to the calibration (while it runs) and, while sampling, kept
+        for read_samples (one reader of the engine's ring: this)."""
+        samples = self.native.read_samples()
+        if self.calibration is not None:
+            for smp in samples:
+                if smp["kind"] in (UP, CANCEL) or smp["x"] is not None:
+                    self.calibration.touch(smp["kind"], (smp["device"], smp["id"]), smp["x"], smp["y"],
+                                           self.clock())
+        if self._sampling:
+            self._samples.extend(samples)
 
     def start(self) -> None:
         """The MPE zone configuration (at the start, after the zone changed, and for a synth
@@ -210,7 +350,9 @@ class Instrument:
             self.native = engine
             self._native_seq = -1
             engine.set_table(self.grid, self.settings, self.pads)
-            engine.set_sampling(self._sampling)
+            engine.set_sampling(self._sampling or self.calibration is not None)
+            if self.calibration is not None:
+                engine.enable(False)
             if send_config:
                 self.start()
             engine.sync()
@@ -235,6 +377,7 @@ class Instrument:
         "touches" / "midi". Call it at the frame rate (the bridge's timer does). True if the
         touches changed."""
         with self.lock:
+            self._calibration_tick()
             if self.native is None:
                 return False
             for _, data in self.native.read_monitor():
@@ -287,6 +430,8 @@ class Instrument:
             new = self.settings.updated(**changes)
             if new == self.settings:
                 return new
+            if self.calibration is not None and new.surface != "hands":
+                self.cancel_calibration()
             old = self.settings
             if all(getattr(old, k) == getattr(new, k) for k in old.as_dict() if k not in DISPLAY_KEYS):
                 # Only how the touches are drawn: the notes play on
@@ -374,6 +519,12 @@ class Instrument:
 
     def touch(self, event: TouchEvent) -> None:
         with self.lock:
+            if self.calibration is not None and self.native is None:
+                # Calibrating: the touches go to it, nothing plays
+                self._calibration_touch(event.kind, event.id, event.x, event.y)
+                if self._sampling:
+                    self._samples.append(self._sample(event))
+                return
             if self.native is not None:
                 self.native.touch(event.kind, event.id, event.x, event.y, event.pressure, event.size, event.minor,
                                   event.time)
@@ -400,7 +551,7 @@ class Instrument:
             if not on:
                 self._samples.clear()
             if self.native is not None:
-                self.native.set_sampling(self._sampling)
+                self.native.set_sampling(self._sampling or self.calibration is not None)
 
     @property
     def sampling(self) -> bool:
@@ -414,7 +565,7 @@ class Instrument:
         None where unknown), the native engine's or the Python path's, oldest first."""
         with self.lock:
             if self.native is not None:
-                return self.native.read_samples()
+                self._drain_native()
             out = list(self._samples)
             self._samples.clear()
             return out
@@ -695,9 +846,13 @@ class Instrument:
             if self.pads is not None:
                 cells = [[f"{p.label or p.kind}:{p.info()['name'] or '-'}:{p.role}"
                           + marks.get(lit.get((p.index, 0), ""), "") for p in self.pads.pads]]
-                return {"settings": self.settings.as_dict(), "zone": self.midi.zone(), "surface": self.surface,
-                        "aspect": self.aspect, "cells": cells, "touches": self.touches_info(),
-                        "midi": [f"{h}  {d}" for h, d in self.midi_log]}
+                state = {"settings": self.settings.as_dict(), "zone": self.midi.zone(), "surface": self.surface,
+                         "aspect": self.aspect, "cells": cells, "touches": self.touches_info(),
+                         "midi": [f"{h}  {d}" for h, d in self.midi_log]}
+                if self.pads.kind == "hands":
+                    state["hands"] = dict(self.pads.fit, surface_mm=self.surface_mm, mm_source=self.mm_source,
+                                          calibrating=self.calibration is not None)
+                return state
             rows = []
             for row in reversed(range(self.grid.rows)):
                 line = []

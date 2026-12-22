@@ -52,6 +52,8 @@ COMMANDS = {
     "config": "config: send the MPE configuration again (for a synth connected after the start)",
     "set": "set KEY=VALUE ...: change settings (e.g. {\"cmd\": \"set\", \"scale\": \"minor\", \"tonic\": \"D\"})",
     "settings": "settings: the current settings",
+    "calibrate": "calibrate [action=start|cancel|reset|status] [hand=auto|right|left] [wait=true]: the hands' "
+                 "calibration (start: three fingers held still; wait: answer when it ends)",
     "dump": "dump: the state (the --dump JSON)",
     "screenshot": "screenshot path=PATH: grab the window to a PNG (not with --no-gui)",
     "help": "help: the commands",
@@ -184,6 +186,42 @@ class Controller:
         self._last.pop(touch_id, None)
         self.source.up(touch_id, *pos)
 
+    def _calibrate(self, request) -> Callable[[Callable], None]:
+        action = str(request.get("action", "start"))
+        hand = str(request.get("hand", "auto"))
+        wait = request.get("wait") in (True, 1, "1", "true", "yes")
+        inst = self.instrument
+        if action not in ("start", "cancel", "reset", "status"):
+            raise ScriptError("calibrate: action start, cancel, reset or status")
+        if action == "start":
+            if inst.settings.surface != "hands":
+                raise ScriptError("calibrate: on the hands surface (set surface=hands)")
+            from .pads import CALIBRATION_HANDS
+            if hand not in CALIBRATION_HANDS:
+                raise ScriptError(f"calibrate: hand {', '.join(CALIBRATION_HANDS)}")
+
+        def info():
+            return {"calibration": inst.calibration_info(), "hands_calibration": inst.settings.hands_calibration}
+
+        def run(answer):
+            if action == "start":
+                inst.start_calibration(hand)
+            elif action == "cancel":
+                inst.cancel_calibration()
+            elif action == "reset":
+                inst.reset_calibration()
+            if not (wait and action == "start"):
+                answer(info())
+                return
+
+            def check():
+                if inst.calibrating:
+                    self._later(0.05, check)
+                else:
+                    answer(info())
+            check()
+        return run
+
     def _prepare(self, request) -> Callable[[Callable], None]:
         if not isinstance(request, dict):
             raise ScriptError("a request is a JSON object with \"cmd\"")
@@ -249,6 +287,8 @@ class Controller:
             return apply
         if cmd == "settings":
             return lambda answer: answer({"settings": self.instrument.settings.as_dict()})
+        if cmd == "calibrate":
+            return self._calibrate(request)
         if cmd == "dump":
             return lambda answer: answer({"state": ease_state.full_state(self.instrument)})
         if cmd == "screenshot":

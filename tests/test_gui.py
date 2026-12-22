@@ -224,6 +224,81 @@ class SurfaceTest(unittest.TestCase):
             qInstallMessageHandler(previous)
         self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
 
+    def test_hands_calibration(self):
+        """The calibration from the settings bar: the overlay shows, three touches held a second
+        (real touch events on the surface) fill the progress ring, nothing plays, the layout takes
+        the hand's size and turn; the calibrated label and Reset show, Reset goes back; Cancel ends
+        a calibration. No QML errors."""
+        import math
+        from PySide6.QtCore import qInstallMessageHandler
+        from ease_mpe import pads as pd
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.window.setWidth(1280)
+            self.window.setHeight(800)
+            self.assertTrue(self.bridge.apply({"surface": "hands", "hands_rows": 3}))
+            QTest.qWait(150)
+            before = [(p["cx"], p["cy"]) for p in self.bridge.pads]
+            button = self.find_item("handsCalibrateButton")
+            self.assertIsNotNone(button)
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("handsCalibrateButton"))
+            QTest.qWait(60)
+            self.assertTrue(self.instrument.calibrating)
+            overlay = self.window.findChild(QtQuick.QQuickItem, "handCalibration")
+            self.assertTrue(overlay.isVisible())
+            self.sent.clear()
+            # A right hand, fingertips 70 px apart, turned 15 degrees, its middle finger at 700, 300
+            pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+            origin = pads.mapToScene(pads.boundingRect().topLeft())
+            g = pd.HandGeometry(70.0, 1.0, pd.thumb_offset(1.0), -math.radians(15))
+            lx, ly, mx, my, tx, ty = pd.calibration_touches(g)
+            points = [QPoint(round(origin.x() + 700 + dx), round(origin.y() + 300 + dy))
+                      for dx, dy in ((lx, ly), (0, 0), (tx, ty))]
+            device = QTest.createTouchDevice()
+            QTest.touchEvent(self.window, device).press(0, points[0]).press(1, points[1]).press(2, points[2]).commit()
+            QTest.qWait(400)
+            self.assertEqual(self.bridge.calibration["phase"], "holding")
+            self.assertEqual(sorted(f["finger"] for f in self.bridge.calibration["fingers"]),
+                             ["little", "middle", "thumb"])
+            self.assertEqual(len(self.bridge.calibration["fields"]), 5)
+            self.assertIsNotNone(self.find_item("calibrationRing"))
+            QTest.qWait(900)
+            self.assertFalse(self.instrument.calibrating)
+            QTest.touchEvent(self.window, device).release(0, points[0]).release(1, points[1]).release(2, points[2]).commit()
+            QTest.qWait(80)
+            self.assertEqual(self.notes_on(), [])
+            self.assertFalse(overlay.isVisible())
+            self.assertIsNotNone(self.instrument.settings.hands_calibration)
+            fit = self.instrument.pads.fit
+            self.assertTrue(fit["calibrated"])
+            self.assertAlmostEqual(fit["rotate"], 15.0, delta=1.0)
+            self.assertAlmostEqual(fit["pitch"] * pads.height(), 70.0, delta=1.5)
+            self.assertNotEqual([(p["cx"], p["cy"]) for p in self.bridge.pads], before)
+            self.assertIn("Hands calibrated (right hand", self.bridge.statusText)
+            self.assertIsNotNone(self.find_item("handsCalibratedLabel"))
+            # Playing again
+            QTest.touchEvent(self.window, device).press(5, self.pad_point(7)).commit()
+            QTest.qWait(40)
+            self.assertEqual(len(self.notes_on()), 1)
+            QTest.touchEvent(self.window, device).release(5, self.pad_point(7)).commit()
+            QTest.qWait(40)
+            # Reset: the manual geometry again
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("handsResetCalibrationButton"))
+            QTest.qWait(80)
+            self.assertIsNone(self.instrument.settings.hands_calibration)
+            self.assertEqual([(p["cx"], p["cy"]) for p in self.bridge.pads], before)
+            # Cancel
+            self.assertTrue(self.bridge.startCalibration("left"))
+            QTest.qWait(60)
+            QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("calibrationCancel"))
+            QTest.qWait(60)
+            self.assertFalse(self.instrument.calibrating)
+            self.assertFalse(overlay.isVisible())
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
     def test_pad_curve_and_margin(self):
         """The settings bar's pad curve and timbre margin: shown on the pads without a QML error."""
         from PySide6.QtCore import qInstallMessageHandler

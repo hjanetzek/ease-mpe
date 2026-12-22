@@ -23,6 +23,7 @@ The MIDI output modes (doc/EMBEDDING.md "Output modes"):
 start and after a zone change; off when the host configures the synth itself."""
 
 import dataclasses
+import math
 from dataclasses import dataclass
 
 from .scaler import NOTE_NAMES, SCALES, SEMITONES, STEPS, ScaleError, parse_note_name
@@ -58,12 +59,13 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 6
+STATE_VERSION = 7
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
 "area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels); 6: the hands surface
-(hands_*). An older state gets the newer keys' defaults."""
+(hands_*); 7: the hands turned and fanned (hands_rotate, hands_row_fan), hands_spread the gap
+between the hands, the calibration in mm. An older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -223,8 +225,16 @@ class Settings:
     hands_size: float = 0.15
     """The distance between neighbouring fingertips, a part of the surface's shorter side
     (0.05..0.4; 0.15 about 18 mm on a 10" 1280x800 screen), shrunk until all rows fit."""
-    hands_spread: float = 1.6
-    """The distance between the two hands' thumbs, in fingertip distances (0.8..8)."""
+    hands_spread: float = 0.3
+    """The gap between the two hands' innermost fields (the thumbs) in the highest row, in
+    fingertip distances (0..6)."""
+    hands_rotate: float = 20.0
+    """The hands turned towards each other, degrees (-15..60): the right hand anticlockwise, the
+    left clockwise, about the palm (the fingers point to the middle, the thumbs come closer)."""
+    hands_row_fan: float = 2.0
+    """Each row below the highest this many fingertip distances wider between the hands (0..3; a
+    V: the turned hands of a row interlock with the row below, its thumbs between that row's
+    hands; 0: all rows alike)."""
     hands_arc: float = 1.0
     """The fingertips' curvature (0: on a line, 1: a relaxed hand, up to 2)."""
     hands_thumb: float = 1.0
@@ -234,10 +244,10 @@ class Settings:
     hands_show_degrees: bool = False
     """Display only: the scale degree under the note name."""
     hands_calibration: tuple[float, ...] | None = None
-    """Prepared for a calibration (not built yet): three touches of one hand, the little finger,
-    the middle finger and the thumb (lx, ly, mx, my, tx, ty in parts of the surface's shorter
-    side, y down); the hand's size, tilt and thumb come from them instead of hands_size and
-    hands_thumb (pads.calibration_geometry). None: off."""
+    """The calibration (README "Hands"): three touches of one hand as a right hand's (a left
+    hand's mirrored), the little finger, the middle finger and the thumb (lx, ly, mx, my, tx, ty
+    in mm, y down); the hand's size, rotation and thumb come from them instead of hands_size,
+    hands_rotate and hands_thumb (pads.calibration_geometry). None: off."""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -415,8 +425,12 @@ class Settings:
             raise SettingsError("hands_rows: 1..4")
         if not 0.05 <= self.hands_size <= 0.4:
             raise SettingsError("hands_size: 0.05..0.4 (of the shorter side)")
-        if not 0.8 <= self.hands_spread <= 8:
-            raise SettingsError("hands_spread: 0.8..8 fingertip distances")
+        if not 0 <= self.hands_spread <= 6:
+            raise SettingsError("hands_spread: 0..6 fingertip distances")
+        if not -15 <= self.hands_rotate <= 60:
+            raise SettingsError("hands_rotate: -15..60 degrees")
+        if not 0 <= self.hands_row_fan <= 3:
+            raise SettingsError("hands_row_fan: 0..3 fingertip distances")
         if not 0 <= self.hands_arc <= 2:
             raise SettingsError("hands_arc: 0..2")
         if not 0.5 <= self.hands_thumb <= 2:
@@ -425,8 +439,9 @@ class Settings:
             raise SettingsError("hands_hit_scale: 1..3")
         if self.hands_calibration is not None:
             c = self.hands_calibration
-            if len(c) != 6 or abs(c[0] - c[2]) + abs(c[1] - c[3]) < 1e-3:
-                raise SettingsError("hands_calibration: lx ly mx my tx ty (the little finger, the middle "
+            if len(c) != 6 or not all(math.isfinite(v) for v in c) or \
+                    math.hypot(c[0] - c[2], c[1] - c[3]) < 1 or math.hypot(c[4] - c[2], c[5] - c[3]) < 1:
+                raise SettingsError("hands_calibration: lx ly mx my tx ty in mm (the little finger, the middle "
                                     "finger, the thumb; apart), or none")
         from .pads import HandpanError, parse_handpan
         try:
@@ -515,7 +530,7 @@ def _convert(key: str, value):
         if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
                    "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_timbre_margin", "handpan_hit_scale",
                    "handpan_hit_max", "velocity_curve", "z_in_min", "z_in_max", "z_curve", "z_smooth", "hands_size",
-                   "hands_spread", "hands_arc", "hands_thumb", "hands_hit_scale"):
+                   "hands_spread", "hands_arc", "hands_thumb", "hands_hit_scale", "hands_rotate", "hands_row_fan"):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
                    "touch_rings", "touch_ring_labels", "hands_show_degrees"):

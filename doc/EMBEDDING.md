@@ -66,7 +66,8 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `apply_channel_mode(info, avoid_shared=True, **more)` | zynthian's `mpe_input_mode(chain)` dict as it is ("zynthian's channel modes" below); `more`: other settings in the same change, e.g. `send_config=False` |
 | `playable` | False when no MIDI goes out (channel mode with `channel` None: no engine takes the notes); the grid still plays and lights; listeners get `"playable"` when it changes |
 | `to_dict()` / `from_dict(state)` | the versioned state (below) |
-| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"` |
+| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"`, `"calibration"` |
+| `start_calibration(hand)`, `cancel_calibration()`, `reset_calibration()`, `calibration_info()` | the hands' calibration (README "Hands"): nothing plays while it runs; `poll()` advances it (call it at the frame rate); `set_surface_mm(height)` gives the surface's height in mm, `set_native_enabled(on)` the native engine's on state (kept off while calibrating) |
 | `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` (or the mapped one, `velocity_source`) |
 | `set_sampling(on)` / `read_samples()` | the touch samples for a debug view (README "Touch debug and expression mapping"): every event's raw values and the expression it gave, as dicts; the native engine's ring while attached |
 | `monitor` | `fn(bytes, text)` for every message sent (the bridge uses it for its MIDI monitor) |

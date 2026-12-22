@@ -145,13 +145,18 @@ the thumb .. 4 the little finger), fx/fy inside the pad's box.
 `--mode hands` ("Play: hands") lays out an ergonomic keyboard shaped like two hands: per row a
 cluster of five elliptical fields for each hand, where the fingertips of a relaxed hand rest:
 index, middle and ring finger on an arc with the middle finger highest, the little finger lower
-and a little further out, the thumb lower and further in (towards the other hand). The left
+and a little further out, the thumb lower and further in (towards the other hand). The two hands
+are turned towards each other like two relaxed hands on a table (`--hands-rotate 20` degrees:
+the right hand anticlockwise, the left clockwise, about the palm; the fingers point to the
+middle, the outer fingers rise), and in the highest row the thumbs sit side by side. The left
 cluster is the mirror image of the right; each field leans along its finger (away from the
 palm), and a faint band joins each hand's fields so the two hands read as hands. The fields
 play **in-key notes** of the keygrid's `--scale`, `--tonic` and `--octave` (also microtonal:
 17-TET, 19-TET, Bohlen-Pierce; such a field starts its note with the bend to its pitch), named
 on the field, the tonic in the keygrid's blue; `--hands-show-degrees` ("Degrees") adds the scale
-degree. Rows of hand pairs are stacked from the bottom. Everything the pads have works here: the
+degree. Rows of hand pairs are stacked from the bottom, in a V: each row below is wider between
+the hands (`--hands-row-fan`), so a row's thumbs sit in the space between the lower row's hands
+and the turned rows interlock. Everything the pads have works here: the
 enlarged hit areas (`--hands-hit-scale 1.35`, "Hit", "Areas"), the distance → CC74 with
 `--pad-timbre-margin` and `--pad-curve`, Z (`--map`), the velocity, the bends, the expression
 rings. The options, all in the saved settings (and the first ones in the settings bar):
@@ -166,14 +171,37 @@ rings. The options, all in the saved settings (and the first ones in the setting
   `octave` (the scale's period: 7 degrees in major, 5 in a pentatonic, 17 in 17-TET), a `fifth`
   or a `fourth` (the degrees nearest 7 or 5 semitones: 4 / 3 in major, 3 / 2 in a pentatonic, 10
   / 7 in 17-TET), or a number of scale degrees (1..24).
-- The geometry (manual until a calibration comes): `--hands-size 0.15` ("Size": the distance of
+- The geometry (or a calibration, below): `--hands-size 0.15` ("Size": the distance of
   neighbouring fingertips, a part of the window's shorter side; 0.15 is about 18 mm on a 10"
-  1280×800 screen), shrunk until all rows fit; `--hands-spread 1.6` ("Spread": the thumbs'
-  distance in fingertip distances), `--hands-arc 1` (the fingertips' curvature: 0 a line, up to
-  2), `--hands-thumb 1` (the thumb's offset, lower and further in: 0.5..2).
+  1280×800 screen), shrunk until all rows fit; `--hands-rotate 20` ("Rotate": the hands turned
+  towards each other, -15..60 degrees); `--hands-spread 0.3` ("Gap": the gap between the two
+  hands' innermost fields in the highest row, in fingertip distances, 0..6); `--hands-row-fan 2`
+  ("Fan": each row below that many fingertip distances wider, 0..3; 0: all rows alike);
+  `--hands-arc 1` (the fingertips' curvature: 0 a line, up to 2), `--hands-thumb 1` (the thumb's
+  offset, lower and further in: 0.5..2).
 
-On a 1280×800 window the default (three rows) has fields about 75 px across; when the fields
-get smaller than 44 px (many rows in a small window) the status line says so.
+On a 1280×800 window the default (three rows) has fields about 74 px across (the upright hands
+of the first version: 70 px), four rows about 63 px (53); when the fields get smaller than 44 px
+(many rows in a small window) the status line says so.
+
+**Calibration.** "Calibrate" in the settings bar (or `ease-mpe-ctl calibrate [hand=right|left]`)
+lays a panel over the surface: put the **little finger, the middle finger and the thumb** of one
+hand on the screen, relaxed as when playing, and hold still. With exactly three fingers down a
+ring fills over a second while the overlay shows which touch it took for which finger and the hand
+it derives (five dashed fields); a finger moving more than 6 mm starts the second over, a fourth
+finger waits. Then the hand's size (the fingertips' distance), its turn and the thumb's place
+replace "Size", "Rotate" and the thumb, and are saved (`hands_calibration`: the three points in
+mm, as a right hand's); "✓ calibrated" and "Reset" show in the bar, "Reset" goes back to the manual
+geometry. Nothing plays while the calibration runs; "Cancel" (or 30 s) ends it. Either hand works
+("Either hand": the middle finger is the touch with the widest corner, of the other two the
+reading turned further inwards is taken; a hand turned outwards by more than about 7 degrees
+reads as the other hand, so choose "Right hand" / "Left hand" then, which works at any turn).
+The touches are measured in millimetres: from the touch device's resolution with the native
+engine (evdev), else from the screen's DPI; so the calibration survives window size changes. A
+calibrated hand keeps its size: the rows that don't fit are left out and the status line says how
+many fit ("Hands: calibrated, 2 of 3 rows fit"; only a single row too large for the window is
+shrunk). With `ease-mpe-ctl calibrate action=cancel|reset|status` and `wait=true` (answer when
+it ends) it can be driven over SSH.
 
 The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,
@@ -333,6 +361,7 @@ done:
     {"cmd": "set", "scale": "dorian", "tonic": "D", "layout": "in-key", "row_offset": 3, "row_unit": "steps"}
     {"cmd": "settings"}  {"cmd": "dump"}  {"cmd": "screenshot", "path": "/tmp/s.png"}
     {"cmd": "config"}  {"cmd": "release_all"}  {"cmd": "help"}  {"cmd": "quit"}
+    {"cmd": "calibrate", "hand": "auto", "wait": true}  {"cmd": "calibrate", "action": "reset"}
 
 An optional `"req"` is echoed in the response (`"id"` is the touch id).
 

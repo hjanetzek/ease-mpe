@@ -61,7 +61,7 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range", "drum_hit_scale",
                 "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin", "touch_rings", "touch_ring_labels",
                 "hands_assign", "hands_row_offset", "hands_rows", "hands_size", "hands_spread", "hands_arc",
-                "hands_thumb", "hands_hit_scale", "hands_show_degrees")
+                "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan")
 
 
 NO_CHANNEL = -1
@@ -148,7 +148,12 @@ def build_parser() -> argparse.ArgumentParser:
     sf.add_argument("--hands-size", type=float, default=d.hands_size,
                     help="hands: the fingertips' distance, a part of the shorter side (shrunk to fit)")
     sf.add_argument("--hands-spread", type=float, default=d.hands_spread,
-                    help="hands: the thumbs' distance in fingertip distances")
+                    help="hands: the gap between the hands' innermost fields (the thumbs) in the highest row, in "
+                         "fingertip distances (0..6)")
+    sf.add_argument("--hands-rotate", type=float, default=d.hands_rotate,
+                    help="hands: the hands turned towards each other, degrees (-15..60; the right anticlockwise)")
+    sf.add_argument("--hands-row-fan", type=float, default=d.hands_row_fan,
+                    help="hands: each lower row this many fingertip distances wider between the hands (0..3; a V)")
     sf.add_argument("--hands-arc", type=float, default=d.hands_arc,
                     help="hands: the fingertips' curvature (0 a line, 1 a relaxed hand, 2)")
     sf.add_argument("--hands-thumb", type=float, default=d.hands_thumb,
@@ -505,12 +510,13 @@ def main(argv=None) -> int:
                     status += f" ({ex})"
         (bridge.post_status if bridge is not None else log)(status)
         if args.no_gui:
-            engine.enable(True)
-
-            def poll() -> None:
-                instrument.poll()
-                loop.call_later(0.016, poll)
+            instrument.set_native_enabled(True)
+    if args.no_gui:
+        # The native engine's touches and MIDI, the hands' calibration (the GUI's bridge polls there)
+        def poll() -> None:
+            instrument.poll()
             loop.call_later(0.016, poll)
+        loop.call_later(0.016, poll)
     instrument.start()
 
     def cleanup() -> None:

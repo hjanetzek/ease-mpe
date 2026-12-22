@@ -16,6 +16,10 @@ role, visible; ``layoutRevision``), ``revision`` (bumped when the lit cells or t
 timbre, ...), ``touchDown/touchMove/touchUp(id, x, y)`` (normalised: x from the left, y from the
 top of the grid).
 
+The hands' calibration (HandCalibration.qml, README "Hands"): ``calibration`` (the state),
+``startCalibration(hand)``, ``cancelCalibration()``, ``resetCalibration()``; ``setGridGeometry``
+also gives the instrument the surface's size in mm (``mm_per_px``).
+
 The touch debug view (TouchDebug.qml, README "Touch debug and expression mapping") reads
 ``debug`` (qt_debug.DebugBridge). Where Qt delivers real contact values (X11, eglfs; not Wayland,
 where Qt's pressure and ellipse are fixed), ``qtContact`` is true and the surfaces pass them
@@ -76,6 +80,7 @@ class EaseBridge(QObject):
     monitorVisibleChanged = Signal()
     settingsVisibleChanged = Signal()
     nativeChanged = Signal()
+    calibrationChanged = Signal()
 
     def __init__(self, instrument, parent=None):
         super().__init__(parent)
@@ -110,6 +115,7 @@ class EaseBridge(QObject):
         self._fit_note = ""
         self._want_fullscreen = False
         self._contact: dict[int, tuple] = {}
+        self._calibration: dict = instrument.calibration_info()
         platform = QGuiApplication.platformName() if QGuiApplication.instance() is not None else ""
         self._qt_contact = platform not in ("wayland", "wayland-egl", "offscreen", "minimal", "")
         from .qt_debug import DebugBridge, register_types
@@ -178,6 +184,10 @@ class EaseBridge(QObject):
             self.statusChanged.emit()  # the touch target note
         if "settings" in dirty:
             self.settingsChanged.emit()
+            self.statusChanged.emit()
+        if "calibration" in dirty:
+            self._calibration = self.instrument.calibration_info()
+            self.calibrationChanged.emit()
             self.statusChanged.emit()
         if dirty & {"touches", "cells"}:
             self._update_lit()
@@ -250,15 +260,25 @@ class EaseBridge(QObject):
         return self._pad_groups
 
     def target_note(self) -> str:
-        """A warning when the pads' smallest field is below a touch target (44 px across) at the
-        surface's size in pixels, else ""."""
+        """The hands' notes: a calibrated hand's rows that don't fit (or its shrinking), a warning
+        when the smallest field is below a touch target (44 px across) at the surface's size in
+        pixels; else ""."""
         pads = self.instrument.pads
-        if pads is None or self._geometry is None or pads.kind != "hands":
+        if pads is None or pads.kind != "hands":
             return ""
-        px = pads.smallest_field() * self._geometry[3]
-        if px >= TOUCH_TARGET:
-            return ""
-        return f"Hands: fields {px:.0f} px across (< {TOUCH_TARGET}): fewer rows, a smaller spread or a larger window"
+        notes = []
+        fit = pads.fit
+        if fit.get("calibrated"):
+            if fit["shrunk"]:
+                notes.append("Hands: the calibrated hand doesn't fit even one row: shrunk")
+            elif fit["rows"] < fit["requested"]:
+                notes.append(f"Hands: calibrated, {fit['rows']} of {fit['requested']} rows fit")
+        if self._geometry is not None:
+            px = pads.smallest_field() * self._geometry[3]
+            if px < TOUCH_TARGET:
+                notes.append(f"Hands: fields {px:.0f} px across (< {TOUCH_TARGET}): fewer rows, a smaller gap "
+                             "or fan, or a larger window")
+        return "   |   ".join(notes)
 
     @Property("QVariantMap", notify=layoutChanged)
     def pan(self):
@@ -363,6 +383,10 @@ class EaseBridge(QObject):
         self.statusChanged.emit()  # the touch target note
 
     def _push_transform(self) -> None:
+        """The geometry to the native engine, and the surface's size in mm to the instrument."""
+        if self._geometry is not None and self._geometry[3] > 0:
+            mm, source = self.mm_per_px()
+            self.instrument.set_surface_mm(self._geometry[3] * mm if mm else None, source)
         engine = self.instrument.native
         if engine is None or self._geometry is None:
             return
@@ -373,12 +397,68 @@ class EaseBridge(QObject):
         if w > 0 and h > 0 and sw > 0 and sh > 0:
             engine.set_transform(screen=(sw, sh), grid_rect=(x, y, w, h), **self.native_transform)
 
+    def mm_per_px(self) -> tuple[float | None, str]:
+        """Millimetres per logical pixel and where they come from: the native engine's touch
+        device (its resolution in units / mm over the screen it covers: "evdev"), else the
+        screen's DPI ("screen": Qt's physical DPI where plausible, else its logical DPI); None,
+        "default" without either."""
+        engine = self.instrument.native
+        geometry = self._geometry
+        if engine is not None and engine.device and geometry is not None:
+            info = engine.device_info()
+            sw, sh = self._fit_screen if self._fit_screen is not None else geometry[4:6]
+            if info and info.get("x_resolution", 0) > 0 and info.get("y_resolution", 0) > 0 and sw > 0 and sh > 0:
+                w_mm = (info["x_max"] - info["x_min"]) / info["x_resolution"]
+                h_mm = (info["y_max"] - info["y_min"]) / info["y_resolution"]
+                if self.native_transform.get("rotation", 0) in (90, 270):
+                    w_mm, h_mm = h_mm, w_mm
+                return (w_mm / sw + h_mm / sh) / 2, "evdev"
+        app = QGuiApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        if screen is not None:
+            dpi = screen.physicalDotsPerInch()
+            if not 40 <= dpi <= 600:
+                dpi = screen.logicalDotsPerInch()
+            if dpi > 0:
+                return 25.4 / dpi, "screen"
+        return None, "default"
+
+    # The hands' calibration (calibration.py, Instrument.start_calibration)
+
+    @Property("QVariantMap", notify=calibrationChanged)
+    def calibration(self):
+        """The calibration's state (Instrument.calibration_info): active, phase (waiting,
+        holding, done, timeout, cancelled), choice (auto, right, left), hand (detected), progress
+        0..1, fingers ({x, y, finger}, normalised), fields (the derived hand, surface units), pitch_mm,
+        rotate, mm_source, note (the last outcome), calibrated."""
+        return self._calibration
+
+    @Slot(str, result=bool)
+    def startCalibration(self, hand):
+        """Start the hands' calibration (hand: auto, right, left); False (and the reason in the
+        status line) if refused."""
+        try:
+            self.instrument.start_calibration(hand or "auto")
+        except SettingsError as ex:
+            self._message = str(ex)
+            self.statusChanged.emit()
+            return False
+        self._message = ""
+        return True
+
+    @Slot()
+    def cancelCalibration(self):
+        self.instrument.cancel_calibration()
+
+    @Slot()
+    def resetCalibration(self):
+        self.instrument.reset_calibration()
+
     @Slot(bool)
     def setScreenActive(self, active):
         """The grid is shown and on top: the native engine plays (else it releases and ignores
         touches; evdev bypasses the compositor)."""
-        if self.instrument.native is not None:
-            self.instrument.native.enable(active)
+        self.instrument.set_native_enabled(active)
 
     # Settings (TopBar.qml)
 
@@ -481,6 +561,9 @@ class EaseBridge(QObject):
         parts = [self._midi_status, self.zoneText]
         if self._fit_note:
             parts.append(self._fit_note)
+        note = self._calibration.get("note")
+        if note:
+            parts.append(note)
         target = self.target_note()
         if target:
             parts.append(target)

@@ -40,7 +40,8 @@ window drives.
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
 | `expression.py` | the expression mapping of the contact values: the source's raw value (pressure, touch major / minor, area), the input range, Z's low-pass, the curve, the output range; the velocity, `ZFollower`; `--map` specs (`parse_map`, `describe_map`) |
-| `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the hands (`HandGeometry`, the calibration's geometry, the notes per assignment and row offset), the expression (distance, angle, CC74, velocity, bend) |
+| `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the hands (`HandGeometry`, turned rows in a V, the calibration's geometry and point assignment, the notes per assignment and row offset), the expression (distance, angle, CC74, velocity, bend) |
+| `calibration.py` | the hands' calibration: `HandCalibration` (three touches held still, averaged; the overlay's preview), Qt-free, clock-injected |
 | `mapper.py` | `Keygrid`: cells with physical and musical coordinates, notes, roles, shown/hidden out-of-scale cells; `hit(x, y)` → cell and position in the cell (fx from the left, fy from the bottom) |
 | `voices.py` | `VoiceAllocator`: over a given list of member channels; free channels by least recent release (never used first, in order); steals the oldest note |
 | `mpe_out.py` | the output modes: `MpeOut` (RPN 6 (MCM) then RPN 0 on members (±48) and master (±2), each closed with the null RPN, if `send_config`; note on = bend, CC74, pressure, Note On; updates without repeats) and `ChannelOut` (one channel, the latest held touch's expression channel-wide, back to the previous one or the rest values); `bend_value` |
@@ -183,20 +184,44 @@ five fingertip fields (rotated ellipses, the long axis along the finger, away fr
 centre), the left the mirror image of the right. A `pads.HandGeometry` describes the right hand
 in its own frame, in *pitches* (the fingertips' distance): the fingertips on a parabola through
 the middle finger (`arc`), the little finger lower and out at 1.95, the thumb's offset
-(`thumb`, at least 1.25 from the index finger), a `tilt`. The settings give it (`hands_size`,
-`hands_arc`, `hands_thumb`), or a calibration (`hands_calibration`: three touches of one hand,
-little, middle, thumb; `calibration_geometry` derives the pitch, the tilt and the thumb, its
-inverse `calibration_touches`; prepared, no UI yet). The two hands' thumbs are `hands_spread`
-pitches apart; the rows are stacked as close as their shapes allow with a gap of 0.32 pitches
-between the rows' fields (twice the fingers' gap; `_row_profile`, from the fields' vertical
-extents per x); the pitch is `hands_size` of the shorter side, shrunk until all rows fit. The
-notes come from the keygrid's scaler in scale steps (`hands_degrees` per assignment,
+(`thumb`, at least 1.25 from the index finger), a `tilt` (the turn about the palm, clockwise on
+the screen: minus `hands_rotate`, so the right hand turns anticlockwise, the left mirrored). The
+settings give it (`hands_size`, `hands_rotate`, `hands_arc`, `hands_thumb`; `hand_geometry`), or
+a calibration (`hands_calibration`, below). A row (`hand_row`) puts the right hand's innermost
+field `hands_spread` / 2 pitches right of the middle and mirrors it; row r of R is `hands_spread +
+hands_row_fan (R - 1 - r)` wide there (a V: the turned rows interlock, a row's thumbs between the
+lower row's hands). `hands_layout` stacks the rows as close as their shapes allow with a gap of
+0.32 pitches between neighbouring rows' fields (twice the fingers' gap; `_row_step`, from the
+fields' vertical extents per x of the two rows); the pitch is `hands_size` of the shorter side,
+shrunk until all rows fit. `PadSurface.fit` tells the rows laid out, those asked for, whether
+calibrated or shrunk, the pitch and the turn. The defaults (turned 20°, gap 0.3, fan 2) give
+1280×800 fields of 74 px with three rows (the upright rows of the first version: 70) and 63 px
+with four (53). The notes come from the keygrid's scaler in scale steps (`hands_degrees` per assignment,
 `row_offset_degrees`: the period, the degree count nearest a fifth / fourth, or N); a field's
 pitch is its MIDI note and a `detune` in 1/10000 semitone (microtonal scales), which the note
 starts with as a bend (in C `easempe_pad.detune`, the pad's former reserved field: ABI 2 stays).
 Pads are ordered row, hand, finger (index = row × 10 + hand × 5 + finger); `PadSurface.groups`
 lists each hand's fields for the drawing. `PadSurface.smallest_field` lets the bridge warn in
 the status line below 44 px.
+
+The calibration (`calibration.HandCalibration`, driven by `Instrument.start_calibration`): three
+touches of one hand held still for a second (within 6 mm; averaged over the hold) give the
+little finger, the middle finger and the thumb (`pads.assign_calibration`: the middle finger the
+widest corner; "auto" takes the reading turned further inwards, a chosen hand the thumb's side),
+mirrored into a right hand's, in mm; `calibration_geometry` derives the pitch, the turn and the
+thumb (its inverse `calibration_touches`). `hands_calibration` stores the three points in mm, so
+it survives window changes: the instrument's `surface_mm` (the surface's height; the bridge's
+`mm_per_px`: the evdev device's resolution over the screen it covers, else Qt's DPI; unknown:
+110 mm, a 10" 1280×800 surface) turns them into surface units. A calibrated hand keeps its size:
+`hands_surface` lays out as many of the rows as fit (only a single row is shrunk), the bridge
+says so in the status line. While it runs nothing plays: on the Python path `Instrument.touch`
+hands the touches to it; with the native engine attached the engine is disabled (`enable(0)`:
+nothing plays, the touches are still recorded) and sampling is on, and `poll` feeds the
+calibration from the sample ring (`_drain_native`, which also keeps the samples for the debug
+view: the instrument is the ring's one reader). `poll` (the bridge's timer, the headless loop's
+16 ms timer) advances the hold; at the end the engine gets back the bridge's
+`set_native_enabled` state. `HandCalibration.qml` draws the overlay from `engine.calibration`
+(the fingers, the derived hand's fields, the progress), its touches go through to the surface.
 
 `PadSurface.qml` draws them: the pan (a disc with a rim that lights for the slap), the hands'
 patches (`engine.padGroups`: each field enlarged and a band through the hand's fields, thumb to
