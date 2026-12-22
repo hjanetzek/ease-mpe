@@ -392,6 +392,9 @@ _Static_assert(sizeof(easempe_pad_extra) == 232, "easempe_pad_extra: size");
 _Static_assert(sizeof(easempe_touch_state) == 144, "easempe_touch_state: ABI 2 size");
 _Static_assert(offsetof(easempe_touch_state, pitch) == 72, "easempe_touch_state: extra took reserved space");
 _Static_assert(sizeof(easempe_device_info) == 472, "easempe_device_info: ABI 2 size");
+_Static_assert(sizeof(easempe_stats) == 176 && offsetof(easempe_stats, jack_client) == 112,
+               "easempe_stats: ABI 2 size (the clock offset took reserved space)");
+_Static_assert(offsetof(easempe_stats, jack_clock_offset_us) % 8 == 0, "easempe_stats.jack_clock_offset_us: aligned");
 
 const easempe_pad_extra *pad_extra(const model_table *t, int i)
 {

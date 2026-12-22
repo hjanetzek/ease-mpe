@@ -41,6 +41,29 @@ int jack_place(uint32_t frame, uint32_t cycle_start, uint32_t nframes, uint32_t 
     return 1;
 }
 
+int jack_clock_add(jack_clock_filter *f, uint64_t mono_us, int64_t offset_us, uint32_t window_ns)
+{
+    if (window_ns == 0)
+        window_ns = 1;  /* 0 means "none" */
+    if (f->best_ns == 0) {
+        f->start_us = mono_us;
+        f->best_ns = UINT32_MAX;
+    }
+    if (window_ns < f->best_ns) {
+        f->best_us = offset_us;
+        f->best_ns = window_ns;
+    }
+    int first = f->window_ns == 0;
+    if (!first && mono_us - f->start_us < JACK_CLOCK_WINDOW_US)
+        return 0;
+    int changed = first || f->offset_us != f->best_us || f->window_ns != f->best_ns;
+    f->offset_us = f->best_us;
+    f->window_ns = f->best_ns;
+    if (!first)
+        f->best_ns = 0;  /* the next window starts with the next sample */
+    return changed;
+}
+
 int jack_open_unique(const jack_open_ops *ops, const char *base, void **client, char *name, uint32_t *status)
 {
     int probed = 0;
@@ -151,20 +174,47 @@ struct jack_out {
     spsc_ring ring;
     jack_out_stats *stats;
     _Atomic int active;
+    jack_clock_filter clock;    /* the process callback's own */
 };
 
+static uint64_t ts_ns(const struct timespec *ts)
+{
+    return (uint64_t)ts->tv_sec * 1000000000u + (uint64_t)ts->tv_nsec;
+}
+
+/* One sample of jack_get_time() - CLOCK_MONOTONIC: clock_gettime is the vDSO's (no syscall, no
+ * lock), jack_get_time() reads a clock the same way (jack2: CLOCK_MONOTONIC_RAW) */
+static void clock_sample(jack_out *j)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    jack_time_t jt = jack_get_time();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    uint64_t na = ts_ns(&a), nb = ts_ns(&b);
+    uint64_t width = nb - na;
+    uint64_t mid_us = (na + width / 2) / 1000u;
+    if (jack_clock_add(&j->clock, na / 1000u, (int64_t)(jt - mid_us), width > UINT32_MAX ? UINT32_MAX : (uint32_t)width)) {
+        atomic_store_explicit(&j->stats->clock_offset_us, j->clock.offset_us, memory_order_relaxed);
+        atomic_store_explicit(&j->stats->clock_window_ns, j->clock.window_ns, memory_order_relaxed);
+    }
+}
+
 /* The process callback runs on JACK's thread: wait-free (no locks, no allocation, no syscalls,
- * no logging): the SPSC ring's atomics, JACK's buffer calls and relaxed counters only. */
+ * no logging): the SPSC ring's atomics, JACK's buffer calls, the vDSO's clocks and relaxed
+ * counters only. A message's CLOCK_MONOTONIC time goes to JACK's clock with the measured offset
+ * (jack2's clock is CLOCK_MONOTONIC_RAW: minutes apart after days of uptime), then to a frame. */
 static int process(jack_nframes_t nframes, void *arg)
 {
     jack_out *j = arg;
     void *buf = jack_port_get_buffer(j->port, nframes);
     jack_midi_clear_buffer(buf);
+    clock_sample(j);
     jack_nframes_t start = jack_last_frame_time(j->client);
+    int64_t offset = j->clock.offset_us;
     uint32_t prev = 0;
     const easempe_midi_message *m;
     while ((m = spsc_peek(&j->ring)) != NULL) {
-        jack_nframes_t frame = jack_time_to_frames(j->client, (jack_time_t)m->time_us);
+        jack_nframes_t frame = jack_time_to_frames(j->client, (jack_time_t)((int64_t)m->time_us + offset));
         uint32_t off;
         int late, clock;
         if (!jack_place(frame, start, nframes, prev, &off, &late, &clock))
@@ -222,6 +272,8 @@ int jack_out_open(jack_out **out, const char *suffix, jack_out_stats *stats, uin
         return -ENOMEM;
     }
     j->stats = stats;
+    atomic_store(&stats->clock_window_ns, 0);  /* this client's clock: not measured yet */
+    atomic_store(&stats->clock_offset_us, 0);
     const jack_open_ops ops = {open_client, close_client, NULL};
     void *client;
     int err = jack_open_unique(&ops, base, &client, name, status);

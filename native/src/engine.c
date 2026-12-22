@@ -1037,6 +1037,8 @@ int easempe_get_stats(easempe *e, easempe_stats *s)
     s->jack_dropped = atomic_load(&e->jstats.dropped);
     s->jack_late = atomic_load(&e->jstats.late);
     s->jack_clock = atomic_load(&e->jstats.clock);
+    s->jack_clock_offset_us = atomic_load(&e->jstats.clock_offset_us);
+    s->jack_clock_window_ns = atomic_load(&e->jstats.clock_window_ns);
     s->jack_error = atomic_load(&e->jack_error);
     s->jack_status = atomic_load(&e->jack_status);
 #ifdef EASEMPE_HAVE_JACK

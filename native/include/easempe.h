@@ -426,7 +426,12 @@ typedef struct easempe_stats {
                                    server, -EBUSY every name taken, -EIO refused, -ESHUTDOWN the
                                    server went away, -ENOTSUP no JACK built in; easempe_jack_error_text */
     uint32_t jack_status;       /* the last refusal's jack_status_t bits (0: none) */
-    int32_t reserved[4];
+    int64_t jack_clock_offset_us;  /* jack_get_time() - CLOCK_MONOTONIC, measured each JACK cycle: the
+                                   evdev timestamps go to JACK's clock with it (jack2: its
+                                   CLOCK_MONOTONIC_RAW, PipeWire's JACK: about 0); took reserved space */
+    uint32_t jack_clock_window_ns; /* the measurement's read window (its uncertainty); 0: not measured
+                                   (no client, or no cycle yet) */
+    int32_t reserved[1];
     char jack_client[64];       /* the client's actual name */
 } easempe_stats;
 

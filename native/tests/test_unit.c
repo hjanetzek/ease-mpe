@@ -686,6 +686,36 @@ static void test_jack_place(void)
     CHECK_EQ(off, 256 - 26);
 }
 
+/* The clock offset: the first sample at once, then each window's narrowest sample at its end */
+static void test_jack_clock(void)
+{
+    jack_clock_filter f;
+    memset(&f, 0, sizeof f);
+    const int64_t raw = -228000000;  /* jack2: CLOCK_MONOTONIC_RAW, minutes behind */
+    CHECK(jack_clock_add(&f, 1000, raw + 7, 900));
+    CHECK(f.offset_us == raw + 7 && f.window_ns == 900);
+    /* inside the window: kept, not used yet; a preempted read (wide, far off) never wins */
+    uint64_t t = 1000;
+    CHECK(!jack_clock_add(&f, t += 5000, raw + 3000, 40000));
+    CHECK(!jack_clock_add(&f, t += 5000, raw + 1, 60));
+    CHECK(!jack_clock_add(&f, t += 5000, raw + 2, 80));
+    CHECK(f.offset_us == raw + 7);
+    /* the window's end: its narrowest */
+    CHECK(jack_clock_add(&f, 1000 + JACK_CLOCK_WINDOW_US, raw + 4, 100));
+    CHECK(f.offset_us == raw + 1 && f.window_ns == 60);
+    /* the next window starts afresh: a wider sample than the last window's is used (the drift) */
+    t = 1000 + JACK_CLOCK_WINDOW_US;
+    CHECK(!jack_clock_add(&f, t += 1000, raw + 9, 500));
+    CHECK(jack_clock_add(&f, t + JACK_CLOCK_WINDOW_US, raw + 12, 700));
+    CHECK(f.offset_us == raw + 9 && f.window_ns == 500);
+    /* the same sample again: no change */
+    jack_clock_filter g;
+    memset(&g, 0, sizeof g);
+    CHECK(jack_clock_add(&g, 0, 0, 0));
+    CHECK(g.window_ns == 1);  /* 0 is "none" */
+    CHECK(!jack_clock_add(&g, JACK_CLOCK_WINDOW_US, 0, 0));
+}
+
 /* ---- The evdev replay through the engine (the Duet) ------------------------------------- */
 
 typedef struct replay {
@@ -1506,6 +1536,7 @@ int main(void)
     test_model_channel();
     test_transform();
     test_jack_place();
+    test_jack_clock();
     test_jack_names();
     test_caps();
     test_list();

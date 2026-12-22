@@ -178,9 +178,27 @@ from its ctypes structs. The ABI version is 2 (`EASEMPE_ABI_VERSION`, soname
 
 Each message carries the time of what caused it: the kernel's timestamp of the evdev frame
 (`EVIOCSCLOCKID` sets CLOCK_MONOTONIC for our file handle only), or the time a command was
-posted. `jack_get_time()` is CLOCK_MONOTONIC in microseconds on Linux (JACK2 and PipeWire's
-JACK), so the process callback maps a message's time to a frame with `jack_time_to_frames`, and
-with `L = jack_last_frame_time()` (the start of this cycle) and `n` frames:
+posted. JACK's clock, `jack_get_time()`, is not CLOCK_MONOTONIC everywhere: PipeWire's JACK
+reads CLOCK_MONOTONIC, jack2 reads **CLOCK_MONOTONIC_RAW** (`linux/JackLinuxTime.c`), which runs
+without NTP's frequency correction: the two drift apart by a few to tens of ppm and are
+milliseconds to minutes apart (the Duet: 19 ms after 40 minutes; a desktop after six weeks: 228 s).
+evdev can't stamp in CLOCK_MONOTONIC_RAW (`EVIOCSCLOCKID` takes REALTIME, MONOTONIC or BOOTTIME
+only), so the process callback measures the offset instead of assuming it:
+
+- every cycle it reads CLOCK_MONOTONIC, `jack_get_time()`, CLOCK_MONOTONIC back to back (the
+  vDSO's clocks: no syscall, no lock, realtime-safe); a sample is the JACK time minus the two
+  reads' midpoint, its window the reads' distance (40 ns on a desktop, 1-3 µs on the Duet);
+- the narrowest sample of each 100 ms (`JACK_CLOCK_WINDOW_US`; a read pair split by an
+  interrupt is wide and never wins) becomes the offset at the window's end, the first sample at
+  once: at tens of ppm the offset in use is a few µs stale at most (a frame is 21 µs);
+- `easempe_stats.jack_clock_offset_us` (`jack_get_time()` minus CLOCK_MONOTONIC) and
+  `jack_clock_window_ns` (0: not measured yet) report it; the Python `NativeEngine.jack_info()`
+  (and so `--dump` and `ease-mpe-ctl state`, under `"jack"`) has `clock_offset_us` (None
+  before the first cycle), `late`, `off_clock` and `dropped`.
+
+A message's time plus the offset is its JACK time, `jack_time_to_frames` its frame `F` (jack2
+derives that from the same timer as `jack_get_cycle_times()`, so the cycle-times API gives
+nothing more), and with `L = jack_last_frame_time()` (the start of this cycle) and `n` frames:
 
 - a message of the previous period, `L - n <= F < L`, goes at offset `F - (L - n)`: exactly one
   period after it happened, so the latency is constant and the touch jitter inside a period is
@@ -192,9 +210,22 @@ with `L = jack_last_frame_time()` (the start of this cycle) and `n` frames:
 - offsets never go backwards within a cycle (JACK MIDI needs them in order); when the port
   buffer is full, the rest waits for the next cycle.
 
+Before the offset (b057810 and older), jack2 put every message off the clock (the Duet: all
+89 of the test's messages at the cycle's end, bends up to 946 frames off one period; jack2's
+dummy backend in a container on a desktop: 228 s off). Now both servers give the constant
+latency.
+
 The test (`native/tests/test_jack.c`) plays a glide in real time through a reader client: all
-messages arrive in order, each bend one period (±a few frames of the clock estimate) after its
-evdev timestamp.
+messages arrive in order, each bend one period after its evdev timestamp (its frame as the
+reader's `jack_time_to_frames` maps the timestamp plus the test's own offset measurement at
+once; within a period: a bend the engine thread passes on more than a period late goes at
+offset 0, `late`), and the engine's offset matches the test's (±100 µs). It prints both
+offsets, CLOCK_MONOTONIC_RAW's for comparison, and the reader's xruns. Measured: PipeWire's JACK
+offset 0, 57-60 of 60 bends within ±1 frame; the Duet (jack2 1.9.22, ALSA, 256 frames, 48 kHz,
+with zynthian and ease-mpe running) offset -19.6 ms = CLOCK_MONOTONIC_RAW's, 57-60 of 60 within
+±1 frame, the rest late ones (the worst 119 frames, with an xrun); jack2's dummy backend in an
+Alpine container offset -228 s, 58 of 60 within ±1 frame (the dummy's clock is the system's, it
+behaves like a real card here).
 
 ### JACK names (a stable contract)
 
@@ -646,8 +677,8 @@ def hide(self, chain):
   free), unique client names (also the `-2` fallback), the pretty name, a real-time replay into
   a reader client: all events, in order, at one period's latency. The names, the errors and the
   watcher are checked against PipeWire's JACK and jack2 1.9.22 (Alpine, `jackd -d dummy`, also
-  a jackd killed and restarted; the dummy backend's clock fails the latency part, before this
-  change as after).
+  a jackd killed and restarted); the latency part also against jack2 on the Duet (ALSA) and
+  jack2's dummy backend: it failed there until the clock offset (jack2's CLOCK_MONOTONIC_RAW).
 - `test_unit.c` also checks the name search against a stub server: PipeWire's and jack2's
   refusals, no server, a server that refuses everyone, every name taken; and the error texts.
 - `tests/test_native.py` (skipped without the library): **parity** of the MIDI bytes and of the

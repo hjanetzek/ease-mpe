@@ -1,7 +1,8 @@
 /* The JACK test: runs only if a JACK server is reachable (exit 77, "skipped", otherwise; it
  * never starts one). An engine with its own client name plays a replay in real time into a
  * reader client; the events must all arrive, in order, at frames that follow their evdev
- * timestamps with a constant latency of one period. Before that, without a server (a
+ * timestamps (CLOCK_MONOTONIC; JACK's clock is jack2's CLOCK_MONOTONIC_RAW: the engine's measured
+ * offset must match the test's own) with a constant latency of one period. Before that, without a server (a
  * JACK_DEFAULT_SERVER / PIPEWIRE_REMOTE nobody runs), the engine must say why it has no client; with one, two
  * engines of one base name get "<base>" and "<base>-2", and with every name taken the engine
  * says so and its watcher takes the first name that comes free.
@@ -39,6 +40,14 @@ static jack_port_t *in_port;
 static got events[MAX_EVENTS];
 static _Atomic int nevents;
 static _Atomic jack_nframes_t period;
+static _Atomic int xruns;
+
+static int on_xrun(void *arg)
+{
+    (void)arg;
+    atomic_fetch_add(&xruns, 1);
+    return 0;
+}
 
 static int process(jack_nframes_t nframes, void *arg)
 {
@@ -65,6 +74,42 @@ static uint64_t now_us(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static uint64_t ts_ns(const struct timespec *ts)
+{
+    return (uint64_t)ts->tv_sec * 1000000000u + (uint64_t)ts->tv_nsec;
+}
+
+/* jack_get_time() - CLOCK_MONOTONIC (jack2's clock is CLOCK_MONOTONIC_RAW): the narrowest of
+ * many back-to-back reads; *window_ns its read window */
+static int64_t jack_offset_us(uint32_t *window_ns)
+{
+    int64_t best = 0;
+    uint64_t best_w = UINT64_MAX;
+    for (int i = 0; i < 2000; i++) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        jack_time_t jt = jack_get_time();
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        uint64_t na = ts_ns(&a), w = ts_ns(&b) - na;
+        if (w < best_w) {
+            best_w = w;
+            best = (int64_t)(jt - (na + w / 2) / 1000u);
+        }
+    }
+    *window_ns = (uint32_t)best_w;
+    return best;
+}
+
+/* CLOCK_MONOTONIC_RAW - CLOCK_MONOTONIC, for the report */
+static int64_t raw_offset_us(void)
+{
+    struct timespec a, r, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    clock_gettime(CLOCK_MONOTONIC_RAW, &r);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return (int64_t)(ts_ns(&r) / 1000u) - (int64_t)((ts_ns(&a) + (ts_ns(&b) - ts_ns(&a)) / 2) / 1000u);
 }
 
 static int failures;
@@ -173,6 +218,7 @@ int main(void)
     }
     in_port = jack_port_register(reader, "in", JACK_DEFAULT_MIDI_TYPE, JackPortIsInput, 0);
     jack_set_process_callback(reader, process, NULL);
+    jack_set_xrun_callback(reader, on_xrun, NULL);
     jack_activate(reader);
     test_names_taken();
 
@@ -264,8 +310,13 @@ int main(void)
     easempe_send_config(e);
     easempe_sync(e);
 
-    /* A finger at cell (0, 0), then a glide of 20 units (1/30 cell) per 10 ms frame */
+    /* A finger at cell (0, 0), then a glide of 20 units (1/30 cell) per 10 ms frame; each
+     * frame's JACK frame as JACK maps it then (its clock estimate drifts over the replay) */
+    uint32_t window;
+    int64_t offset = jack_offset_us(&window);
     uint64_t times[STEPS + 1];
+    jack_nframes_t frames[STEPS + 1];
+    int xruns0 = atomic_load(&xruns);
     uint64_t t0 = now_us();
     easempe_input_event down[5] = {
         {(int64_t)(t0 / 1000000), (int64_t)(t0 % 1000000), EV_ABS, ABS_MT_SLOT, 0},
@@ -280,18 +331,29 @@ int main(void)
         usleep(10000);
         times[i] = now_us();
         feed_frame(e, times[i], 300 + 20 * i);
+        frames[i] = jack_time_to_frames(reader, (jack_time_t)((int64_t)times[i] + offset));
     }
     easempe_sync(e);
     easempe_stop(e);  /* releases: the Note Off, then the bend's rest value */
     usleep(200000);
     easempe_get_stats(e, &st);
 
+    int64_t offset_after = jack_offset_us(&window);
+    printf("clocks: jack_get_time() - CLOCK_MONOTONIC %lld us before the replay, %lld us after (read window %u "
+           "ns), the engine's %lld us (window %u ns); CLOCK_MONOTONIC_RAW - CLOCK_MONOTONIC %lld us\n",
+           (long long)offset, (long long)offset_after, window, (long long)st.jack_clock_offset_us,
+           st.jack_clock_window_ns, (long long)raw_offset_us());
+    /* the engine measured the same offset (its last window ended a little earlier: the clocks
+     * drift apart by tens of ppm) */
+    CHECK(st.jack_clock_window_ns > 0);
+    CHECK(llabs(st.jack_clock_offset_us - offset_after) <= 100);
+
     int n = atomic_load(&nevents);
     jack_nframes_t nframes = atomic_load(&period);
     printf("received %d events (sent %llu), period %u frames, rate %u, late %llu, off-clock %llu, "
-           "dropped %llu\n", n, (unsigned long long)st.midi_sent, nframes, jack_get_sample_rate(reader),
+           "dropped %llu, xruns %d\n", n, (unsigned long long)st.midi_sent, nframes, jack_get_sample_rate(reader),
            (unsigned long long)st.jack_late, (unsigned long long)st.jack_clock,
-           (unsigned long long)st.jack_dropped);
+           (unsigned long long)st.jack_dropped, atomic_load(&xruns) - xruns0);
     CHECK((uint64_t)n == st.midi_sent);
     CHECK(st.jack_dropped == 0);
     /* in order */
@@ -308,8 +370,7 @@ int main(void)
         for (int i = 1; i <= STEPS; i++) {
             got *g = &events[CONFIG + 3 + i];
             CHECK((g->data[0] & 0xF0) == 0xE0);
-            jack_nframes_t f = jack_time_to_frames(reader, times[i]);
-            int lat = (int)(int32_t)(g->frame - f);
+            int lat = (int)(int32_t)(g->frame - frames[i]);
             int dev = abs(lat - (int)nframes);
             exact += dev <= 1;
             worst = dev > worst ? dev : worst;

@@ -988,6 +988,8 @@ class JackFailureTest(unittest.TestCase):
                 self.assertLess(info["error"], 0)
                 self.assertTrue(info["error_text"])
                 self.assertTrue(info["text"].startswith("JACK: no output: "), info["text"])
+                self.assertIsNone(info["clock_offset_us"])  # no client: not measured
+                self.assertEqual((info["late"], info["off_clock"], info["dropped"]), (0, 0, 0))
                 self.assertEqual(inst.dump_state()["jack"], info)
                 import time
                 time.sleep(0.2)  # the library's retries, in vain

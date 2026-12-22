@@ -164,7 +164,8 @@ class Stats(ctypes.Structure):
                 ("rt_error", ctypes.c_int32), ("jack_server_realtime", ctypes.c_int32),
                 ("jack_sched_policy", ctypes.c_int32), ("jack_sched_priority", ctypes.c_int32),
                 ("jack_error", ctypes.c_int32), ("jack_status", ctypes.c_uint32),
-                ("reserved", ctypes.c_int32 * 4), ("jack_client", ctypes.c_char * 64)]
+                ("jack_clock_offset_us", ctypes.c_int64), ("jack_clock_window_ns", ctypes.c_uint32),
+                ("reserved", ctypes.c_int32 * 1), ("jack_client", ctypes.c_char * 64)]
 
 
 class TouchInput(ctypes.Structure):
@@ -751,14 +752,20 @@ class NativeEngine:
         """The JACK output's state (None without ``jack``): ``active``, ``client`` (the port is
         "<client>:mpe_out"), ``error`` (a negative errno, 0 none) and ``error_text`` (the library's,
         the status bits decoded), ``text`` for a status line: "JACK ease-mpe:mpe_out" or the
-        warning "JACK: no output: server not running (status: failure, server failed)"."""
+        warning "JACK: no output: server not running (status: failure, server failed)"; the
+        placement: ``late`` (messages at offset 0), ``off_clock`` (at the cycle's end: their
+        time was off JACK's clock), ``dropped``, ``clock_offset_us`` (jack_get_time() minus
+        CLOCK_MONOTONIC, measured each cycle; jack2: its CLOCK_MONOTONIC_RAW, PipeWire's JACK:
+        about 0; None before the first measurement)."""
         if not self.jack:
             return None
         s = self.stats()
         active = bool(s["jack_active"])
         reason = s["jack_error_text"] or "no client"
         return {"active": active, "client": s["jack_client"] if active else "", "error": s["jack_error"],
-                "error_text": s["jack_error_text"],
+                "error_text": s["jack_error_text"], "late": s["jack_late"], "off_clock": s["jack_clock"],
+                "dropped": s["jack_dropped"],
+                "clock_offset_us": s["jack_clock_offset_us"] if s["jack_clock_window_ns"] else None,
                 "text": f"JACK {s['jack_client']}:mpe_out" if active else f"JACK: no output: {reason}"}
 
     def device_info(self) -> dict | None:
