@@ -8,11 +8,13 @@
 // hatched near end), the touches as rings with a strike ripple, and one MultiPointTouchArea over
 // everything (as KeyGrid).
 //
-// Properties: engine (the bridge: pads, pan, padLit(index), revision, touches,
+// Properties: engine (the bridge: pads, pan, padLit(index), revision, litRevision, touches,
 // touchDown/touchMove/touchUp, optionally qtContact / touchContact), theme, multitouch, maximumTouchPoints, mouseEnabled,
 // inputEnabled, showNames, showMarkers, activeTouches (read only), as KeyGrid; showRings,
 // showRingLabels: the expression rings (ExpressionRings, VelocityFlash; engine.settings gives
-// the Z mapping and the bend), markerSlots: the touches drawn at most.
+// the Z mapping and the bend), markerSlots: the touches drawn at most; showPanel: the thunder's
+// rounded panel behind its keys (false: the keys straight on theme.background, e.g. a host's own
+// with background "transparent").
 //
 // A pad lights while it is held (a touch landed there) or its note sounds. A touch shows a ring
 // at the finger and, around the pad's centre, the ellipse through the finger (its radius is the
@@ -20,6 +22,14 @@
 // Z, CC74, the angle's CC, the bend; up to two pad radii); a strike sends a ripple out from the
 // landing point, as wide as the distance was, and flashes its velocity. Tone fields light while
 // they sound.
+//
+// Rendering (weak GPUs, e.g. a Mali on panfrost): everything that changes only with the layout or
+// a lit pad (the panel, the pan, the hands' patches, the areas, the pads and their labels) is one
+// layer (padLayer: a texture of the surface's size, 4x multisampled; drawn again only when a pad
+// lights or goes out), its shapes triangulated (Shape.GeometryRenderer: straight-edged, and the
+// layer's multisampling smooths them); only the touches (markers, rings, ripples) draw live on
+// top. Nothing in the layer reads per-touch state: the pads bind engine.litRevision (bumped when
+// the lit pads change), not engine.revision (every finger move).
 
 import QtQuick
 import QtQuick.Shapes
@@ -39,9 +49,20 @@ Item {
     readonly property bool handpan: engine.pan.rx !== undefined
     readonly property bool hands: engine.surface === "hands"
     readonly property bool thunder: engine.surface === "thunder"
+    // engine.pads converted once per layout: each read of a bridge's list property converts the
+    // whole list (the thunder's pads with their vertices: milliseconds), so nothing per touch reads it
+    readonly property var pads: engine.pads
+    // The slap fields' indices (the pan's rim lights while one sounds)
+    readonly property var slapIndices: {
+        var out = []
+        for (var i = 0; i < pads.length; i++)
+            if (pads[i].kind === "slap") out.push(i)
+        return out
+    }
     readonly property var panel: engine.padPanel !== undefined ? engine.padPanel : ({})
     readonly property var groups: engine.padGroups !== undefined ? engine.padGroups : []
     property bool showRings: true
+    property bool showPanel: true
     property bool showRingLabels: true
     property int markerSlots: Math.max(10, maximumTouchPoints)
     readonly property var touchList: showMarkers ? engine.touches : []
@@ -85,7 +106,7 @@ Item {
     signal touchPressed(int id, real x, real y)
     signal touchReleased(int id, real x, real y)
 
-    function padLit(i) { engine.revision; return engine.padLit(i) }
+    function padLit(i) { engine.litRevision; return engine.padLit(i) }
     function fieldColor(pad, lit) {
         if (lit === "held") return theme.held
         if (lit === "sounding") return theme.sounding
@@ -95,321 +116,332 @@ Item {
         return theme.pad
     }
 
-    Rectangle {
+    // What changes only with the layout or a lit pad: one cached layer (see the top)
+    Item {
+        id: padLayer
+        objectName: "padLayer"
         anchors.fill: parent
-        color: surface.theme.background
-    }
+        readonly property bool cached: layer.enabled
+        layer.enabled: surface.visible && surface.pads.length > 0
+        layer.samples: 4
 
-    // The thunder's panel (its aspect kept: letterboxed)
-    Rectangle {
-        objectName: "thunderPanel"
-        visible: surface.panel.width !== undefined
-        x: (surface.panel.x || 0) * surface.unit
-        y: (surface.panel.y || 0) * surface.unit
-        width: (surface.panel.width || 0) * surface.unit
-        height: (surface.panel.height || 0) * surface.unit
-        radius: height * 0.04
-        color: surface.theme.thunderPanel
-    }
-
-    // The pan: a dark disc with a lighter rim (it lights while the shoulder's slap sounds); with
-    // handpan_fill a disc stretched to the pan's ellipse
-    Rectangle {
-        id: pan
-        visible: surface.handpan
-        readonly property real rx: (surface.engine.pan.rx || 0) * surface.unit
-        readonly property real ry: (surface.engine.pan.ry || 0) * surface.unit
-        readonly property real r: Math.min(rx, ry)
-        readonly property bool slapLit: {
-            surface.engine.revision
-            for (var i = 0; i < surface.engine.pads.length; i++)
-                if (surface.engine.pads[i].kind === "slap" && surface.engine.padLit(i) !== "") return true
-            return false
-        }
-        x: (surface.engine.pan.cx || 0) * surface.unit - r
-        y: (surface.engine.pan.cy || 0) * surface.unit - r
-        width: 2 * r
-        height: width
-        radius: width / 2
-        transform: Scale {
-            origin.x: pan.r; origin.y: pan.r
-            xScale: pan.r > 0 ? pan.rx / pan.r : 1
-            yScale: pan.r > 0 ? pan.ry / pan.r : 1
-        }
-        gradient: Gradient {
-            GradientStop { position: 0.0; color: surface.theme.panLight }
-            GradientStop { position: 1.0; color: surface.theme.panDark }
-        }
-        border.width: Math.max(3, width * 0.012)
-        border.color: slapLit ? surface.theme.held : surface.theme.panRim
-    }
-
-    // The hands: each hand's fields on one faint patch (the fields enlarged and a band through
-    // them, thumb to little, in one colour: they merge), so the two hands read as hands
-    Repeater {
-        model: surface.groups
-        delegate: Item {
-            id: group
-            required property var modelData
+        Rectangle {
             anchors.fill: parent
-            Shape {
+            color: surface.theme.background
+        }
+
+        // The thunder's panel (its aspect kept: letterboxed; showPanel)
+        Rectangle {
+            objectName: "thunderPanel"
+            visible: surface.showPanel && surface.panel.width !== undefined
+            x: (surface.panel.x || 0) * surface.unit
+            y: (surface.panel.y || 0) * surface.unit
+            width: (surface.panel.width || 0) * surface.unit
+            height: (surface.panel.height || 0) * surface.unit
+            radius: height * 0.04
+            color: surface.theme.thunderPanel
+        }
+
+        // The pan: a dark disc with a lighter rim (it lights while the shoulder's slap sounds); with
+        // handpan_fill a disc stretched to the pan's ellipse
+        Rectangle {
+            id: pan
+            visible: surface.handpan
+            readonly property real rx: (surface.engine.pan.rx || 0) * surface.unit
+            readonly property real ry: (surface.engine.pan.ry || 0) * surface.unit
+            readonly property real r: Math.min(rx, ry)
+            readonly property bool slapLit: {
+                var slaps = surface.slapIndices
+                for (var i = 0; i < slaps.length; i++)
+                    if (surface.padLit(slaps[i]) !== "") return true
+                return false
+            }
+            x: (surface.engine.pan.cx || 0) * surface.unit - r
+            y: (surface.engine.pan.cy || 0) * surface.unit - r
+            width: 2 * r
+            height: width
+            radius: width / 2
+            transform: Scale {
+                origin.x: pan.r; origin.y: pan.r
+                xScale: pan.r > 0 ? pan.rx / pan.r : 1
+                yScale: pan.r > 0 ? pan.ry / pan.r : 1
+            }
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: surface.theme.panLight }
+                GradientStop { position: 1.0; color: surface.theme.panDark }
+            }
+            border.width: Math.max(3, width * 0.012)
+            border.color: slapLit ? surface.theme.held : surface.theme.panRim
+        }
+
+        // The hands: each hand's fields on one faint patch (the fields enlarged and a band through
+        // them, thumb to little, in one colour: they merge), so the two hands read as hands
+        Repeater {
+            model: surface.groups
+            delegate: Item {
+                id: group
+                required property var modelData
                 anchors.fill: parent
-                preferredRendererType: Shape.CurveRenderer
-                ShapePath {
-                    strokeWidth: group.modelData.band * surface.unit
-                    strokeColor: surface.theme.handGroup
-                    fillColor: "transparent"
-                    capStyle: ShapePath.RoundCap
-                    joinStyle: ShapePath.RoundJoin
-                    PathPolyline {
-                        path: group.modelData.points.map((p) => Qt.point(p.x * surface.unit, p.y * surface.unit))
+                Shape {
+                    anchors.fill: parent
+                    preferredRendererType: Shape.GeometryRenderer
+                    ShapePath {
+                        strokeWidth: group.modelData.band * surface.unit
+                        strokeColor: surface.theme.handGroup
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        joinStyle: ShapePath.RoundJoin
+                        PathPolyline {
+                            path: group.modelData.points.map((p) => Qt.point(p.x * surface.unit, p.y * surface.unit))
+                        }
+                    }
+                }
+                Repeater {
+                    model: group.modelData.fields
+                    delegate: Shape {
+                        id: patch
+                        required property int modelData
+                        readonly property var pad: surface.pads[modelData]
+                        readonly property real m: group.modelData.margin
+                        x: pad.cx * surface.unit
+                        y: pad.cy * surface.unit
+                        rotation: pad.angle * 180 / Math.PI
+                        transformOrigin: Item.TopLeft
+                        preferredRendererType: Shape.GeometryRenderer
+                        ShapePath {
+                            strokeColor: "transparent"
+                            fillColor: surface.theme.handGroup
+                            PathAngleArc {
+                                radiusX: (patch.pad.rx + patch.m) * surface.unit
+                                radiusY: (patch.pad.ry + patch.m) * surface.unit
+                                startAngle: 0; sweepAngle: 360
+                            }
+                        }
                     }
                 }
             }
-            Repeater {
-                model: group.modelData.fields
-                delegate: Shape {
-                    id: patch
-                    required property int modelData
-                    readonly property var pad: surface.engine.pads[modelData]
-                    readonly property real m: group.modelData.margin
-                    x: pad.cx * surface.unit
-                    y: pad.cy * surface.unit
-                    rotation: pad.angle * 180 / Math.PI
-                    transformOrigin: Item.TopLeft
-                    preferredRendererType: Shape.CurveRenderer
+        }
+
+        // The fields' active areas (handpan_show_hit): faint dashed outlines, larger than the drawn
+        // fields, split between neighbours
+        Repeater {
+            model: surface.pads
+            delegate: Shape {
+                id: area
+                required property var modelData
+                visible: modelData.hitOutline.length > 2
+                anchors.fill: parent
+                preferredRendererType: Shape.GeometryRenderer
+                ShapePath {
+                    strokeWidth: 1.5
+                    strokeColor: surface.theme.hitOutline
+                    strokeStyle: ShapePath.DashLine
+                    dashPattern: [3, 3]
+                    fillColor: surface.theme.hitFill
+                    PathPolyline {
+                        path: {
+                            var points = []
+                            var outline = area.modelData.hitOutline
+                            // No outline (the areas hidden): an empty path
+                            if (!outline || outline.length === 0)
+                                return points
+                            for (var i = 0; i <= outline.length; i++) {
+                                var p = outline[i % outline.length]
+                                points.push(Qt.point(p.x * surface.unit, p.y * surface.unit))
+                            }
+                            return points
+                        }
+                    }
+                }
+            }
+        }
+
+        Repeater {
+            model: surface.pads
+            delegate: Item {
+                id: padItem
+                required property var modelData
+                required property int index
+                readonly property string lit: surface.padLit(index)
+                readonly property bool elliptic: modelData.shape === "ellipse"
+                readonly property bool polygon: modelData.shape === "polygon"
+                visible: modelData.drawn
+                x: (modelData.cx - modelData.rx) * surface.unit
+                y: (modelData.cy - modelData.ry) * surface.unit
+                width: 2 * modelData.rx * surface.unit
+                height: 2 * modelData.ry * surface.unit
+                rotation: modelData.angle * 180 / Math.PI
+
+                // Ellipses (round drum pads, the handpan's fields): a dimple, lighter in the middle
+                Shape {
+                    anchors.fill: parent
+                    visible: padItem.elliptic
+                    preferredRendererType: Shape.GeometryRenderer
                     ShapePath {
-                        strokeColor: "transparent"
-                        fillColor: surface.theme.handGroup
+                        strokeWidth: padItem.lit === "held" ? 3 : 1.5
+                        strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
+                        fillGradient: RadialGradient {
+                            centerX: padItem.width / 2; centerY: padItem.height / 2
+                            focalX: padItem.width / 2; focalY: padItem.height * 0.42
+                            centerRadius: Math.max(padItem.width, padItem.height) / 2
+                            focalRadius: 0
+                            GradientStop { position: 0.0; color: Qt.lighter(surface.fieldColor(padItem.modelData, padItem.lit), 1.35) }
+                            GradientStop { position: 1.0; color: Qt.darker(surface.fieldColor(padItem.modelData, padItem.lit), 1.25) }
+                        }
                         PathAngleArc {
-                            radiusX: (patch.pad.rx + patch.m) * surface.unit
-                            radiusY: (patch.pad.ry + patch.m) * surface.unit
+                            centerX: padItem.width / 2; centerY: padItem.height / 2
+                            radiusX: padItem.width / 2 - 1; radiusY: padItem.height / 2 - 1
                             startAngle: 0; sweepAngle: 360
                         }
                     }
                 }
-            }
-        }
-    }
-
-    // The fields' active areas (handpan_show_hit): faint dashed outlines, larger than the drawn
-    // fields, split between neighbours
-    Repeater {
-        model: surface.engine.pads
-        delegate: Shape {
-            id: area
-            required property var modelData
-            visible: modelData.hitOutline.length > 2
-            anchors.fill: parent
-            preferredRendererType: Shape.CurveRenderer
-            ShapePath {
-                strokeWidth: 1.5
-                strokeColor: surface.theme.hitOutline
-                strokeStyle: ShapePath.DashLine
-                dashPattern: [3, 3]
-                fillColor: surface.theme.hitFill
-                PathPolyline {
-                    path: {
-                        var points = []
-                        var outline = area.modelData.hitOutline
-                        // No outline (the areas hidden): an empty path
-                        if (!outline || outline.length === 0)
-                            return points
-                        for (var i = 0; i <= outline.length; i++) {
-                            var p = outline[i % outline.length]
-                            points.push(Qt.point(p.x * surface.unit, p.y * surface.unit))
+                // Polygons (the thunder's keys): a gradient along a feather's slide, from its near end
+                // (darker, the hatch marks) to its far end; else a faint one from the top
+                Shape {
+                    id: polygonShape
+                    anchors.fill: parent
+                    visible: padItem.polygon
+                    preferredRendererType: Shape.GeometryRenderer
+                    readonly property var axis: padItem.modelData.axis
+                    readonly property real ox: padItem.modelData.cx - padItem.modelData.rx
+                    readonly property real oy: padItem.modelData.cy - padItem.modelData.ry
+                    readonly property color fill: padItem.polygon ? surface.thunderColor(padItem.modelData, padItem.lit) : "black"
+                    ShapePath {
+                        strokeWidth: padItem.lit === "held" ? 3 : 1
+                        strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.thunderKeyEdge
+                        joinStyle: ShapePath.RoundJoin
+                        fillGradient: LinearGradient {
+                            x1: polygonShape.axis ? (polygonShape.axis.x0 - polygonShape.ox) * surface.unit : padItem.width / 2
+                            y1: polygonShape.axis ? (polygonShape.axis.y0 - polygonShape.oy) * surface.unit : 0
+                            x2: polygonShape.axis ? (polygonShape.axis.x1 - polygonShape.ox) * surface.unit : padItem.width / 2
+                            y2: polygonShape.axis ? (polygonShape.axis.y1 - polygonShape.oy) * surface.unit : padItem.height
+                            GradientStop { position: 0.0; color: polygonShape.axis ? Qt.darker(polygonShape.fill, 1.25) : Qt.lighter(polygonShape.fill, 1.08) }
+                            GradientStop { position: 1.0; color: polygonShape.axis ? Qt.lighter(polygonShape.fill, 1.1) : Qt.darker(polygonShape.fill, 1.08) }
                         }
-                        return points
+                        PathPolyline {
+                            path: padItem.polygon ? surface.polygonPath(padItem.modelData.vertices, polygonShape.ox,
+                                                                         polygonShape.oy, 0, 0, 1) : []
+                        }
                     }
-                }
-            }
-        }
-    }
-
-    Repeater {
-        model: surface.engine.pads
-        delegate: Item {
-            id: padItem
-            required property var modelData
-            required property int index
-            readonly property string lit: surface.padLit(index)
-            readonly property bool elliptic: modelData.shape === "ellipse"
-            readonly property bool polygon: modelData.shape === "polygon"
-            visible: modelData.drawn
-            x: (modelData.cx - modelData.rx) * surface.unit
-            y: (modelData.cy - modelData.ry) * surface.unit
-            width: 2 * modelData.rx * surface.unit
-            height: 2 * modelData.ry * surface.unit
-            rotation: modelData.angle * 180 / Math.PI
-
-            // Ellipses (round drum pads, the handpan's fields): a dimple, lighter in the middle
-            Shape {
-                anchors.fill: parent
-                visible: padItem.elliptic
-                preferredRendererType: Shape.CurveRenderer
-                ShapePath {
-                    strokeWidth: padItem.lit === "held" ? 3 : 1.5
-                    strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
-                    fillGradient: RadialGradient {
-                        centerX: padItem.width / 2; centerY: padItem.height / 2
-                        focalX: padItem.width / 2; focalY: padItem.height * 0.42
-                        centerRadius: Math.max(padItem.width, padItem.height) / 2
-                        focalRadius: 0
-                        GradientStop { position: 0.0; color: Qt.lighter(surface.fieldColor(padItem.modelData, padItem.lit), 1.35) }
-                        GradientStop { position: 1.0; color: Qt.darker(surface.fieldColor(padItem.modelData, padItem.lit), 1.25) }
-                    }
-                    PathAngleArc {
-                        centerX: padItem.width / 2; centerY: padItem.height / 2
-                        radiusX: padItem.width / 2 - 1; radiusY: padItem.height / 2 - 1
-                        startAngle: 0; sweepAngle: 360
-                    }
-                }
-            }
-            // Polygons (the thunder's keys): a gradient along a feather's slide, from its near end
-            // (darker, the hatch marks) to its far end; else a faint one from the top
-            Shape {
-                id: polygonShape
-                anchors.fill: parent
-                visible: padItem.polygon
-                preferredRendererType: Shape.CurveRenderer
-                readonly property var axis: padItem.modelData.axis
-                readonly property real ox: padItem.modelData.cx - padItem.modelData.rx
-                readonly property real oy: padItem.modelData.cy - padItem.modelData.ry
-                readonly property color fill: padItem.polygon ? surface.thunderColor(padItem.modelData, padItem.lit) : "black"
-                ShapePath {
-                    strokeWidth: padItem.lit === "held" ? 3 : 1
-                    strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.thunderKeyEdge
-                    joinStyle: ShapePath.RoundJoin
-                    fillGradient: LinearGradient {
-                        x1: polygonShape.axis ? (polygonShape.axis.x0 - polygonShape.ox) * surface.unit : padItem.width / 2
-                        y1: polygonShape.axis ? (polygonShape.axis.y0 - polygonShape.oy) * surface.unit : 0
-                        x2: polygonShape.axis ? (polygonShape.axis.x1 - polygonShape.ox) * surface.unit : padItem.width / 2
-                        y2: polygonShape.axis ? (polygonShape.axis.y1 - polygonShape.oy) * surface.unit : padItem.height
-                        GradientStop { position: 0.0; color: polygonShape.axis ? Qt.darker(polygonShape.fill, 1.25) : Qt.lighter(polygonShape.fill, 1.08) }
-                        GradientStop { position: 1.0; color: polygonShape.axis ? Qt.lighter(polygonShape.fill, 1.1) : Qt.darker(polygonShape.fill, 1.08) }
-                    }
-                    PathPolyline {
-                        path: padItem.polygon ? surface.polygonPath(padItem.modelData.vertices, polygonShape.ox,
-                                                                     polygonShape.oy, 0, 0, 1) : []
-                    }
-                }
-                // The hatch marks at a feather's near end: four short slanted strokes
-                ShapePath {
-                    strokeWidth: Math.max(1.5, surface.unit * 0.004)
-                    strokeColor: polygonShape.axis ? Qt.rgba(surface.theme.thunderHatch.r, surface.theme.thunderHatch.g,
-                                                             surface.theme.thunderHatch.b, 0.75) : "transparent"
-                    fillColor: "transparent"
-                    capStyle: ShapePath.RoundCap
-                    PathMultiline {
-                        paths: {
-                            var a = polygonShape.axis
-                            if (!a) return []
-                            var u = surface.unit
-                            var nx = (a.x0 - polygonShape.ox) * u, ny = (a.y0 - polygonShape.oy) * u
-                            var dx = (a.x1 - a.x0) * u, dy = (a.y1 - a.y0) * u
-                            var len = Math.sqrt(dx * dx + dy * dy)
-                            // across: mirrored with the axis (the right half's marks the left's mirror image)
-                            var ax = dx / len, ay = dy / len, side = ax >= 0 ? 1 : -1, rx = -ay * side, ry = ax * side
-                            var w = a.across * u
-                            var lines = []
-                            for (var k = 0; k < 4; k++) {
-                                var o = (k - 1.5) * 0.17 * w
-                                var sx = nx + ax * 0.22 * w + rx * o, sy = ny + ay * 0.22 * w + ry * o
-                                lines.push([Qt.point(sx, sy), Qt.point(sx + ax * 0.3 * w + rx * 0.12 * w,
-                                                                       sy + ay * 0.3 * w + ry * 0.12 * w)])
+                    // The hatch marks at a feather's near end: four short slanted strokes
+                    ShapePath {
+                        strokeWidth: Math.max(1.5, surface.unit * 0.004)
+                        strokeColor: polygonShape.axis ? Qt.rgba(surface.theme.thunderHatch.r, surface.theme.thunderHatch.g,
+                                                                 surface.theme.thunderHatch.b, 0.75) : "transparent"
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        PathMultiline {
+                            paths: {
+                                var a = polygonShape.axis
+                                if (!a) return []
+                                var u = surface.unit
+                                var nx = (a.x0 - polygonShape.ox) * u, ny = (a.y0 - polygonShape.oy) * u
+                                var dx = (a.x1 - a.x0) * u, dy = (a.y1 - a.y0) * u
+                                var len = Math.sqrt(dx * dx + dy * dy)
+                                // across: mirrored with the axis (the right half's marks the left's mirror image)
+                                var ax = dx / len, ay = dy / len, side = ax >= 0 ? 1 : -1, rx = -ay * side, ry = ax * side
+                                var w = a.across * u
+                                var lines = []
+                                for (var k = 0; k < 4; k++) {
+                                    var o = (k - 1.5) * 0.17 * w
+                                    var sx = nx + ax * 0.22 * w + rx * o, sy = ny + ay * 0.22 * w + ry * o
+                                    lines.push([Qt.point(sx, sy), Qt.point(sx + ax * 0.3 * w + rx * 0.12 * w,
+                                                                           sy + ay * 0.3 * w + ry * 0.12 * w)])
+                                }
+                                return lines
                             }
-                            return lines
                         }
                     }
                 }
-            }
-            // Rectangles and rounded rectangles (drum pads)
-            Rectangle {
-                anchors.fill: parent
-                visible: !padItem.elliptic && !padItem.polygon
-                radius: padItem.modelData.corner * surface.unit
-                color: surface.fieldColor(padItem.modelData, padItem.lit)
-                border.width: padItem.lit === "held" ? 3 : 1
-                border.color: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
-                Behavior on color { ColorAnimation { duration: 60 } }
-            }
-            // A thunder key's labels: its letter, the note number (or its controller) and name; on
-            // a feather towards its far end (as on the overlay)
-            Column {
-                visible: surface.showNames && padItem.polygon
-                anchors.centerIn: parent
-                readonly property var pad: padItem.modelData
-                readonly property var axis: pad.axis
-                anchors.horizontalCenterOffset: axis ? (axis.x0 + 0.68 * (axis.x1 - axis.x0) - pad.cx) * surface.unit : 0
-                anchors.verticalCenterOffset: axis ? (axis.y0 + 0.68 * (axis.y1 - axis.y0) - pad.cy) * surface.unit : 0
-                readonly property real size: surface.unit * 0.042
-                readonly property color ink: padItem.lit !== "" ? surface.theme.textOnLit
-                                             : padItem.modelData.action === "modifier" ? surface.theme.thunderFunction
-                                             : surface.theme.thunderText
-                Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    visible: parent.pad.kind !== "function"
-                    text: parent.pad.label
-                    color: parent.ink
-                    opacity: 0.7
-                    font.family: surface.theme.fontFamily
-                    font.pixelSize: Math.max(surface.theme.cellLabelMin, parent.size * 0.5)
+                // Rectangles and rounded rectangles (drum pads)
+                Rectangle {
+                    anchors.fill: parent
+                    visible: !padItem.elliptic && !padItem.polygon
+                    radius: padItem.modelData.corner * surface.unit
+                    color: surface.fieldColor(padItem.modelData, padItem.lit)
+                    border.width: padItem.lit === "held" ? 3 : 1
+                    border.color: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
+                    Behavior on color { ColorAnimation { duration: 60 } }
                 }
-                Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: {
-                        var p = parent.pad
-                        if (p.kind === "function") return p.action === "modifier" ? "1–9 preset" : p.label
-                        if (p.action === "xyz") return "X Y Z"
-                        if (p.action !== "note") return p.ccs.length > 0 ? "CC " + p.ccs[0] : ""
-                        return p.note !== null ? String(p.note) : ""
+                // A thunder key's labels: its letter, the note number (or its controller) and name; on
+                // a feather towards its far end (as on the overlay)
+                Column {
+                    visible: surface.showNames && padItem.polygon
+                    anchors.centerIn: parent
+                    readonly property var pad: padItem.modelData
+                    readonly property var axis: pad.axis
+                    anchors.horizontalCenterOffset: axis ? (axis.x0 + 0.68 * (axis.x1 - axis.x0) - pad.cx) * surface.unit : 0
+                    anchors.verticalCenterOffset: axis ? (axis.y0 + 0.68 * (axis.y1 - axis.y0) - pad.cy) * surface.unit : 0
+                    readonly property real size: surface.unit * 0.042
+                    readonly property color ink: padItem.lit !== "" ? surface.theme.textOnLit
+                                                 : padItem.modelData.action === "modifier" ? surface.theme.thunderFunction
+                                                 : surface.theme.thunderText
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        visible: parent.pad.kind !== "function"
+                        text: parent.pad.label
+                        color: parent.ink
+                        opacity: 0.7
+                        font.family: surface.theme.fontFamily
+                        font.pixelSize: Math.max(surface.theme.cellLabelMin, parent.size * 0.5)
                     }
-                    color: parent.ink
-                    font.family: surface.theme.fontFamily
-                    font.bold: parent.pad.kind !== "function" || parent.pad.action === "modifier"
-                    font.pixelSize: Math.max(surface.theme.cellLabelMin,
-                                             parent.pad.kind === "function" || parent.pad.role === "cc"
-                                             ? parent.size * 0.72 : parent.size)
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: {
+                            var p = parent.pad
+                            if (p.kind === "function") return p.action === "modifier" ? "1–9 preset" : p.label
+                            if (p.action === "xyz") return "X Y Z"
+                            if (p.action !== "note") return p.ccs.length > 0 ? "CC " + p.ccs[0] : ""
+                            return p.note !== null ? String(p.note) : ""
+                        }
+                        color: parent.ink
+                        font.family: surface.theme.fontFamily
+                        font.bold: parent.pad.kind !== "function" || parent.pad.action === "modifier"
+                        font.pixelSize: Math.max(surface.theme.cellLabelMin,
+                                                 parent.pad.kind === "function" || parent.pad.role === "cc"
+                                                 ? parent.size * 0.72 : parent.size)
+                    }
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        visible: text !== ""
+                        text: parent.pad.action === "xyz" ? "CC " + parent.pad.ccs.filter((c) => c !== null).join(" ")
+                              : parent.pad.action === "note" ? parent.pad.name : ""
+                        color: parent.ink
+                        opacity: 0.85
+                        font.family: surface.theme.fontFamily
+                        font.pixelSize: Math.max(surface.theme.cellLabelMin, parent.size * 0.55)
+                    }
                 }
-                Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    visible: text !== ""
-                    text: parent.pad.action === "xyz" ? "CC " + parent.pad.ccs.filter((c) => c !== null).join(" ")
-                          : parent.pad.action === "note" ? parent.pad.name : ""
-                    color: parent.ink
-                    opacity: 0.85
-                    font.family: surface.theme.fontFamily
-                    font.pixelSize: Math.max(surface.theme.cellLabelMin, parent.size * 0.55)
-                }
-            }
-            // The label upright, whatever the field's rotation
-            Column {
-                visible: surface.showNames && !padItem.polygon
-                anchors.centerIn: parent
-                rotation: -padItem.rotation
-                Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: surface.handpan || surface.hands ? padItem.modelData.name : padItem.modelData.label
-                    color: padItem.lit !== "" ? surface.theme.textOnLit : surface.theme.text
-                    font.family: surface.theme.fontFamily
-                    font.bold: padItem.modelData.role === "tonic"
-                    font.pixelSize: Math.max(surface.theme.cellLabelMin,
-                                             Math.min(padItem.width, padItem.height)
-                                             * (surface.handpan || surface.hands ? 0.26 : 0.14))
-                }
-                Text {
-                    visible: !surface.handpan && padItem.modelData.note !== null
-                             && (!surface.hands || surface.ringSettings.hands_show_degrees === true)
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: surface.hands ? String(padItem.modelData.degree + 1) : padItem.modelData.name
-                    color: padItem.lit !== "" ? surface.theme.textOnLit
-                                              : surface.hands ? surface.theme.text : surface.theme.textDim
-                    opacity: surface.hands ? 0.75 : 1
-                    font.family: surface.theme.fontFamily
-                    font.pixelSize: Math.max(surface.theme.cellLabelMin, Math.min(padItem.width, padItem.height) * 0.1)
+                // The label upright, whatever the field's rotation
+                Column {
+                    visible: surface.showNames && !padItem.polygon
+                    anchors.centerIn: parent
+                    rotation: -padItem.rotation
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: surface.handpan || surface.hands ? padItem.modelData.name : padItem.modelData.label
+                        color: padItem.lit !== "" ? surface.theme.textOnLit : surface.theme.text
+                        font.family: surface.theme.fontFamily
+                        font.bold: padItem.modelData.role === "tonic"
+                        font.pixelSize: Math.max(surface.theme.cellLabelMin,
+                                                 Math.min(padItem.width, padItem.height)
+                                                 * (surface.handpan || surface.hands ? 0.26 : 0.14))
+                    }
+                    Text {
+                        visible: !surface.handpan && padItem.modelData.note !== null
+                                 && (!surface.hands || surface.ringSettings.hands_show_degrees === true)
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: surface.hands ? String(padItem.modelData.degree + 1) : padItem.modelData.name
+                        color: padItem.lit !== "" ? surface.theme.textOnLit
+                                                  : surface.hands ? surface.theme.text : surface.theme.textDim
+                        opacity: surface.hands ? 0.75 : 1
+                        font.family: surface.theme.fontFamily
+                        font.pixelSize: Math.max(surface.theme.cellLabelMin, Math.min(padItem.width, padItem.height) * 0.1)
+                    }
                 }
             }
         }
+
     }
 
     // The touches: a fixed pool of markers (markerSlots), slot i drawing touchList[i]: the list
@@ -420,8 +452,8 @@ Item {
             id: mark
             required property int index
             readonly property var info: mark.index < surface.touchList.length ? surface.touchList[mark.index] : null
-            readonly property var pad: info && info.pad >= 0 && info.pad < surface.engine.pads.length
-                                       ? surface.engine.pads[info.pad] : null
+            readonly property var pad: info && info.pad >= 0 && info.pad < surface.pads.length
+                                       ? surface.pads[info.pad] : null
             readonly property real distance: info ? info.distance : 0
             readonly property real px: info ? info.x * surface.width : 0
             readonly property real py: info ? info.y * surface.height : 0
@@ -538,8 +570,8 @@ Item {
         for (var i = 0; i < touchList.length; i++) {
             var t = touchList[i]
             now[t.id] = true
-            if (!knownTouches[t.id] && t.pad >= 0 && t.pad < engine.pads.length) {
-                var pad = engine.pads[t.pad]
+            if (!knownTouches[t.id] && t.pad >= 0 && t.pad < pads.length) {
+                var pad = pads[t.pad]
                 rippleComponent.createObject(surface, {
                     cx: t.x0 * width, cy: t.y0 * height,
                     reach: Math.max(0.2, Math.min(1, t.distance0)) * Math.min(pad.rx, pad.ry, 0.12) * unit * 1.8})

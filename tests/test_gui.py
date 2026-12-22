@@ -276,6 +276,44 @@ class SurfaceTest(unittest.TestCase):
             qInstallMessageHandler(previous)
         self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
 
+    def test_thunder_rendering(self):
+        """What keeps the thunder cheap on a weak GPU: the pads in one cached layer, which a moving
+        finger doesn't touch (litRevision, which the pads bind, unchanged); the panel off with
+        showPanel."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.window.setWidth(1280)
+            self.window.setHeight(800)
+            self.assertTrue(self.bridge.set("surface", "thunder"))
+            QTest.qWait(100)
+            surface = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+            layer = self.window.findChild(QtQuick.QQuickItem, "padLayer")
+            self.assertTrue(layer.property("cached"))
+            device = QTest.createTouchDevice()
+            QTest.touchEvent(self.window, device).press(0, self.pad_point(19)).commit()
+            QTest.qWait(40)
+            lit_revision = self.bridge.litRevision
+            revision = self.bridge.revision
+            p = self.pad_point(19)
+            for k in range(1, 6):
+                QTest.touchEvent(self.window, device).move(0, p + QPoint(0, 2 * k)).commit()
+                QTest.qWait(20)
+            self.assertGreater(self.bridge.revision, revision)
+            self.assertEqual(self.bridge.litRevision, lit_revision)
+            QTest.touchEvent(self.window, device).release(0, p + QPoint(0, 10)).commit()
+            QTest.qWait(40)
+            self.assertGreater(self.bridge.litRevision, lit_revision)
+            self.assertEqual(self.bridge.padLit(19), "")
+            panel = self.window.findChild(QtQuick.QQuickItem, "thunderPanel")
+            self.assertTrue(panel.isVisible())
+            surface.setProperty("showPanel", False)
+            self.assertFalse(panel.isVisible())
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
     def test_hands_calibration(self):
         """The calibration from the settings bar: the overlay shows, three touches held a second
         (real touch events on the surface) fill the progress ring, nothing plays, the layout takes

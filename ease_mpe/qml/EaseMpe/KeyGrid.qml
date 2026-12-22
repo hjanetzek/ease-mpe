@@ -7,7 +7,7 @@
 //
 // Properties:
 //   engine            required: the bridge (ease_mpe.qt_bridge.EaseBridge, or an object with the
-//                     same members: columns, rows, cells, revision, cellLit(index), touches,
+//                     same members: columns, rows, cells, revision, litRevision, cellLit(index), touches,
 //                     touchDown/touchMove/touchUp(id, x, y); optionally qtContact and
 //                     touchContact(id, pressure, width, height): Qt's contact values, called
 //                     before touchDown / touchMove where qtContact is true)
@@ -68,7 +68,7 @@ Item {
             required property var modelData
             required property int index
             info: modelData
-            lit: { grid.engine.revision; return grid.engine.cellLit(index) }
+            lit: { grid.engine.litRevision; return grid.engine.cellLit(index) }
             theme: grid.theme
             gap: grid.gap
             showName: grid.showNames

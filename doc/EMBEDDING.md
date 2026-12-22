@@ -263,7 +263,8 @@ own: the settings bar is not part of it, a host shows its own settings UI and ca
 
 The engine interface KeyGrid uses: `columns`, `rows`, `cells` (list of maps: col, row, name,
 role "tonic"/"scale"/"outside", visible, note), `revision` (bumped when lit cells or touches
-change), `cellLit(index)` ("", "held", "sounding"), `touches` (maps: id, x, y, x0, y0,
+change), `litRevision` (bumped only when the lit cells change: the cells bind it, so a moving
+finger doesn't make every cell ask `cellLit` again), `cellLit(index)` ("", "held", "sounding"), `touches` (maps: id, x, y, x0, y0,
 bend_semitones, timbre, stolen, velocity, z, extra, ...), `touchDown/touchMove/touchUp(id, x, y)`;
 optionally `settings` (map: z_source, z_target, z_cc, pad_angle_cc, pad_bend, pad_bend_range)
 for the rings.
@@ -273,12 +274,21 @@ for the rings.
 The drums, the handpan, the hands and the thunder layout (`Settings.surface`): the same properties and signals as KeyGrid
 (`engine`, `theme`, `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `inputEnabled`,
 `showNames`, `showMarkers`, `showRings`, `showRingLabels`, `markerSlots`, `activeTouches`,
-`touchPressed`, `touchReleased`; the rings at most two pad radii); the engine adds
-`pads`, `pan`, `padLit(index)` and `surface`, optionally `padGroups` (the hands' clusters),
+`touchPressed`, `touchReleased`; the rings at most two pad radii) and `showPanel` (default
+`true`: the thunder's rounded panel behind its keys; `false`: nothing of its own behind the keys,
+e.g. embedded in zynthian with `theme.background: "transparent"`, the keys straight on the
+host's background: no rounded rect, no full-surface fill); the engine adds
+`pads`, `pan`, `padLit(index)` (bound to `litRevision`) and `surface`, optionally `padGroups` (the hands' clusters),
 `padPanel` (the thunder's panel) and
 `settings.hands_show_degrees`; the theme's `handGroup` colours the hands' patches. A host shows KeyGrid or PadSurface by
 `bridge.surface` and passes the shown one's geometry to `setGridGeometry` (its aspect lays out
 the pads; without a bridge: `Instrument.set_aspect(width / height)`).
+
+Rendering: the pads, their labels, the panel, the pan and the hands' patches are one cached layer
+(a texture of the surface's size, 4x multisampled, drawn again only when a pad lights or goes
+out); only the touches draw live on top. So a weak GPU (the Duet's Mali) draws a moving finger
+as one textured quad plus the markers. An engine must not change `pads` per touch: each read of
+a list property from QML converts the whole list (PadSurface reads it once per layout).
 
 ### EaseBridge (`ease_mpe.qt_bridge`)
 
@@ -298,7 +308,7 @@ TouchSource), `log(text)`, `post_status(text)`, `detach()` (stop following the i
 
 | property | default | |
 |---|---|---|
-| `background` | `#121316` | behind the cells |
+| `background` | `#121316` | behind the cells and pads; `"transparent"`: nothing drawn (the host's own background shows) |
 | `tonic`, `inScale`, `outside` | `#2f63c8`, `#3a3d47`, `#1d1e23` | cells by role |
 | `held`, `sounding`, `echo` | `#f2c14e`, `#9c7f32`, `#3f8f6a` | a touched cell, cells of a sounding note (any row), incoming notes (phase 2) |
 | `text`, `textDim`, `textOnLit` | `#e4e4ea`, `#7c7d86`, `#1a1a1a` | note names, outside cells' names and labels, names on lit cells |

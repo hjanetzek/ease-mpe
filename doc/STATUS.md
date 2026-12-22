@@ -13,6 +13,19 @@
   byte parity Python / C (scripted, presets, fuzz), clang size checks for 64/32-bit, a GUI test,
   offscreen screenshots. Open: playing it on the Duet; whether CC74 should run the other way along
   the feathers; the note names use C4 = 60 (the overlay's picture C3 = 60).
+- **Rendering on weak GPUs** (the Duet: "super slow even with rings off" in thunder): the cost
+  was not the GPU but the UI thread. Every touch tick (16 ms) the pan's slap check read
+  `engine.pads` twice per pad, and each read converts the whole Python list (the thunder's 34
+  pads with vertices) to JS: 37 ms per tick on the desktop (offscreen 22 fps; handpan 3 ms).
+  Now PadSurface reads `engine.pads` once per layout, the pads and cells bind the new
+  `litRevision` (only when lit cells change, not per finger move), and the static part (the
+  panel, the pan, the hands' patches, the pads and their labels) is one cached layer (4x MSAA,
+  `Shape.GeometryRenderer` instead of CurveRenderer), drawn again only when a pad lights; the
+  touches draw live on top (their dashed outlines stay CurveRenderer: few, curved). Thunder, 3
+  fingers moving: tick 37 → 1.4 ms, 22 → 125 fps offscreen; desktop GPU 28 → 119 fps (vsync).
+  `PadSurface.showPanel` (default true): false drops the thunder's rounded panel (zynthian
+  embedding; with `theme.background: "transparent"` nothing is drawn behind the keys).
+  Open: confirm on the Duet.
 - **Played on the Duet (2026-12-22):** hands, the rotation and the calibration work (calibration
   confirmed by the user). **Open, for later: the stacking of the rows.** With the default fan
   (2.0) the rows hang like branches of a V and leave a large empty triangle between the hands at

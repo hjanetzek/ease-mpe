@@ -12,7 +12,8 @@ instrument (through its lock) and emits the signals.
 The interface the QML pieces of ``EaseMpe`` use (so another engine, e.g. a touch controller of
 phase 3, can drive the same KeyGrid): ``columns``, ``rows``, ``cells`` (dicts: col, row, name,
 role, visible; ``layoutRevision``), ``revision`` (bumped when the lit cells or the touches change),
-``cellLit(index)`` ("", "held", "sounding"), ``touches`` (dicts: id, x, y, x0, y0, bend_semitones,
+``litRevision`` (bumped only when the lit cells change: what the cells bind, so a moving finger
+doesn't make every cell ask again), ``cellLit(index)`` ("", "held", "sounding"), ``touches`` (dicts: id, x, y, x0, y0, bend_semitones,
 timbre, ...), ``touchDown/touchMove/touchUp(id, x, y)`` (normalised: x from the left, y from the
 top of the grid).
 
@@ -74,6 +75,7 @@ def _ranges(channels: list[int]) -> list[str]:
 class EaseBridge(QObject):
     layoutChanged = Signal()
     revisionChanged = Signal()
+    litChanged = Signal()
     settingsChanged = Signal()
     statusChanged = Signal()
     logChanged = Signal()
@@ -88,6 +90,7 @@ class EaseBridge(QObject):
         self.source = TouchSource()
         self.source.connect(instrument.touch)
         self._revision = 0
+        self._lit_revision = 0
         self._layout_revision = 0
         self._dirty: set[str] = set()
         self._dirty_lock = threading.Lock()
@@ -165,8 +168,10 @@ class EaseBridge(QObject):
             if pads is not None and pads.panel else {}
         self._layout_revision += 1
 
-    def _update_lit(self) -> None:
+    def _update_lit(self) -> bool:
+        """The lit cells and the touches read again; True when the lit cells changed."""
         lit = self.instrument.lit()
+        before = (self._pad_lit, self._lit)
         if self._pads:
             self._pad_lit = [lit.get((p["index"], 0), "") for p in self._pads]
             self._lit = []
@@ -174,6 +179,7 @@ class EaseBridge(QObject):
             self._pad_lit = []
             self._lit = [lit.get((c["col"], c["row"]), "") for c in self._cells]
         self._touches = self.instrument.touches_info()
+        return (self._pad_lit, self._lit) != before
 
     def _tick(self) -> None:
         self.instrument.poll()  # the native engine's touches and MIDI (nothing without it)
@@ -194,7 +200,9 @@ class EaseBridge(QObject):
             self.calibrationChanged.emit()
             self.statusChanged.emit()
         if dirty & {"touches", "cells"}:
-            self._update_lit()
+            if self._update_lit() or "cells" in dirty:
+                self._lit_revision += 1
+                self.litChanged.emit()
             self._revision += 1
             self.revisionChanged.emit()
         if self._log_dirty and self._monitor_visible:
@@ -233,6 +241,10 @@ class EaseBridge(QObject):
     @Property(int, notify=revisionChanged)
     def revision(self):
         return self._revision
+
+    @Property(int, notify=litChanged)
+    def litRevision(self):
+        return self._lit_revision
 
     @Property("QVariantList", notify=revisionChanged)
     def touches(self):
