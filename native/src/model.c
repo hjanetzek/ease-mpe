@@ -387,8 +387,58 @@ _Static_assert(sizeof(easempe_pad_settings) == 88, "easempe_pad_settings: ABI 2 
 _Static_assert(sizeof(easempe_table) == (sizeof(void *) == 8 ? 368 : _Alignof(double) == 8 ? 360 : 352),
                "easempe_table: ABI 2 size");
 _Static_assert(offsetof(easempe_table, expression) % sizeof(void *) == 0, "easempe_table.expression: aligned");
+_Static_assert(offsetof(easempe_table, pad_extras) % sizeof(void *) == 0, "easempe_table.pad_extras: aligned");
+_Static_assert(sizeof(easempe_pad_extra) == 232, "easempe_pad_extra: size");
 _Static_assert(sizeof(easempe_touch_state) == 144, "easempe_touch_state: ABI 2 size");
+_Static_assert(offsetof(easempe_touch_state, pitch) == 72, "easempe_touch_state: extra took reserved space");
 _Static_assert(sizeof(easempe_device_info) == 472, "easempe_device_info: ABI 2 size");
+
+const easempe_pad_extra *pad_extra(const model_table *t, int i)
+{
+    return t->extras != NULL ? &t->extras[i] : NULL;
+}
+
+static int pad_slides(const easempe_pad_extra *x)
+{
+    return x != NULL && (x->axis[0] != 0 || x->axis[1] != 0);
+}
+
+/* pads.py polygon_distance */
+double polygon_distance(const easempe_pad_extra *x, double lx, double ly, double margin)
+{
+    int n = x->vertex_count;
+    double h = 0;
+    for (int i = 0; i < n; i++) {
+        int j = i + 1 < n ? i + 1 : 0;
+        double x0 = x->vertices[2 * i], y0 = x->vertices[2 * i + 1];
+        double x1 = x->vertices[2 * j], y1 = x->vertices[2 * j + 1];
+        double nx = y1 - y0;
+        double ny = x0 - x1;
+        double c = nx * x0 + ny * y0;
+        if (c < 0) {
+            nx = -nx;
+            ny = -ny;
+            c = -c;
+        }
+        double v = (nx * lx + ny * ly) / (c + margin * sqrt(nx * nx + ny * ny));
+        if (i == 0 || v > h)
+            h = v;
+    }
+    return h;
+}
+
+/* pads.py along */
+static double pad_along(const easempe_pad_extra *x, double lx, double ly)
+{
+    double t = (x->axis[0] * lx + x->axis[1] * ly - x->along_min) / (x->along_max - x->along_min);
+    return t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+}
+
+/* pads.py across */
+static double pad_across(const easempe_pad_extra *x, double lx, double ly)
+{
+    return (x->axis[0] * ly - x->axis[1] * lx) / x->across;
+}
 
 void pad_local(const easempe_pad *p, double px, double py, double *lx, double *ly)
 {
@@ -400,8 +450,10 @@ void pad_local(const easempe_pad *p, double px, double py, double *lx, double *l
     *ly = -s * dx + c * dy;
 }
 
-int pad_contains(const easempe_pad *p, double lx, double ly)
+int pad_contains(const easempe_pad *p, const easempe_pad_extra *x, double lx, double ly)
 {
+    if (p->shape == EASEMPE_PAD_POLYGON)
+        return polygon_distance(x, lx, ly, 0.0) <= 1.0;
     if (p->shape == EASEMPE_PAD_ELLIPSE) {
         double u = lx / p->rx;
         double v = ly / p->ry;
@@ -420,8 +472,10 @@ int pad_contains(const easempe_pad *p, double lx, double ly)
     return 1;
 }
 
-double pad_hit_distance(const easempe_pad *p, double lx, double ly)
+double pad_hit_distance(const easempe_pad *p, const easempe_pad_extra *x, double lx, double ly)
 {
+    if (p->shape == EASEMPE_PAD_POLYGON)
+        return polygon_distance(x, lx, ly, 0.0);
     if (p->shape == EASEMPE_PAD_ELLIPSE) {
         double u = lx / p->rx;
         double v = ly / p->ry;
@@ -444,10 +498,11 @@ int pad_hit(const model_table *t, double x, double y, double *lx, double *ly)
         const easempe_pad *p = &t->pads[i];
         if (p->hit == EASEMPE_PAD_HIT_BACKGROUND)
             continue;
+        const easempe_pad_extra *x = pad_extra(t, i);
         double u, v;
         pad_local(p, px, y, &u, &v);
-        double h = pad_hit_distance(p, u, v);
-        if ((pad_contains(p, u, v) || (scale > 1.0 && h <= scale)) && (best < 0 || h < best_h)) {
+        double h = pad_hit_distance(p, x, u, v);
+        if ((pad_contains(p, x, u, v) || (scale > 1.0 && h <= scale)) && (best < 0 || h < best_h)) {
             best = i;
             best_h = h;
             best_lx = u;
@@ -470,7 +525,7 @@ int pad_hit(const model_table *t, double x, double y, double *lx, double *ly)
         if (p->hit != EASEMPE_PAD_HIT_BACKGROUND)
             continue;
         pad_local(p, px, y, lx, ly);
-        if (pad_contains(p, *lx, *ly))
+        if (pad_contains(p, pad_extra(t, i), *lx, *ly))
             return i;
     }
     if (near >= 0 && s->hit_max > scale && near_h <= s->hit_max) {
@@ -481,8 +536,10 @@ int pad_hit(const model_table *t, double x, double y, double *lx, double *ly)
     return -1;
 }
 
-double pad_distance(const easempe_pad *p, double lx, double ly)
+double pad_distance(const easempe_pad *p, const easempe_pad_extra *x, double lx, double ly)
 {
+    if (p->shape == EASEMPE_PAD_POLYGON)
+        return polygon_distance(x, lx, ly, 0.0);
     double u = lx / p->rx;
     double v = ly / p->ry;
     return sqrt(u * u + v * v);
@@ -498,8 +555,15 @@ double pad_angle(const easempe_pad *p, double lx, double ly)
     return a;
 }
 
-double pad_expression_distance(const easempe_pad_settings *s, const easempe_pad *p, double lx, double ly)
+double pad_expression_distance(const easempe_pad_settings *s, const easempe_pad *p, const easempe_pad_extra *x,
+                               double lx, double ly)
 {
+    if (pad_slides(x))
+        return pad_along(x, lx, ly);
+    if (p->shape == EASEMPE_PAD_POLYGON) {
+        double e = polygon_distance(x, lx, ly, s->timbre_margin);
+        return e < 1.0 ? e : 1.0;
+    }
     double u = lx / (p->rx + s->timbre_margin);
     double v = ly / (p->ry + s->timbre_margin);
     double e;
@@ -570,10 +634,17 @@ int32_t pad_angle_value(double a)
     return (int32_t)(v < 0 ? 0 : v > 127 ? 127 : v);
 }
 
-double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, double lx0, double ly0, double d0,
-                double lx, double ly, double d)
+double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, const easempe_pad_extra *x, double lx0,
+                double ly0, double d0, double lx, double ly, double d)
 {
     double delta;
+    if (pad_slides(x)) {
+        if (s->slide_bend_range == 0)
+            return 0.0;
+        delta = pad_across(x, lx, ly) - pad_across(x, lx0, ly0);
+        delta = delta < -1.0 ? -1.0 : delta > 1.0 ? 1.0 : delta;
+        return s->slide_bend_range * delta;
+    }
     switch (s->bend_mode) {
     case EASEMPE_PAD_BEND_RADIAL:
         delta = d - d0;
@@ -669,6 +740,8 @@ static int32_t timbre_at(const model *m, const model_touch *t, double r)
     return (int32_t)(v < 0 ? 0 : v > 127 ? 127 : v);
 }
 
+static void control_up(model *m, const model_touch *t);
+
 static int touch_up(model *m, int32_t id)
 {
     int i = find_touch(m, id);
@@ -677,7 +750,9 @@ static int touch_up(model *m, int32_t id)
     model_touch t = m->touches[i];
     memmove(&m->touches[i], &m->touches[i + 1], (size_t)(m->ntouches - i - 1) * sizeof m->touches[0]);
     m->ntouches--;
-    if (!t.stolen)
+    if (t.note == EASEMPE_NONE)
+        control_up(m, &t);
+    else if (!t.stolen)
         out_note_off(m, t.id);
     return 1;
 }
@@ -743,6 +818,109 @@ int32_t model_velocity(const easempe_settings *s, int32_t pressure, int32_t size
     return (int32_t)(1 + model_round(f * 126));
 }
 
+/* Instrument._control_values: a controller pad's values at the strike or a move, each sent when
+ * it changed */
+static void control_values(model *m, model_touch *t, const easempe_pad *p, const easempe_pad_extra *x, double lx,
+                           double ly, double e, const model_raw *raw, uint64_t time_us, int strike)
+{
+    const model_table *tab = m->table;
+    int32_t values[3];
+    int n;
+    if (x->action == EASEMPE_PAD_XYZ) {
+        double fx = (lx + p->rx) / (2 * p->rx);
+        double fy = (p->ry - ly) / (2 * p->ry);
+        values[0] = (int32_t)model_round((fx < 0.0 ? 0.0 : fx > 1.0 ? 1.0 : fx) * 127);
+        values[1] = (int32_t)model_round((fy < 0.0 ? 0.0 : fy > 1.0 ? 1.0 : fy) * 127);
+        if (tab->has_expr && tab->expr.z.source != EASEMPE_SOURCE_NONE && (strike || tab->expr.z_continuous))
+            z_follow(tab, t, raw, time_us);
+        values[2] = t->z >= 0 ? t->z : NONE;
+        t->timbre = values[1];
+        t->extra = values[0];
+        n = 3;
+    } else if (x->action == EASEMPE_PAD_BUTTON) {
+        values[0] = 127;
+        t->timbre = 127;
+        n = 1;
+    } else {
+        values[0] = (int32_t)model_round((e < 0.0 ? 0.0 : e > 1.0 ? 1.0 : e) * 127);
+        t->timbre = values[0];
+        n = 1;
+    }
+    for (int k = 0; k < n; k++) {
+        if (values[k] != NONE && values[k] != t->sent[k]) {
+            t->sent[k] = values[k];
+            if (t->channel != EASEMPE_NONE && x->cc[k] != EASEMPE_NONE)
+                send_cc(m, t->channel, x->cc[k], values[k]);
+        }
+    }
+}
+
+/* Instrument._control_down: a touch on a pad that plays no note */
+static int control_down(model *m, int32_t id, int i, double x, double y, double lx, double ly, int from_device,
+                        uint64_t time_us, const model_raw *raw, int silent)
+{
+    const model_table *tab = m->table;
+    const easempe_pad *p = &tab->pads[i];
+    const easempe_pad_extra *ex = pad_extra(tab, i);
+    model_touch t;
+    memset(&t, 0, sizeof t);
+    t.id = id;
+    t.pad = i;
+    t.col = i;
+    t.row = 0;
+    t.u0 = lx;
+    t.r0 = ly;
+    t.x0 = t.x = x;
+    t.y0 = t.y = y;
+    t.distance0 = t.distance = pad_distance(p, ex, lx, ly);
+    double e = pad_expression_distance(&tab->pad, p, ex, lx, ly);
+    t.expression0 = t.expression = e;
+    t.angle = pad_angle(p, lx, ly);
+    t.channel = m->out_kind != OUT_MUTE && !silent ? ex->channel : EASEMPE_NONE;
+    t.note = EASEMPE_NONE;
+    t.pitch = 0.0;
+    t.bend = BEND_CENTRE;
+    t.timbre = -1;
+    t.velocity = 0;
+    t.from_device = from_device;
+    t.raw_pressure = raw->pressure;
+    t.raw_major = raw->major;
+    t.raw_minor = raw->minor;
+    t.down_time_us = time_us;
+    t.z = -1;
+    t.z_level = -1;
+    t.extra = -1;
+    t.sent[0] = t.sent[1] = t.sent[2] = NONE;
+    if (!silent) {
+        t.nsent = ex->action == EASEMPE_PAD_XYZ ? 3 : 1;
+        control_values(m, &t, p, ex, lx, ly, e, raw, time_us, 1);
+    }
+    m->touches[m->ntouches++] = t;
+    return 1;
+}
+
+/* Instrument._control_up: a button sends 0, an xyz pad's Z 0 (if it sent one) */
+static void control_up(model *m, const model_touch *t)
+{
+    const easempe_pad_extra *x = pad_extra(m->table, t->pad);
+    if (t->channel == EASEMPE_NONE || t->nsent == 0)
+        return;
+    if (x->action == EASEMPE_PAD_BUTTON)
+        send_cc(m, t->channel, x->cc[0], 0);
+    else if (x->action == EASEMPE_PAD_XYZ && t->sent[2] != NONE && t->sent[2] != 0 && x->cc[2] != EASEMPE_NONE)
+        send_cc(m, t->channel, x->cc[2], 0);
+}
+
+static int modifier_held(const model *m)
+{
+    for (int k = 0; k < m->ntouches; k++) {
+        const easempe_pad_extra *x = m->touches[k].pad >= 0 ? pad_extra(m->table, m->touches[k].pad) : NULL;
+        if (x != NULL && x->action == EASEMPE_PAD_MODIFIER)
+            return 1;
+    }
+    return 0;
+}
+
 /* Instrument._pad_down */
 static int pad_down(model *m, int32_t id, double x, double y, int from_device, uint64_t time_us,
                     const model_raw *raw)
@@ -750,7 +928,14 @@ static int pad_down(model *m, int32_t id, double x, double y, int from_device, u
     const model_table *tab = m->table;
     double lx, ly;
     int i = pad_hit(tab, x, y, &lx, &ly);
-    if (i < 0 || tab->pads[i].note == EASEMPE_NONE)
+    if (i < 0)
+        return 0;
+    const easempe_pad_extra *ex = pad_extra(tab, i);
+    if (ex != NULL && ex->preset > 0 && modifier_held(m))
+        return control_down(m, id, i, x, y, lx, ly, from_device, time_us, raw, 1);  /* selects its preset */
+    if (ex != NULL && ex->action != EASEMPE_PAD_NOTE)
+        return control_down(m, id, i, x, y, lx, ly, from_device, time_us, raw, ex->action == EASEMPE_PAD_MODIFIER);
+    if (tab->pads[i].note == EASEMPE_NONE)
         return 0;
     const easempe_pad *p = &tab->pads[i];
     const easempe_pad_settings *ps = &tab->pad;
@@ -764,8 +949,8 @@ static int pad_down(model *m, int32_t id, double x, double y, int from_device, u
     t.r0 = ly;
     t.x0 = t.x = x;
     t.y0 = t.y = y;
-    double d = pad_distance(p, lx, ly);
-    double e = pad_expression_distance(ps, p, lx, ly);
+    double d = pad_distance(p, ex, lx, ly);
+    double e = pad_expression_distance(ps, p, ex, lx, ly);
     t.distance0 = t.distance = d;
     t.expression0 = t.expression = e;
     t.angle = pad_angle(p, lx, ly);
@@ -804,16 +989,22 @@ static void pad_move(model *m, model_touch *t, double x, double y, const model_r
 {
     const model_table *tab = m->table;
     const easempe_pad *p = &tab->pads[t->pad];
+    const easempe_pad_extra *ex = pad_extra(tab, t->pad);
     const easempe_pad_settings *ps = &tab->pad;
     double lx, ly;
     pad_local(p, x * ps->aspect, y, &lx, &ly);
-    double d = pad_distance(p, lx, ly);
-    double e = pad_expression_distance(ps, p, lx, ly);
+    double d = pad_distance(p, ex, lx, ly);
+    double e = pad_expression_distance(ps, p, ex, lx, ly);
     t->distance = d;
     t->expression = e;
     t->angle = pad_angle(p, lx, ly);
+    if (t->note == EASEMPE_NONE) {  /* Instrument._pad_move: a controller pad's touch */
+        if (t->nsent > 0)
+            control_values(m, t, p, ex, lx, ly, e, raw, time_us, 0);
+        return;
+    }
     t->timbre = pad_timbre(ps, e);
-    double semitones = p->detune / 10000.0 + pad_bend(ps, p, t->u0, t->r0, t->expression0, lx, ly, e);
+    double semitones = p->detune / 10000.0 + pad_bend(ps, p, ex, t->u0, t->r0, t->expression0, lx, ly, e);
     t->pitch = (double)t->note + semitones;
     t->bend = model_bend_value(semitones, m->bend_range);
     int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t->angle) : NONE;
@@ -980,6 +1171,48 @@ static int chan_ok(int32_t c, int none_ok)
     return (none_ok && c == EASEMPE_NONE) || (c >= 0 && c <= 15);
 }
 
+static int cc_ok(int32_t c, int none_ok)
+{
+    return (none_ok && c == EASEMPE_NONE) || (c >= 0 && c <= 127);
+}
+
+/* A pad's extra: the action's fields, the slide, the polygon convex around the frame's origin */
+static int extra_ok(const easempe_pad_extra *x, const easempe_pad *p)
+{
+    if (x->action < EASEMPE_PAD_NOTE || x->action > EASEMPE_PAD_MODIFIER || !chan_ok(x->channel, 1) ||
+        x->preset < 0 || x->preset > 9)
+        return 0;
+    if (x->action == EASEMPE_PAD_XYZ && !(cc_ok(x->cc[0], 1) && cc_ok(x->cc[1], 1) && cc_ok(x->cc[2], 1)))
+        return 0;
+    if ((x->action == EASEMPE_PAD_BUTTON || x->action == EASEMPE_PAD_SLIDER) && !cc_ok(x->cc[0], 1))
+        return 0;
+    if (!isfinite(x->axis[0]) || !isfinite(x->axis[1]))
+        return 0;
+    if (pad_slides(x) && !(isfinite(x->along_min) && isfinite(x->along_max) && x->along_max > x->along_min &&
+                           isfinite(x->across) && x->across > 0))
+        return 0;
+    if (x->action == EASEMPE_PAD_SLIDER && !pad_slides(x))
+        return 0;
+    if (p->shape != EASEMPE_PAD_POLYGON)
+        return 1;
+    int n = x->vertex_count;
+    if (n < 3 || n > EASEMPE_PAD_MAX_VERTICES)
+        return 0;
+    double sign = 0;
+    for (int i = 0; i < n; i++) {
+        const double *a = &x->vertices[2 * i], *b = &x->vertices[2 * ((i + 1) % n)], *c = &x->vertices[2 * ((i + 2) % n)];
+        if (!isfinite(a[0]) || !isfinite(a[1]))
+            return 0;
+        double around = a[0] * b[1] - a[1] * b[0];                                  /* the origin inside */
+        double turn = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);  /* convex */
+        if (sign == 0)
+            sign = around > 0 ? 1 : -1;
+        if (!(around * sign > 0) || turn * sign < 0)
+            return 0;
+    }
+    return 1;
+}
+
 static int mapping_ok(const easempe_mapping *m, int velocity)
 {
     if (m->source < EASEMPE_SOURCE_NONE || m->source > EASEMPE_SOURCE_AREA)
@@ -1045,12 +1278,17 @@ model_table *model_table_copy(const easempe_table *src, int *err)
             !(ps->hit_scale >= 0 && isfinite(ps->hit_scale)) || !(ps->hit_max >= 0 && isfinite(ps->hit_max)) ||
             !(ps->timbre_margin >= 0 && isfinite(ps->timbre_margin)))
             return NULL;
+        if (!(isfinite(ps->slide_bend_range)))
+            return NULL;
         for (int32_t i = 0; i < src->pad_count; i++) {
             const easempe_pad *p = &src->pads[i];
+            const easempe_pad_extra *x = src->pad_extras != NULL ? &src->pad_extras[i] : NULL;
+            if ((x != NULL && !extra_ok(x, p)) || (p->shape == EASEMPE_PAD_POLYGON && x == NULL))
+                return NULL;
             if (!(p->rx > 0 && p->ry > 0 && isfinite(p->rx) && isfinite(p->ry) && isfinite(p->cx) &&
                   isfinite(p->cy) && isfinite(p->angle) && p->corner >= 0 && p->corner <= p->rx &&
                   p->corner <= p->ry) ||
-                p->shape < EASEMPE_PAD_RECT || p->shape > EASEMPE_PAD_ROUNDED ||
+                p->shape < EASEMPE_PAD_RECT || p->shape > EASEMPE_PAD_POLYGON ||
                 p->hit < EASEMPE_PAD_HIT_FIELD || p->hit > EASEMPE_PAD_HIT_BACKGROUND ||
                 (p->note != EASEMPE_NONE && (p->note < 0 || p->note > 127)) ||
                 p->detune < -EASEMPE_PAD_DETUNE_UNIT || p->detune > EASEMPE_PAD_DETUNE_UNIT)
@@ -1071,8 +1309,9 @@ model_table *model_table_copy(const easempe_table *src, int *err)
     }
     size_t ncells = (size_t)src->columns * (size_t)src->rows;
     size_t nnotes = (size_t)src->rows * (size_t)src->key_count;
-    model_table *t = malloc(sizeof *t + npads * sizeof(easempe_pad) + ncells * sizeof(easempe_cell) +
-                            nnotes * sizeof(double));
+    size_t nextras = npads > 0 && src->pad_extras != NULL ? npads : 0;
+    model_table *t = malloc(sizeof *t + npads * sizeof(easempe_pad) + nextras * sizeof(easempe_pad_extra) +
+                            ncells * sizeof(easempe_cell) + nnotes * sizeof(double));
     if (t == NULL) {
         *err = -ENOMEM;
         return NULL;
@@ -1093,10 +1332,14 @@ model_table *model_table_copy(const easempe_table *src, int *err)
     else
         memset(&t->expr, 0, sizeof t->expr);
     t->pads = (easempe_pad *)(t + 1);  /* the pads first: doubles, aligned after the struct */
-    t->cells = (easempe_cell *)(t->pads + npads);
+    easempe_pad_extra *extras = (easempe_pad_extra *)(t->pads + npads);
+    t->extras = nextras > 0 ? extras : NULL;
+    t->cells = (easempe_cell *)(extras + nextras);
     t->row_notes = (double *)(t->cells + ncells);
     if (npads > 0)
         memcpy(t->pads, src->pads, npads * sizeof(easempe_pad));
+    if (nextras > 0)
+        memcpy(t->extras, src->pad_extras, nextras * sizeof(easempe_pad_extra));
     memcpy(t->cells, src->cells, ncells * sizeof(easempe_cell));
     memcpy(t->row_notes, src->row_notes, nnotes * sizeof(double));
     *err = 0;

@@ -201,7 +201,7 @@ class StateTest(unittest.TestCase):
         inst = Instrument(RecordingOut(), Settings().updated(scale="dorian", tonic="D", exclude_channels=[9],
                                                              mode="channel", channel=5))
         state = json.loads(json.dumps(inst.to_dict()))
-        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 7))
+        self.assertEqual((state["format"], state["version"]), (STATE_FORMAT, 8))
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)

@@ -144,10 +144,10 @@ drawing, not the points), at about 30 fps while something changes. `TouchDebug.q
 plots, the range handles (a drag applies the input range when let go) and the mapping editor,
 as an overlay over the surface or as a panel.
 
-## Pads (drums, handpan, hands)
+## Pads (drums, handpan, hands, thunder)
 
 `Settings.surface` chooses what the touches play: the keygrid, or a `pads.PadSurface` the
-instrument builds (`Instrument.pads`) for "drums", "handpan" or "hands". Pads live in surface units (x
+instrument builds (`Instrument.pads`) for "drums", "handpan", "hands" or "thunder". Pads live in surface units (x
 `0..aspect`, y `0..1`), so the handpan stays round: the bridge gives the instrument the
 surface's aspect (`set_aspect`, from `setGridGeometry`), which lays the pads out again (held
 notes end) when it changes.
@@ -223,10 +223,51 @@ view: the instrument is the ring's one reader). `poll` (the bridge's timer, the 
 `set_native_enabled` state. `HandCalibration.qml` draws the overlay from `engine.calibration`
 (the fingers, the derived hand's fields, the progress), its touches go through to the surface.
 
+**Polygon pads** (`SHAPE_POLYGON`, the thunder layout): a pad's corners (`Pad.vertices`, at
+most 8) in its frame, convex, the centre (their average) inside; `rx` / `ry` are their bounding
+box's half extents (the angle, the drawing's frame, `PadSurface.point`). One function
+(`pads.polygon_distance`, model.c the same) gives every distance: over the edges with n the
+outward normal and v a corner of it, the largest `(n · p) / (n · v + m |n|)`, the smallest factor
+the polygon (each edge moved out by m along its normal) is scaled by about the centre to hold the
+point, exact for convex polygons. With m 0 it is the hit distance h (1 on the drawn edge: the
+weighted nearest rule and the enlarged areas `h <= hit_scale` work as for the ellipses) and the
+distance d; with m = `timbre_margin` the expression's distance e (the margin added along the
+normals, mitred corners; clamped to 1). A **slide pad** (`Pad.axis`: a unit direction, the two
+ends' projections, the half width) has e = the position along the axis instead (0 at the near
+end, 1 at the far end, clamped) and its bend from the move across it since the strike, in half
+widths (`thunder_feather_bend` semitones per half width; `pad_bend` doesn't apply).
+
+**Controller pads** (`Pad.action`): `note` (a note as before), `xyz` (X, Y over the bounding box
+and Z from the Z mapping as three controllers, `Pad.ccs`, on `Pad.cc_channel`; no note), `button`
+(127 / 0), `slider` (round(127 e) along its axis), `modifier` (silent). Their touches have note
+-1 (`Instrument._control_down`, `_control_values`, `_control_up`; model.c `control_down`,
+`control_values`, `control_up`): each value goes out when it differs from the touch's last, Z
+goes to 0 when it lifts, nothing while nothing is playable; the touch's timbre is the main
+controller's value (xyz: Y, silent: -1), its extra xyz's X. They have no voice and no expression
+memory, so they are left out of the outputs' release and rest values, and of "sounding" in
+`lit`. A pad with `preset` 1..9 struck while a modifier is held gives a **silent select touch**
+(timbre -1): the Python path applies `Instrument.select_preset` after the touch event; with the
+native engine the instrument finds it in the engine's state (`_native_preset`: after its own
+touch-downs (sync) and in `poll` for the device's), once per touch. `select_preset` is
+`apply_settings(thunder_preset=N)`, and `Settings.updated` adds the preset's MIDI mode on the
+thunder surface (not when a mode is given, nor from a saved state).
+
+The thunder layout (`pads.thunder_surface`, pads.py "The thunder layout"): 34 polygon pads in
+`THUNDER_ORDER` (the function buttons, keys 1..9 with S, the feathers, H, J, A, B), measured from
+the overlay's picture in its pixels (`THUNDER_LEFT`, the right half mirrored), letterboxed into
+the surface (`thunder_panel`, `PadSurface.panel` for the drawing). The feathers' axes run from
+their hatched lower ends along their long edges, their ends where the centre line leaves the
+polygon. The preset (`parse_thunder_preset`: scale, tonic, mode, transpose) gives the notes
+(`thunder_notes`: each key's C-major degree from P in the preset's scale from its tonic) or, for
+mode "cc", buttons and sliders. `PadSurface.fit` holds the preset for the state dump.
+
 `PadSurface.qml` draws them: the pan (a disc with a rim that lights for the slap), the hands'
 patches (`engine.padGroups`: each field enlarged and a band through the hand's fields, thumb to
 little, in one faint colour, so they merge into one shape per hand), the fields as dimples (a radial gradient in a Shape ellipse) or rounded rectangles, labels upright,
-markers with the distance ellipse and a ripple per strike; with `handpan_show_hit` (handpan and hands) the active
+the thunder's panel (`engine.padPanel`) and polygons (a Shape polyline; a slide pad's gradient
+from its near end, darker, with hatch marks there, to its far end; letter, note number and name;
+theme colours `thunder*`), markers with the distance ellipse (a polygon: the polygon scaled
+through the finger; a slide pad: a line across it) and a ripple per strike; with `handpan_show_hit` (handpan, hands and thunder) the active
 areas' outlines (`PadSurface.hit_outline`: per ray from the field's centre the farthest point
 still hitting it, computed in Python when the layout changes, against the pads within reach).
 
@@ -237,8 +278,8 @@ markers again each frame). Each has `ExpressionRings`: per dimension the touch's
 Rectangle ring around the finger (Z, CC74, the extra CC; radius value / 127 × twice the distance
 indicator's largest, i.e. two pad radii or a cell) and one Shape arc for the bend; which ones
 from `engine.settings` (the Z mapping's target replaces the CC74 or CC ring) and the touch's
-values (`touch_info`: z, extra; the native engine's state has no extra, `_native_extra` derives
-it as model.c does). The velocity is a `VelocityFlash` per strike, created like the ripple.
+values (`touch_info`: z, extra; the native engine's `easempe_touch_state.extra`). A controller
+pad's rings carry its controllers' names (`timbreLabel`, `ccLabel`, `zLabel`: "CC102", "X CC16"). The velocity is a `VelocityFlash` per strike, created like the ripple.
 `touch_rings` / `touch_ring_labels` are display-only settings (`instrument.DISPLAY_KEYS`):
 changing them keeps the held notes.
 

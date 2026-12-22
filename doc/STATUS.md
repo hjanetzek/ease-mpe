@@ -1,6 +1,18 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-22):**
+- **Thunder layout** (branch `thunder`, not merged, not played yet): `--mode thunder`, the layout
+  of the Buchla Thunder overlay for the Sensel Morph (README "Thunder layout"): 34 polygon keys
+  measured from the overlay's "Default Note Numbers" picture, letterboxed (586:340); the feathers
+  as slides (CC74 0 at the hatched end, 127 at the far end; `--thunder-feather-bend` across), the
+  keys' distance → CC74, the hexagons A / B as XYZ controllers (CC 16-18 / 19-21, Z from the Z
+  mapping), the function buttons as momentary CC 22-29, the programmer's bar + 1..9 selecting
+  nine presets (1 default notes MPE, 2-4 C pentatonic / D dorian / C whole tone, 5 controllers, 6-9
+  as 1-4 in channel mode; saved; state version 8). C: polygon pads and controller pads through
+  `easempe_table.pad_extras` in the reserved space (ABI 2, sizes unchanged per data model);
+  byte parity Python / C (scripted, presets, fuzz), clang size checks for 64/32-bit, a GUI test,
+  offscreen screenshots. Open: playing it on the Duet; whether CC74 should run the other way along
+  the feathers; the note names use C4 = 60 (the overlay's picture C3 = 60).
 - **Played on the Duet (2026-12-22):** hands, the rotation and the calibration work (calibration
   confirmed by the user). **Open, for later: the stacking of the rows.** With the default fan
   (2.0) the rows hang like branches of a V and leave a large empty triangle between the hands at

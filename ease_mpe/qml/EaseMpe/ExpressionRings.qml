@@ -19,7 +19,9 @@
 //
 // Properties: info (a touch of engine.touches, or null: hidden), settings (engine.settings, for
 // the Z mapping and the CC numbers), theme, cx / cy (the finger, px), maxRadius, inner (the
-// finger ring's radius: labels stay outside it), bendOn, bendSpan, labels.
+// finger ring's radius: labels stay outside it), bendOn, bendSpan, labels; timbreLabel, ccLabel,
+// zLabel: the rings' names where a pad sends other controllers (the thunder's: "CC102", "X CC16";
+// "" the defaults).
 
 import QtQuick
 import QtQuick.Shapes
@@ -36,20 +38,24 @@ Item {
     property bool bendOn: true
     property real bendSpan: 2
     property bool labels: true
+    property string timbreLabel: "CC74"
+    property string ccLabel: ""
+    property string zLabel: ""
 
     readonly property bool zOn: settings.z_source !== undefined && settings.z_source !== "off"
     readonly property string zTarget: settings.z_target || "pressure"
     readonly property int zValue: info && info.z !== null && info.z !== undefined ? info.z : -1
     readonly property bool zShown: zOn && zValue >= 0
-    readonly property int timbreValue: info && !(zShown && zTarget === "timbre") ? info.timbre : -1
+    readonly property int timbreValue: info && !(zShown && zTarget === "timbre" && zLabel === "") ? info.timbre : -1
     readonly property int ccValue: info && info.extra !== null && info.extra !== undefined
-                                   && !(zShown && zTarget === "cc") ? info.extra : -1
+                                   && !(zShown && zTarget === "cc" && zLabel === "") ? info.extra : -1
     readonly property int ccNumber: settings.pad_angle_cc !== undefined && settings.pad_angle_cc !== null
                                     ? settings.pad_angle_cc : -1
     readonly property real bendSt: info ? info.bend_semitones : 0
     readonly property bool bendShown: info !== null && bendOn && Math.abs(bendSt) > 0.005
     readonly property bool stolen: info ? info.stolen === true : false
-    readonly property string zName: zTarget === "timbre" ? "Z→CC74" : zTarget === "cc" ? "Z→CC" + settings.z_cc : "Z"
+    readonly property string zName: zLabel !== "" ? zLabel
+                                    : zTarget === "timbre" ? "Z→CC74" : zTarget === "cc" ? "Z→CC" + settings.z_cc : "Z"
 
     visible: info !== null
     opacity: stolen ? 0.4 : 1
@@ -129,12 +135,13 @@ Item {
     }
     RingLabel {
         r: rings.radius(rings.timbreValue); angle: 0
-        text: rings.timbreValue >= 0 ? "CC74 " + rings.timbreValue : ""
+        text: rings.timbreValue >= 0 ? rings.timbreLabel + " " + rings.timbreValue : ""
         color: rings.theme.timbreRing
     }
     RingLabel {
         r: rings.radius(rings.ccValue); angle: 50
-        text: rings.ccValue >= 0 ? (rings.ccNumber >= 0 ? "CC" + rings.ccNumber : "CC") + " " + rings.ccValue : ""
+        text: rings.ccValue >= 0 ? (rings.ccLabel !== "" ? rings.ccLabel : rings.ccNumber >= 0 ? "CC" + rings.ccNumber : "CC")
+                                   + " " + rings.ccValue : ""
         color: rings.theme.ccRing
     }
     RingLabel {

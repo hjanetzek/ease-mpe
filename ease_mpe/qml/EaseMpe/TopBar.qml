@@ -2,7 +2,8 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
-// drums, handpan, hands; per surface its own settings, the handpan's and the hands' hit areas, the
+// drums, handpan, hands, thunder; per surface its own settings, the thunder's preset, feather bend
+// and hit areas, the handpan's and the hands' hit areas, the
 // hands' notes, rows, row spacing, size, rotation, gap and fan, their calibration, the pads'
 // curve and timbre margin); the
 // keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode,
@@ -24,6 +25,7 @@ Rectangle {
     readonly property bool drums: s.surface === "drums"
     readonly property bool handpan: s.surface === "handpan"
     readonly property bool hands: s.surface === "hands"
+    readonly property bool thunder: s.surface === "thunder"
     readonly property bool open: engine.settingsVisible
     readonly property real target: theme.touchTarget
     readonly property real openHeight: flow.implicitHeight + 8
@@ -284,6 +286,46 @@ Rectangle {
                 height: bar.target
                 checked: bar.s.hands_show_degrees
                 onToggled: bar.engine.set("hands_show_degrees", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+        }
+        // The thunder layout: the preset (as the programmer's bar and a key 1..9), the feathers'
+        // bend across them, the hit areas
+        Group {
+            visible: bar.thunder
+            Label { text: "Preset" }
+            Box {
+                objectName: "thunderPresetBox"
+                model: bar.engine.thunderPresetNames
+                currentIndex: bar.s.thunder_preset - 1
+                onActivated: (i) => bar.engine.selectPreset(i + 1)
+                width: 230
+            }
+            Label { text: "Feather bend" }
+            Box {
+                objectName: "thunderFeatherBendBox"
+                readonly property var values: [0.0, 0.5, 1.0, 2.0, 12.0]
+                model: values.map((v) => v === 0 ? "off" : "±" + v)
+                currentIndex: values.indexOf(bar.s.thunder_feather_bend)
+                displayText: bar.s.thunder_feather_bend === 0 ? "off" : "±" + bar.s.thunder_feather_bend
+                onActivated: (i) => bar.engine.set("thunder_feather_bend", values[i])
+                width: 96
+            }
+            Label { text: "Hit" }
+            Box {
+                readonly property var values: [1.0, 1.1, 1.25, 1.5]
+                model: values.map((v) => "×" + v.toFixed(2))
+                currentIndex: values.indexOf(bar.s.thunder_hit_scale)
+                displayText: "×" + Number(bar.s.thunder_hit_scale).toFixed(2)
+                onActivated: (i) => bar.engine.set("thunder_hit_scale", values[i])
+                width: 100
+            }
+            CheckBox {
+                text: "Areas"
+                height: bar.target
+                checked: bar.s.handpan_show_hit
+                onToggled: bar.engine.set("handpan_show_hit", checked)
                 palette.windowText: bar.theme.text
                 font.pixelSize: bar.theme.fontSize
             }

@@ -61,7 +61,8 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "pad_timbre_edge", "pad_curve", "pad_angle_cc", "pad_bend", "pad_bend_range", "drum_hit_scale",
                 "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin", "touch_rings", "touch_ring_labels",
                 "hands_assign", "hands_row_offset", "hands_rows", "hands_size", "hands_spread", "hands_arc",
-                "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan")
+                "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan",
+                "thunder_preset", "thunder_hex_cc", "thunder_button_cc", "thunder_feather_bend", "thunder_hit_scale")
 
 
 NO_CHANNEL = -1
@@ -117,7 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
     sf.add_argument("--mode", dest="surface", default=d.surface, choices=SURFACES,
                     help="keygrid: the isomorphic grid; drums: a grid of pads, CC74 from the distance to the pad "
                          "centre; handpan: a ding and a ring of tone fields; hands: rows of two five-finger "
-                         "clusters in key (--scale, --tonic, --octave)")
+                         "clusters in key (--scale, --tonic, --octave); thunder: the layout after the Buchla Thunder "
+                         "overlay for the Sensel Morph (README \"Thunder layout\")")
     sf.add_argument("--drum-columns", type=int, default=d.drum_columns, help="drums: pads per row")
     sf.add_argument("--drum-rows", type=int, default=d.drum_rows, help="drums: rows of pads")
     sf.add_argument("--drum-gap", type=float, default=d.drum_gap, help="drums: the gap, a part of a pad cell's side")
@@ -162,6 +164,21 @@ def build_parser() -> argparse.ArgumentParser:
                     help="hands: the fields' active areas in their drawn radii (1..3; overlaps go to the nearest)")
     sf.add_argument("--hands-show-degrees", action=argparse.BooleanOptionalAction, default=d.hands_show_degrees,
                     help="hands: the scale degree under each note name")
+    sf.add_argument("--thunder-preset", type=int, default=d.thunder_preset, choices=range(1, 10), metavar="1..9",
+                    help="thunder: the preset (1-4 scales with MPE, 5 controllers, 6-9 as 1-4 on one channel); sets "
+                         "--midi-mode to the preset's unless given")
+    sf.add_argument("--thunder-hex-cc", default=",".join(map(str, d.thunder_hex_cc)), metavar="LIST",
+                    help="thunder: the hexagons' controllers, A's x,y,z then B's (z from --z-source)")
+    sf.add_argument("--thunder-button-cc", default=",".join(map(str, d.thunder_button_cc)), metavar="LIST",
+                    help="thunder: the function buttons' controllers (momentary 127/0): back, forward, punch, wave, "
+                         "play, stop, record, loop")
+    sf.add_argument("--thunder-feather-bend", type=float, nargs="?", const=1.0, default=d.thunder_feather_bend,
+                    metavar="SEMITONES",
+                    help="thunder: pitch bend across the feathers, semitones per half width (alone: 1; default off)")
+    sf.add_argument("--thunder-cc-channel", type=channel_arg, default=None, metavar="CH",
+                    help="thunder: the controllers' channel 1..16 (default: the MPE master, or the channel)")
+    sf.add_argument("--thunder-hit-scale", type=float, default=d.thunder_hit_scale,
+                    help="thunder: the keys' active areas, their shapes scaled about their centres (1..2)")
     sf.add_argument("--touch-rings", action=argparse.BooleanOptionalAction, default=d.touch_rings,
                     help="around each touch a ring per expression dimension it sends (Z, CC74, the extra CC, the "
                          "bend as an arc, the velocity's flash); the settings bar's \"Rings\"")
@@ -312,6 +329,8 @@ def settings_from_args(args, base: Settings | None = None) -> Settings:
     given on the command line (``args.explicit``) on top of ``base`` (the saved settings)."""
     values = setting_values(args)
     if base is None:
+        if "thunder_preset" in getattr(args, "explicit", set()) and "mode" not in getattr(args, "explicit", set()):
+            del values["mode"]  # the preset's (Settings.updated)
         return Settings().updated(**values)
     explicit = getattr(args, "explicit", set())
     given = {key for key in SETTING_ARGS if key in explicit}
@@ -319,7 +338,7 @@ def settings_from_args(args, base: Settings | None = None) -> Settings:
                        ("handpan_show_hit", ("handpan_show_hit",)), ("handpan_fill", ("handpan_fill",)),
                        ("no_config", ("send_config",)), ("zone", ("master",)), ("master", ("master",)),
                        ("member_channels", ("member_channels",)), ("exclude_channels", ("exclude_channels",)),
-                       ("channel", ("channel",))):
+                       ("channel", ("channel",)), ("thunder_cc_channel", ("thunder_cc_channel",))):
         if dest in explicit:
             given.update(keys)
     if "map" in explicit:
@@ -342,6 +361,8 @@ def setting_values(args) -> dict:
     values["exclude_channels"] = args.exclude_channels
     if args.channel is not None:
         values["channel"] = None if args.channel == NO_CHANNEL else args.channel
+    if args.thunder_cc_channel is not None:
+        values["thunder_cc_channel"] = None if args.thunder_cc_channel == NO_CHANNEL else args.thunder_cc_channel
     for spec in args.map:
         try:
             values.update(parse_map(spec))

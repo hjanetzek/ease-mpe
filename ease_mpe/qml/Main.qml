@@ -28,7 +28,7 @@ ApplicationWindow {
     // rect on the screen (fullscreen: window coordinates are screen coordinates)
     readonly property bool playing: visible && (active || !ease.nativeInput) && !(ease.debug.visible && ease.debug.panel)
     onPlayingChanged: ease.setScreenActive(playing)
-    // The playing surface: the keygrid, or the pads (drums, handpan, hands)
+    // The playing surface: the keygrid, or the pads (drums, handpan, hands, thunder)
     readonly property bool pads: ease.surface !== "keygrid"
     readonly property Item playing_surface: pads ? padSurface : keyGrid
     function pushGeometry() {
@@ -57,7 +57,8 @@ ApplicationWindow {
     // The settings bar lies over the grid while open when pushing the grid down would leave its
     // rows lower than a touch target (small windows, e.g. 480 x 320)
     readonly property int surfaceRows: !pads ? ease.rows : ease.surface === "drums" ? ease.settings.drum_rows
-                                       : ease.surface === "hands" ? 2 * ease.settings.hands_rows : 3
+                                       : ease.surface === "hands" ? 2 * ease.settings.hands_rows
+                                       : ease.surface === "thunder" ? 6 : 3
     readonly property bool overlaySettings: (height - topBar.openHeight - statusBar.height) / Math.max(1, surfaceRows)
                                             < easeTheme.touchTarget
 

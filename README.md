@@ -1,8 +1,9 @@
 # ease-mpe
 
 A touchscreen MPE instrument and touch controller for Linux (PySide6/QML): isomorphic grids,
-keyboards and drum pads with visual feedback and Erae-like modes, and touch versions of the
-controllers DrivenByMoss supports.
+keyboards and drum pads with visual feedback and Erae-like modes, a handpan, two-hand layouts,
+the thunder layout (after the Buchla Thunder overlay for the Sensel Morph), and touch versions of
+the controllers DrivenByMoss supports.
 
 It is also a library: the Qt-free core (instrument, settings, MIDI output interface) and the QML
 module `EaseMpe` can be embedded in a host such as the zynthian Qt6 UI; see
@@ -202,6 +203,63 @@ calibrated hand keeps its size: the rows that don't fit are left out and the sta
 many fit ("Hands: calibrated, 2 of 3 rows fit"; only a single row too large for the window is
 shrunk). With `ease-mpe-ctl calibrate action=cancel|reset|status` and `wait=true` (answer when
 it ends) it can be driven over SSH.
+
+### Thunder layout
+
+`--mode thunder` ("Play: thunder" in the settings bar) is a fixed panel of
+polygon keys after the Buchla Thunder overlay for the Sensel Morph (itself after Don Buchla's
+Thunder MIDI controller): designed for slides, glides and pressure, and so for MPE. The geometry
+was measured from the overlay's "Default Note Numbers" picture in the Sensel guide; the panel
+keeps its aspect ratio (586:340, letterboxed in the window). No logos or trademarks are drawn.
+From the top:
+
+- **Nine function buttons**: ←, →, ↘, ∿, the wide **programmer's bar**, ▶, ■, ●, ⇄. The
+  eight buttons send momentary controllers (127 when touched, 0 when released) on the control
+  channel: CC 22..29 in that order (`--thunder-button-cc`). The bar sends nothing.
+- **The keys 1–9** (5 is the centre column's pentagon S) and the centre column's hexagon H and
+  diamond J: CC74 from the distance to the key's centre, as the pads (0 at the centre, 127 at the
+  edge and `--pad-timbre-margin` beyond it; `--pad-curve`).
+- **The feathers**: the long slanted keys C D E F G and I (left), L M N O P and K (right). A
+  feather is a slider: **CC74 0 at its hatched (lower) end, 127 at its far end**, along its centre
+  line (clamped beyond the ends). Moving **across** it bends the pitch (`--thunder-feather-bend
+  [SEMITONES]`, "Feather bend": semitones for half the feather's width, right of the slide's
+  direction up; off by default; `--pad-bend` doesn't apply to the feathers).
+- **The hexagons A and B**: XYZ controllers, no notes: X (left to right) and Y (bottom to top)
+  over the hexagon and Z (the Z mapping's value, `--map` / `--z-source`; nothing without a Z
+  source) as three controllers on the control channel, each sent when it changes; Z goes to 0 when
+  the finger lifts. A: CC 16, 17, 18; B: CC 19, 20, 21 (`--thunder-hex-cc "16,17,18,19,20,21"`).
+
+The **control channel** is the MPE master (default channel 1), in channel mode the channel;
+`--thunder-cc-channel N` sets another. Nothing is sent without one (no master, nothing playable).
+The velocity, Z and the hit areas as on the pads (`--thunder-hit-scale 1.25`, "Hit": the keys'
+shapes scaled about their centres, overlaps to the nearest; "Areas" shows them).
+
+**Presets.** Hold the programmer's bar and touch a key 1–9 to select a preset (silently; held
+notes end), or choose it in the settings bar ("Preset") or with `--thunder-preset N`. Selecting
+one also sets its MIDI mode, unless `--midi-mode` is given; the preset is saved.
+
+| preset | notes | MIDI |
+|---|---|---|
+| 1 | the overlay's default note numbers (C major) | MPE |
+| 2 | C major pentatonic | MPE |
+| 3 | D dorian | MPE |
+| 4 | C whole tone | MPE |
+| 5 | controllers: keys 1–4, 6–9, S, H, J momentary CC 52..62 (in that order), the feathers C D E F G I K L M N O P sliders CC 102..113 (0 at the hatched end) | as it was |
+| 6–9 | as 1–4 | channel mode (the channel, default 1) |
+
+Presets 2–4 keep every key's place in the scale: the default notes are C major degrees around
+the feather P (60); a preset plays the same degree from P in its scale from its tonic (so P is
+C4 or D4, its neighbours the next degrees, and all keys stay distinct). The default notes:
+
+| keys | 1 2 3 4 · S · 6 7 8 9 | C D E F G · I | L M N O P · K | H · J |
+|---|---|---|---|---|
+| notes | 67 69 71 72 · 43 · 84 83 81 79 | 48 50 52 53 55 · 57 | 67 65 64 62 60 · 69 | 40 · 36 |
+
+The keys show their letter, note number and name; ease-mpe names notes with C4 = 60 (the
+overlay's picture uses C3 = 60: the numbers are the same). The presets are text in the saved
+settings (`thunder_presets`, nine words such as `"scale=dorian tonic=D mode=mpe transpose=0"`,
+mode `mpe`, `channel` or `cc`; through the control socket: `set thunder_presets=...;...`), so
+other scales and transpositions can replace the defaults.
 
 The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,

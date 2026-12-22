@@ -995,7 +995,7 @@ static void test_pads(void)
     CHECK_EQ(pad_hit(t, 0.5, 0.5, &lx, &ly), -1);         /* the gap between them */
     CHECK_EQ(pad_hit(t, 0.945, 0.86, &lx, &ly), -1);      /* the rounded corner is cut */
     CHECK_EQ(pad_hit(t, 0.93, 0.86, &lx, &ly), 1);
-    CHECK_NEAR(pad_distance(&t->pads[0], 0.2, 0), 0.5);
+    CHECK_NEAR(pad_distance(&t->pads[0], NULL, 0.2, 0), 0.5);
     CHECK_NEAR(pad_angle(&t->pads[0], 0, -0.1), M_PI / 2);  /* up: a quarter turn */
     CHECK_EQ(pad_angle_value(M_PI / 2), 32);
     CHECK_EQ(pad_timbre(&t->pad, 0.5), 64);
@@ -1004,9 +1004,9 @@ static void test_pads(void)
     /* rotated: a long ellipse turned clockwise by 90 degrees is long along y */
     easempe_pad rot = {.cx = 0.5, .cy = 0.5, .rx = 0.3, .ry = 0.05, .angle = M_PI / 2, .shape = EASEMPE_PAD_ELLIPSE};
     pad_local(&rot, 0.5, 0.75, &lx, &ly);
-    CHECK(pad_contains(&rot, lx, ly));
+    CHECK(pad_contains(&rot, NULL, lx, ly));
     pad_local(&rot, 0.75, 0.5, &lx, &ly);
-    CHECK(!pad_contains(&rot, lx, ly));
+    CHECK(!pad_contains(&rot, NULL, lx, ly));
 
     /* The model: the strike at half the radius above the centre of pad 0 */
     bytes_log l = {0};
@@ -1040,6 +1040,103 @@ static void test_pads(void)
     src->surface = EASEMPE_SURFACE_PADS;
     src->pad_count = 0;
     CHECK(model_table_copy(src, &err) == NULL);
+}
+
+/* Polygon pads with their extras (the thunder layout): a square played as a slide along x, a
+ * triangle as an XYZ pad, the hit by the polygon distance; a button; bad extras refused */
+static void test_pad_polygons(void)
+{
+    table_buf b;
+    easempe_pad pads[3];
+    easempe_pad_extra x[3];
+    easempe_table *src = two_pads(&b, pads);
+    memset(x, 0, sizeof x);
+    pads[0] = (easempe_pad){.cx = 0.5, .cy = 0.5, .rx = 0.4, .ry = 0.2, .shape = EASEMPE_PAD_POLYGON, .note = 60};
+    x[0].vertex_count = 4;
+    const double square[] = {-0.4, -0.2, 0.4, -0.2, 0.4, 0.2, -0.4, 0.2};
+    memcpy(x[0].vertices, square, sizeof square);
+    x[0].channel = EASEMPE_NONE;
+    x[0].cc[0] = x[0].cc[1] = x[0].cc[2] = EASEMPE_NONE;
+    x[0].axis[0] = 1.0;
+    x[0].along_min = -0.4;
+    x[0].along_max = 0.4;
+    x[0].across = 0.2;
+    pads[1] = (easempe_pad){.cx = 1.5, .cy = 0.5, .rx = 0.3, .ry = 0.3, .shape = EASEMPE_PAD_POLYGON,
+                            .note = EASEMPE_NONE};
+    x[1].action = EASEMPE_PAD_XYZ;
+    x[1].vertex_count = 3;
+    const double triangle[] = {0.0, -0.3, 0.3, 0.3, -0.3, 0.3};
+    memcpy(x[1].vertices, triangle, sizeof triangle);
+    x[1].channel = 2;
+    x[1].cc[0] = 16;
+    x[1].cc[1] = 17;
+    x[1].cc[2] = EASEMPE_NONE;
+    pads[2] = (easempe_pad){.cx = 1.0, .cy = 0.9, .rx = 0.05, .ry = 0.05, .shape = EASEMPE_PAD_RECT,
+                            .note = EASEMPE_NONE};
+    x[2].action = EASEMPE_PAD_BUTTON;
+    x[2].channel = 0;
+    x[2].cc[0] = 26;
+    src->pad_count = 3;
+    src->pad_extras = x;
+    src->pad.angle_cc = EASEMPE_NONE;
+    src->pad.velocity_mode = EASEMPE_PAD_VELOCITY_TOUCH;
+    int err;
+    model_table *t = model_table_copy(src, &err);
+    CHECK(t != NULL && err == 0);
+    double lx, ly;
+    CHECK_EQ(pad_hit(t, 0.2, 0.5, &lx, &ly), 0);
+    CHECK_EQ(pad_hit(t, 0.75, 0.35, &lx, &ly), 1);      /* inside the triangle */
+    CHECK_EQ(pad_hit(t, 0.75, 0.15, &lx, &ly), -1);     /* above its tip */
+    CHECK_NEAR(polygon_distance(&x[1], 0.0, 0.15, 0.0), 0.5);
+    CHECK_NEAR(polygon_distance(&x[0], 0.5, 0.0, 0.1), 1.0);  /* the edge moved out by the margin */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], &t->extras[0], 0.2, 0.15), 0.75);  /* along x */
+
+    bytes_log l = {0};
+    model m;
+    model_init(&m, model_log, &l);
+    model_set_table(&m, t);
+    model_input(&m, EASEMPE_DOWN, 1, 0.05, 0.5, 0, 0, -1, -1);  /* the slide's near end: CC74 0 */
+    LOG_IS(&l, 0xE1, 0x00, 0x40, 0xB1, 74, 0, 0xD1, 0, 0x91, 60, 100);
+    model_input(&m, EASEMPE_MOVE, 1, 0.45, 0.6, 0, 0, -1, -1);  /* the far end: 127; no bend (off) */
+    LOG_IS(&l, 0xB1, 74, 127);
+    model_input(&m, EASEMPE_DOWN, 2, 0.75, 0.6, 0, 0, -1, -1);  /* the XYZ pad: X 64, Y 42, no note */
+    LOG_IS(&l, 0xB2, 16, 64, 0xB2, 17, 42);
+    CHECK_EQ(m.touches[1].note, EASEMPE_NONE);
+    model_input(&m, EASEMPE_MOVE, 2, 0.8, 0.6, 0, 0, -1, -1);   /* X only */
+    LOG_IS(&l, 0xB2, 16, 85);
+    model_input(&m, EASEMPE_UP, 2, 0, 0, 0, 0, -1, -1);          /* no Z sent: nothing */
+    LOG_EMPTY(&l);
+    model_input(&m, EASEMPE_DOWN, 3, 0.5, 0.9, 0, 0, -1, -1);   /* the button */
+    model_input(&m, EASEMPE_UP, 3, 0, 0, 0, 0, -1, -1);
+    LOG_IS(&l, 0xB0, 26, 127, 0xB0, 26, 0);
+    model_release_all(&m);
+    model_set_table(&m, NULL);
+    free(t);
+
+    /* Bad extras: a polygon without extras, the centre outside, not convex, too many corners, a
+     * slider without an axis, a bad controller */
+    src->pad_extras = NULL;
+    CHECK(model_table_copy(src, &err) == NULL);
+    src->pad_extras = x;
+    x[1].vertices[1] = 0.35;  /* the tip below the centre line: the origin outside */
+    CHECK(model_table_copy(src, &err) == NULL);
+    x[1].vertices[1] = -0.3;
+    const double dart[] = {-0.4, -0.2, 0.0, 0.1, 0.4, -0.2, 0.0, 0.2};
+    memcpy(x[0].vertices, dart, sizeof dart);
+    CHECK(model_table_copy(src, &err) == NULL);
+    memcpy(x[0].vertices, square, sizeof square);
+    x[0].vertex_count = 9;
+    CHECK(model_table_copy(src, &err) == NULL);
+    x[0].vertex_count = 4;
+    x[2].action = EASEMPE_PAD_SLIDER;
+    CHECK(model_table_copy(src, &err) == NULL);
+    x[2].action = EASEMPE_PAD_BUTTON;
+    x[2].cc[0] = 128;
+    CHECK(model_table_copy(src, &err) == NULL);
+    x[2].cc[0] = 26;
+    t = model_table_copy(src, &err);
+    CHECK(t != NULL);
+    free(t);
 }
 
 /* A detuned pad (the hands' microtonal fields): the note starts bent by the detune, a bend adds
@@ -1107,23 +1204,23 @@ static void test_pad_hit_areas(void)
     CHECK_EQ(pad_hit(t, 0.25, 0.97, &lx, &ly), 0);        /* below the circle: 1.175 radii */
     CHECK_EQ(pad_hit(t, 0.25, 1.12, &lx, &ly), 0);        /* 1.55 radii, outside the background: the reach */
     CHECK_EQ(pad_hit(t, 0.25, 1.2, &lx, &ly), -1);        /* 1.75 radii: beyond it */
-    CHECK_NEAR(pad_hit_distance(&t->pads[1], 0.2, -0.36), 0.9);
+    CHECK_NEAR(pad_hit_distance(&t->pads[1], NULL, 0.2, -0.36), 0.9);
     /* The expression's distance: to the shape enlarged by the margin (0.4 + 0.1), clamped to 1 */
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.0, 0.0), 0.0);
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.4, 0.0), 0.8);    /* the drawn edge */
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.0, -0.5), 1.0);   /* edge + margin */
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.7, 0.0), 1.0);    /* beyond: clamped */
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.2, 0.3), sqrt(0.52));
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[1], 0.2, -0.45), 0.9);  /* rounded: the max norm */
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[1], 0.4, 0.4), 0.8);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.0, 0.0), 0.0);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.4, 0.0), 0.8);    /* the drawn edge */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.0, -0.5), 1.0);   /* edge + margin */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.7, 0.0), 1.0);    /* beyond: clamped */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.2, 0.3), sqrt(0.52));
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[1], NULL, 0.2, -0.45), 0.9);  /* rounded: the max norm */
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[1], NULL, 0.4, 0.4), 0.8);
     free(t);
     /* Margin 0: the drawn shape (the edge's expression at the drawn edge) */
     src->pad.timbre_margin = 0;
     t = model_table_copy(src, &err);
     CHECK(t != NULL && err == 0);
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.4, 0.0), 1.0);
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.2, 0.0), 0.5);
-    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], 0.24, 0.32), pad_distance(&t->pads[0], 0.24, 0.32));
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.4, 0.0), 1.0);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.2, 0.0), 0.5);
+    CHECK_NEAR(pad_expression_distance(&t->pad, &t->pads[0], NULL, 0.24, 0.32), pad_distance(&t->pads[0], NULL, 0.24, 0.32));
     free(t);
     /* No reach unless above the scale; negative values are refused */
     src->pad.hit_max = 1.2;
@@ -1293,6 +1390,7 @@ int main(void)
     test_list();
     test_pads();
     test_pad_detune();
+    test_pad_polygons();
     test_pad_hit_areas();
     test_replay();
     test_device_input();

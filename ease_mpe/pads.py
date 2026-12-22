@@ -70,8 +70,24 @@ from .scaler import ScaleError, note_name, parse_note_name
 SHAPE_RECT = 0
 SHAPE_ELLIPSE = 1
 SHAPE_ROUNDED = 2
+SHAPE_POLYGON = 3
 DRUM_SHAPE = {"square": SHAPE_RECT, "round": SHAPE_ELLIPSE, "rounded": SHAPE_ROUNDED}
-SHAPE_NAMES = {SHAPE_RECT: "rect", SHAPE_ELLIPSE: "ellipse", SHAPE_ROUNDED: "rounded"}
+SHAPE_NAMES = {SHAPE_RECT: "rect", SHAPE_ELLIPSE: "ellipse", SHAPE_ROUNDED: "rounded", SHAPE_POLYGON: "polygon"}
+MAX_VERTICES = 8
+"""A polygon pad's most vertices (model.c EASEMPE_PAD_MAX_VERTICES)."""
+
+# What a touch on a pad does (Pad.action; model.c enum easempe_pad_action)
+ACTION_NOTE = "note"
+ACTION_XYZ = "xyz"
+"""X, Y and Z of the touch as three controllers (no note)."""
+ACTION_BUTTON = "button"
+"""A momentary controller: 127 at the touch-down, 0 when it lifts (no note)."""
+ACTION_SLIDER = "slider"
+"""A controller from the position along the pad's axis, 0..127 (no note)."""
+ACTION_MODIFIER = "modifier"
+"""Silent; while held, a touch on a pad with a ``preset`` selects that preset (the thunder's
+programmer's bar)."""
+ACTIONS = (ACTION_NOTE, ACTION_XYZ, ACTION_BUTTON, ACTION_SLIDER, ACTION_MODIFIER)
 
 KIND_PAD = "pad"
 KIND_DING = "ding"
@@ -79,6 +95,10 @@ KIND_TONE = "tone"
 KIND_BOTTOM = "bottom"
 KIND_SLAP = "slap"
 KIND_FINGER = "finger"
+KIND_KEY = "key"
+KIND_FEATHER = "feather"
+KIND_HEX = "hex"
+KIND_FUNCTION = "function"
 
 BEND_MODES = {"off": 0, "radial": 1, "vertical": 2, "horizontal": 3}
 # The pan's radius as a part of the surface's smaller side's half
@@ -144,6 +164,23 @@ class Pad:
     """The hands: the scale degree (0 the tonic, within the period)."""
     group: int = -1
     """The hands: the hand cluster (PadSurface.groups) the field belongs to."""
+    vertices: tuple[tuple[float, float], ...] = ()
+    """SHAPE_POLYGON: the corners in the pad's frame (surface units, convex, the centre inside;
+    3..MAX_VERTICES); rx / ry are then the half extents of their bounding box."""
+    action: str = ACTION_NOTE
+    """What a touch does (ACTIONS); anything but a note plays no note."""
+    ccs: tuple[int | None, ...] = ()
+    """The controllers of the action: xyz (x, y, z; None: not sent), button and slider (cc,)."""
+    cc_channel: int | None = None
+    """The controllers' channel (0-based), None: none sent."""
+    preset: int = 0
+    """1..9: with a modifier pad held, a touch here selects this preset (silently); 0: none."""
+    axis: tuple[float, float, float, float, float] | None = None
+    """The slide along the pad (a feather): (ax, ay, lo, hi, across): the unit direction in the
+    pad's frame from the near end to the far end, the projections of the two ends (the thunder's:
+    where the centre line through the pad's centre leaves it), and the half width across it. The
+    expression's distance e is then the position along it (0 at the near end, 1 at the far end)
+    and the bend comes from the move across it; None: from the centre."""
 
     @property
     def pitch(self) -> float:
@@ -160,6 +197,8 @@ class Pad:
 
     def contains(self, lx: float, ly: float) -> bool:
         """model.c pad_contains"""
+        if self.shape == SHAPE_POLYGON:
+            return polygon_distance(self.vertices, lx, ly, 0.0) <= 1.0
         if self.shape == SHAPE_ELLIPSE:
             u = lx / self.rx
             v = ly / self.ry
@@ -178,7 +217,9 @@ class Pad:
     def hit_distance(self, lx: float, ly: float) -> float:
         """The hit test's normalised distance (model.c pad_hit_distance): an ellipse's
         sqrt((lx / rx)^2 + (ly / ry)^2), a (rounded) rectangle's max(|lx| / rx, |ly| / ry); 1 on
-        the drawn edge."""
+        the drawn edge; a polygon's polygon_distance."""
+        if self.shape == SHAPE_POLYGON:
+            return polygon_distance(self.vertices, lx, ly, 0.0)
         if self.shape == SHAPE_ELLIPSE:
             u = lx / self.rx
             v = ly / self.ry
@@ -198,13 +239,26 @@ class Pad:
                 "name": (self.label if self.kind in (KIND_DING, KIND_TONE, KIND_BOTTOM, KIND_FINGER)
                          else note_name(self.note)) if self.note is not None else "",
                 "role": self.role, "drawn": self.drawn, "background": self.background, "detune": self.detune,
-                "degree": self.degree, "group": self.group}
+                "degree": self.degree, "group": self.group,
+                "vertices": [dict(zip("xy", self.surface_point(x, y))) for x, y in self.vertices],
+                "action": self.action, "ccs": list(self.ccs), "ccChannel": self.cc_channel, "preset": self.preset,
+                "axis": self._axis_ends()}
+
+    def _axis_ends(self) -> dict | None:
+        """The slide's near and far ends in surface units (x0, y0, x1, y1; the drawing's gradient)
+        and its half width (across)."""
+        if self.axis is None:
+            return None
+        ax, ay, lo, hi, half = self.axis
+        x0, y0 = self.surface_point(ax * lo, ay * lo)
+        x1, y1 = self.surface_point(ax * hi, ay * hi)
+        return {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "across": half}
 
 
 @dataclass
 class PadSurface:
     kind: str
-    """"drums", "handpan" or "hands"."""
+    """"drums", "handpan", "hands" or "thunder"."""
     aspect: float
     pads: list[Pad] = field(default_factory=list)
     pan: tuple[float, float, float, float] | None = None
@@ -223,7 +277,10 @@ class PadSurface:
     around the fields, surface units), "band" (the width of the band through the centres)}."""
     fit: dict = field(default_factory=dict)
     """The hands: {"rows" (laid out), "requested" (hands_rows), "calibrated", "shrunk" (the pitch
-    below the wanted one), "pitch" (surface units), "rotate" (degrees)}."""
+    below the wanted one), "pitch" (surface units), "rotate" (degrees)}; the thunder: its preset
+    {"preset", "mode", "scale", "tonic", "transpose"}."""
+    panel: tuple[float, float, float, float] | None = None
+    """The thunder: its panel (x, y of the top left, width, height) in surface units."""
 
     def smallest_field(self) -> float:
         """The smallest drawn field's smaller diameter, surface units (the touch target check)."""
@@ -260,17 +317,20 @@ class PadSurface:
     def hit_outline(self, index: int, rays: int = 72) -> list[tuple[float, float]]:
         """The outline of a field's active area (for the --handpan-show-hit hint): per ray from
         its centre the farthest point still hitting it, reached without leaving it (surface
-        units). Empty for a background pad."""
+        units). Empty for a background pad. A polygon's rays run in its hit distance h (the drawn
+        edge at h 1, which is its own)."""
         pad = self.pads[index]
         if pad.background:
             return []
         reach = max(1.0, self.hit_scale, self.hit_max) * 1.02
-        steps = 24
+        polygon = pad.shape == SHAPE_POLYGON
+        steps, halvings = (3, 8) if polygon else (24, 10)
         # Only the pads that can reach the rays' points take part (the same answers, faster)
-        span = reach * max(pad.rx, pad.ry)
+        span = reach * (math.hypot(pad.rx, pad.ry) if polygon else max(pad.rx, pad.ry))
         near = PadSurface(self.kind, self.aspect, [p for p in self.pads if p.background or math.hypot(
-            p.cx - pad.cx, p.cy - pad.cy) <= span + reach * max(p.rx, p.ry)], self.pan, self.hit_scale,
-            self.hit_max, self.timbre_margin)
+            p.cx - pad.cx, p.cy - pad.cy) <= span + reach * (math.hypot(p.rx, p.ry) if p.shape == SHAPE_POLYGON
+                                                             else max(p.rx, p.ry))],
+            self.pan, self.hit_scale, self.hit_max, self.timbre_margin)
 
         def hits(lx, ly):
             px, py = pad.surface_point(lx, ly)
@@ -280,18 +340,25 @@ class PadSurface:
         points = []
         for k in range(rays):
             a = 2 * math.pi * k / rays
-            ux, uy = math.cos(a) * pad.rx, math.sin(a) * pad.ry
-            inside = 0.0
+            if polygon:
+                ux, uy = math.cos(a), math.sin(a)
+                h = polygon_distance(pad.vertices, ux, uy, 0.0)
+                ux, uy = ux / h, uy / h
+                start = 1.0
+            else:
+                ux, uy = math.cos(a) * pad.rx, math.sin(a) * pad.ry
+                start = 0.0
+            inside = start
             outside = None
             for j in range(1, steps + 1):
-                t = reach * j / steps
+                t = start + (reach - start) * j / steps
                 if hits(ux * t, uy * t):
                     inside = t
                 else:
                     outside = t
                     break
             if outside is not None:
-                for _ in range(10):
+                for _ in range(halvings):
                     mid = (inside + outside) / 2
                     if hits(ux * mid, uy * mid):
                         inside = mid
@@ -313,7 +380,44 @@ class PadSurface:
 
 # ---- The expression (model.c, the same formulas) ------------------------------------------
 
+def polygon_distance(vertices, lx: float, ly: float, margin: float) -> float:
+    """A convex polygon's normalised distance (model.c polygon_distance): the smallest factor the
+    polygon, each edge moved out by ``margin`` along its normal, is scaled by about the centre
+    (the frame's origin) to hold the point: the largest over the edges of (n . p) / (n . v + m |n|)
+    (n the edge's outward normal, v a corner of it). 1 on the (moved) edge, 0 at the centre."""
+    n = len(vertices)
+    h = 0.0
+    for i in range(n):
+        x0, y0 = vertices[i]
+        x1, y1 = vertices[(i + 1) % n]
+        nx = y1 - y0
+        ny = x0 - x1
+        c = nx * x0 + ny * y0
+        if c < 0:
+            nx, ny, c = -nx, -ny, -c
+        v = (nx * lx + ny * ly) / (c + margin * math.sqrt(nx * nx + ny * ny))
+        if i == 0 or v > h:
+            h = v
+    return h
+
+
+def along(pad: Pad, lx: float, ly: float) -> float:
+    """A slide pad's position along its axis: 0 at the near end, 1 at the far end, clamped."""
+    ax, ay, lo, hi, _ = pad.axis
+    t = (ax * lx + ay * ly - lo) / (hi - lo)
+    return 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+
+
+def across(pad: Pad, lx: float, ly: float) -> float:
+    """A slide pad's position across its axis, in its half widths (positive: right of the axis on
+    the screen, seen from the near end), unclamped."""
+    ax, ay, _, _, half = pad.axis
+    return (ax * ly - ay * lx) / half
+
+
 def distance(pad: Pad, lx: float, ly: float) -> float:
+    if pad.shape == SHAPE_POLYGON:
+        return polygon_distance(pad.vertices, lx, ly, 0.0)
     u = lx / pad.rx
     v = ly / pad.ry
     return math.sqrt(u * u + v * v)
@@ -335,7 +439,14 @@ def timbre_margin(margin: float, aspect: float) -> float:
 
 def expression_distance(pad: Pad, margin: float, lx: float, ly: float) -> float:
     """The expression's distance e: the normalised distance to the drawn shape enlarged by margin
-    (surface units) on both half axes, clamped to 1 (model.c pad_expression_distance)."""
+    (surface units) on both half axes (a polygon: its edges moved out by margin along their
+    normals), clamped to 1; a slide pad: its position along the axis (model.c
+    pad_expression_distance)."""
+    if pad.axis is not None:
+        return along(pad, lx, ly)
+    if pad.shape == SHAPE_POLYGON:
+        e = polygon_distance(pad.vertices, lx, ly, margin)
+        return e if e < 1.0 else 1.0
     u = lx / (pad.rx + margin)
     v = ly / (pad.ry + margin)
     if pad.shape == SHAPE_ELLIPSE:
@@ -361,12 +472,33 @@ def distance_velocity(settings, d: float) -> int:
     return max(1, min(127, value))
 
 
+def unit_value(f: float) -> int:
+    """0..1 (clamped) as a controller value 0..127."""
+    f = 0.0 if f < 0.0 else 1.0 if f > 1.0 else f
+    return round(f * 127)
+
+
+def xy_values(pad: Pad, lx: float, ly: float) -> tuple[int, int]:
+    """An xyz pad's X and Y controller values: 0..127 over its bounding box, X from the left, Y
+    from the bottom (clamped)."""
+    return unit_value((lx + pad.rx) / (2 * pad.rx)), unit_value((pad.ry - ly) / (2 * pad.ry))
+
+
 def angle_value(a: float) -> int:
     return max(0, min(127, round(a / (2 * math.pi) * 127)))
 
 
-def bend_semitones(settings, pad: Pad, lx0: float, ly0: float, e0: float, lx: float, ly: float, e: float) -> float:
-    """The bend in semitones (e0 / e: the expression's distance at the strike and now)."""
+def bend_semitones(settings, pad: Pad, lx0: float, ly0: float, e0: float, lx: float, ly: float, e: float,
+                   slide_range: float = 0.0) -> float:
+    """The bend in semitones (e0 / e: the expression's distance at the strike and now); a slide
+    pad: the move across its axis since the strike, in its half widths, clamped to [-1, 1], times
+    ``slide_range`` (0: off; pad_bend doesn't apply)."""
+    if pad.axis is not None:
+        if slide_range == 0:
+            return 0.0
+        delta = across(pad, lx, ly) - across(pad, lx0, ly0)
+        delta = max(-1.0, min(1.0, delta))
+        return slide_range * delta
     mode = BEND_MODES[settings.pad_bend]
     if mode == 0:
         return 0.0
@@ -925,6 +1057,255 @@ def hands_surface(settings, aspect: float, surface_mm: float | None = None) -> P
                    "shrunk": pitch < want * (1 - 1e-9), "pitch": pitch, "rotate": geometry.rotate}
     return surface
 
+# ---- The thunder layout -------------------------------------------------------------------
+#
+# After the Buchla Thunder overlay for the Sensel Morph (itself after Don Buchla's Thunder MIDI
+# controller); README "Thunder layout". The geometry was measured from the overlay's "Default Note
+# Numbers" picture (586 x 340 px for the panel): THUNDER_LEFT holds the left half and the centre
+# column in those pixels (x from the panel's centre line, y from its top); the right half is the
+# mirror image. The panel keeps its aspect ratio: it is letterboxed into the surface.
+#
+# Rows from the top: nine function buttons (the wide centre one is the programmer's bar), the
+# keys 1..9 (5 is the centre column's pentagon S), the long slanted feathers C..G and I (left)
+# and L..P and K (right), the centre column's hexagon H and diamond J, and the two large
+# hexagons A and B (XYZ controllers). A feather's slide runs from its hatched (lower) end, CC74
+# 0 there, to its far end, 127; across it the bend (thunder_feather_bend, off by default).
+
+
+THUNDER_PANEL = (586.0, 340.0)
+"""The panel's width and height in the reference's pixels."""
+THUNDER_MARGIN = 0.98
+"""The panel's part of the surface's limiting side (a thin border)."""
+_S3 = math.sqrt(3) / 2
+
+# label: (kind, the corners (dx, y) in reference pixels, the slide's direction (dx, dy) or None)
+THUNDER_LEFT = {
+    "back": (KIND_FUNCTION, ((46 - 331.6, 5.5), (107 - 331.6, 5.5), (99 - 331.6, 22.5), (46 - 331.6, 22.5)), None),
+    "forward": (KIND_FUNCTION, ((115 - 331.6, 5.5), (162 - 331.6, 5.5), (154 - 331.6, 22.5),
+                                (107 - 331.6, 22.5)), None),
+    "punch": (KIND_FUNCTION, ((171 - 331.6, 5.5), (218 - 331.6, 5.5), (210 - 331.6, 22.5),
+                              (163 - 331.6, 22.5)), None),
+    "wave": (KIND_FUNCTION, ((226 - 331.6, 5.5), (274 - 331.6, 5.5), (266 - 331.6, 22.5),
+                             (218 - 331.6, 22.5)), None),
+    "bar": (KIND_FUNCTION, ((-44.5, 5.0), (44.5, 5.0), (54.5, 22.5), (-54.5, 22.5)), None),
+    "1": (KIND_KEY, ((102.5 - 331.6, 33), (146.5 - 331.6, 33), (125 - 331.6, 73), (81 - 331.6, 73)), None),
+    "2": (KIND_KEY, ((157.5 - 331.6, 33), (201.5 - 331.6, 33), (180 - 331.6, 73), (136 - 331.6, 73)), None),
+    "3": (KIND_KEY, ((213.5 - 331.6, 33), (257.5 - 331.6, 33), (236 - 331.6, 73), (192 - 331.6, 73)), None),
+    "4": (KIND_KEY, ((268.5 - 331.6, 33), (312.5 - 331.6, 33), (291 - 331.6, 73), (247 - 331.6, 73)), None),
+    "S": (KIND_KEY, ((-9.1, 33), (9.1, 33), (31.4, 74), (8.4, 116), (-8.4, 116), (-31.4, 74)), None),
+    "C": (KIND_FEATHER, ((75 - 331.6, 81), (118 - 331.6, 81), (48 - 331.6, 202), (47 - 331.6, 128)), (70, -121)),
+    "D": (KIND_FEATHER, ((129 - 331.6, 81), (173 - 331.6, 81), (95.5 - 331.6, 221), (51 - 331.6, 221)),
+          (77.5, -140)),
+    "E": (KIND_FEATHER, ((185 - 331.6, 81), (228 - 331.6, 81), (165 - 331.6, 196.5), (121 - 331.6, 196.5)),
+          (63, -115.5)),
+    "F": (KIND_FEATHER, ((241 - 331.6, 81), (284 - 331.6, 81), (221 - 331.6, 197), (177 - 331.6, 197)),
+          (63, -116)),
+    "G": (KIND_FEATHER, ((294 - 331.6, 85), (318 - 331.6, 123), (249 - 331.6, 241), (226 - 331.6, 204)),
+          (68, -119)),
+    "I": (KIND_FEATHER, ((296 - 331.6, 178), (318 - 331.6, 214), (263 - 331.6, 314), (219 - 331.6, 314)),
+          (77, -136)),
+    "H": (KIND_KEY, ((-4.6, 124), (4.6, 124), (30.5, 168), (4.6, 212), (-4.6, 212), (-30.5, 168)), None),
+    "J": (KIND_KEY, ((-4.6, 220), (4.6, 220), (28.4, 263), (0.0, 311), (-28.4, 263)), None),
+    "A": (KIND_HEX, tuple((165.2 - 331.6 + 59 * math.cos(k * math.pi / 3), 263.7 - 59 * math.sin(k * math.pi / 3))
+                          for k in range(6)), None),
+}
+# The right half: label, its left counterpart (the centre column has none)
+THUNDER_RIGHT = (("play", "wave"), ("stop", "punch"), ("record", "forward"), ("loop", "back"),
+                 ("6", "4"), ("7", "3"), ("8", "2"), ("9", "1"), ("L", "G"), ("M", "F"), ("N", "E"), ("O", "D"),
+                 ("P", "C"), ("K", "I"), ("B", "A"))
+THUNDER_ORDER = ("back", "forward", "punch", "wave", "bar", "play", "stop", "record", "loop",
+                 "1", "2", "3", "4", "S", "6", "7", "8", "9",
+                 "C", "D", "E", "F", "G", "L", "M", "N", "O", "P", "I", "K", "H", "J", "A", "B")
+"""The pads' order (their indices; cell=I,0 of the scripted touches)."""
+THUNDER_FUNCTIONS = ("back", "forward", "punch", "wave", "play", "stop", "record", "loop")
+"""The function buttons (thunder_button_cc in this order); the bar between wave and play."""
+THUNDER_GLYPHS = {"back": "\u2190", "forward": "\u2192", "punch": "\u2198", "wave": "\u223f", "bar": "",
+                  "play": "\u25b6", "stop": "\u25a0", "record": "\u25cf", "loop": "\u21c4"}
+THUNDER_NOTES = {"1": 67, "2": 69, "3": 71, "4": 72, "S": 43, "6": 84, "7": 83, "8": 81, "9": 79,
+                 "C": 48, "D": 50, "E": 52, "F": 53, "G": 55, "I": 57, "L": 67, "M": 65, "N": 64, "O": 62, "P": 60,
+                 "K": 69, "H": 40, "J": 36}
+"""The overlay's default note numbers (preset 1)."""
+THUNDER_ANCHOR = 60
+"""The default notes are C major degrees around C (60, the feather P): a preset with another
+scale keeps each key's degree from P in its scale, from its tonic in that octave."""
+THUNDER_PRESET_KEYS = {"1": 1, "2": 2, "3": 3, "4": 4, "S": 5, "6": 6, "7": 7, "8": 8, "9": 9}
+THUNDER_CC_KEYS = ("1", "2", "3", "4", "6", "7", "8", "9", "S", "H", "J")
+"""The CC preset's buttons (CC THUNDER_CC_KEY_BASE upwards in this order)."""
+THUNDER_CC_KEY_BASE = 52
+THUNDER_CC_FEATHERS = ("C", "D", "E", "F", "G", "I", "K", "L", "M", "N", "O", "P")
+"""The CC preset's sliders (CC THUNDER_CC_FEATHER_BASE upwards in this order)."""
+THUNDER_CC_FEATHER_BASE = 102
+THUNDER_PRESETS = ("scale=major tonic=C mode=mpe", "scale=major-pentatonic tonic=C mode=mpe",
+                   "scale=dorian tonic=D mode=mpe", "scale=whole-tone tonic=C mode=mpe", "mode=cc",
+                   "scale=major tonic=C mode=channel", "scale=major-pentatonic tonic=C mode=channel",
+                   "scale=dorian tonic=D mode=channel", "scale=whole-tone tonic=C mode=channel")
+"""The nine presets' defaults (Settings.thunder_presets; parse_thunder_preset)."""
+THUNDER_MODES = ("mpe", "channel", "cc")
+
+
+class ThunderError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class ThunderPreset:
+    scale: str = "major"
+    tonic: int = 0
+    """Semitones above C."""
+    mode: str = "mpe"
+    """"mpe" / "channel": the MIDI mode it sets when selected; "cc": the keys send controllers."""
+    transpose: int = 0
+
+
+def parse_thunder_preset(text: str) -> ThunderPreset:
+    """A preset: words "scale=NAME" (a scale, "-" for spaces: major-pentatonic), "tonic=NOTE",
+    "mode=mpe|channel|cc", "transpose=N" (semitones); missing ones: major, C, mpe, 0."""
+    from .scaler import NOTE_NAMES, SCALES
+    values = {"scale": "major", "tonic": "C", "mode": "mpe", "transpose": "0"}
+    for word in str(text).split():
+        key, sep, value = word.partition("=")
+        if not sep or key not in values:
+            raise ThunderError(f"thunder preset {text!r}: words scale=, tonic=, mode=, transpose=")
+        values[key] = value
+    scale = values["scale"].replace("-", " ").replace("_", " ")
+    if scale not in SCALES:
+        raise ThunderError(f"thunder preset {text!r}: unknown scale {scale!r}")
+    name = values["tonic"][:1].upper() + values["tonic"][1:]
+    name = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#"}.get(name, name)
+    if name not in NOTE_NAMES:
+        raise ThunderError(f"thunder preset {text!r}: tonic a note name (C, F#, Bb)")
+    if values["mode"] not in THUNDER_MODES:
+        raise ThunderError(f"thunder preset {text!r}: mode {', '.join(THUNDER_MODES)}")
+    try:
+        transpose = int(values["transpose"])
+    except ValueError:
+        raise ThunderError(f"thunder preset {text!r}: transpose in semitones") from None
+    if not -48 <= transpose <= 48:
+        raise ThunderError(f"thunder preset {text!r}: transpose -48..48")
+    return ThunderPreset(scale, NOTE_NAMES.index(name), values["mode"], transpose)
+
+
+def thunder_preset_title(text: str) -> str:
+    """A preset for people: "C major", "D dorian, channel", "CC"."""
+    from .scaler import NOTE_NAMES
+    p = parse_thunder_preset(text)
+    if p.mode == "cc":
+        return "CC"
+    title = f"{NOTE_NAMES[p.tonic]} {p.scale}"
+    if p.transpose:
+        title += f" {p.transpose:+d}"
+    return title + (", channel" if p.mode == "channel" else "")
+
+
+def thunder_notes(preset: ThunderPreset) -> dict[str, int | None]:
+    """The keys' notes of a preset (None: beyond 0..127): each key's degree in C major from the
+    feather P (60) in the preset's scale from its tonic (60 + tonic), transposed."""
+    from .scaler import SCALES
+    major = SCALES["major"]
+    scale = SCALES[preset.scale]
+    result = {}
+    for label, note in THUNDER_NOTES.items():
+        degree = major.degree_of(note - THUNDER_ANCHOR)
+        octave = math.floor((note - THUNDER_ANCHOR) / 12)
+        d = degree + 7 * octave  # the degree from P
+        value = THUNDER_ANCHOR + preset.tonic + scale.offset(d) + preset.transpose
+        n = round(value)
+        result[label] = n if 0 <= n <= 127 and abs(value - n) < 1e-9 else None
+    return result
+
+
+def thunder_geometry() -> dict[str, tuple[str, tuple[tuple[float, float], ...], tuple[float, float] | None]]:
+    """Every pad's kind, corners and slide direction in reference pixels (dx from the centre line,
+    y from the top), the right half mirrored."""
+    shapes = dict(THUNDER_LEFT)
+    for label, left in THUNDER_RIGHT:
+        kind, corners, direction = THUNDER_LEFT[left]
+        shapes[label] = (kind, tuple((-x, y) for x, y in reversed(corners)),
+                         None if direction is None else (-direction[0], direction[1]))
+    return shapes
+
+
+def thunder_panel(aspect: float) -> tuple[float, float, float]:
+    """The panel letterboxed into the surface: (x, y of its top left, surface units per reference
+    pixel)."""
+    w, h = THUNDER_PANEL
+    unit = min(aspect / w, 1.0 / h) * THUNDER_MARGIN
+    return aspect / 2 - unit * w / 2, 0.5 - unit * h / 2, unit
+
+
+def thunder_cc_channel(settings) -> int | None:
+    """The thunder's controllers' channel: thunder_cc_channel, else the MPE master (mode mpe) or
+    the channel (mode channel); None: none sent."""
+    if settings.thunder_cc_channel is not None:
+        return settings.thunder_cc_channel
+    return settings.master if settings.mode == "mpe" else settings.channel
+
+
+def thunder_surface(settings, aspect: float) -> PadSurface:
+    """The thunder layout (module "The thunder layout") in the settings' preset."""
+    preset = parse_thunder_preset(settings.thunder_preset_texts[settings.thunder_preset - 1])
+    notes = thunder_notes(preset)
+    ox, oy, unit = thunder_panel(aspect)
+    mid = aspect / 2
+    channel = thunder_cc_channel(settings)
+    hex_cc = settings.thunder_hex_cc
+    shapes = thunder_geometry()
+    pads: list[Pad] = []
+    for label in THUNDER_ORDER:
+        kind, corners, direction = shapes[label]
+        pts = [(mid + x * unit, oy + y * unit) for x, y in corners]
+        cx = sum(x for x, _ in pts) / len(pts)
+        cy = sum(y for _, y in pts) / len(pts)
+        local = tuple((x - cx, y - cy) for x, y in pts)
+        rx = max(abs(x) for x, _ in local)
+        ry = max(abs(y) for _, y in local)
+        axis = None
+        if direction is not None:
+            length = math.hypot(*direction)
+            ax, ay = direction[0] / length, direction[1] / length
+            side = [ax * y - ay * x for x, y in local]
+            # The ends where the centre line leaves the polygon (beyond them: clamped)
+            lo = -1.0 / polygon_distance(local, -ax, -ay, 0.0)
+            hi = 1.0 / polygon_distance(local, ax, ay, 0.0)
+            axis = (ax, ay, lo, hi, (max(side) - min(side)) / 2)
+        note = None
+        action = ACTION_NOTE
+        ccs: tuple = ()
+        role = "scale"
+        name = label
+        if kind == KIND_FUNCTION:
+            if label == "bar":
+                action, role = ACTION_MODIFIER, "function"
+            else:
+                action, role = ACTION_BUTTON, "function"
+                ccs = (settings.thunder_button_cc[THUNDER_FUNCTIONS.index(label)],)
+            name = THUNDER_GLYPHS[label]
+        elif kind == KIND_HEX:
+            k = 0 if label == "A" else 3
+            action, role, ccs = ACTION_XYZ, "xyz", tuple(hex_cc[k:k + 3])
+        elif preset.mode == "cc":
+            role = "cc"
+            if kind == KIND_FEATHER:
+                action, ccs = ACTION_SLIDER, (THUNDER_CC_FEATHER_BASE + THUNDER_CC_FEATHERS.index(label),)
+            else:
+                action, ccs = ACTION_BUTTON, (THUNDER_CC_KEY_BASE + THUNDER_CC_KEYS.index(label),)
+        else:
+            note = notes[label]
+            if note is None:
+                role = "silent"
+            elif (note - THUNDER_ANCHOR - preset.tonic - preset.transpose) % 12 == 0:
+                role = "tonic"
+        pads.append(Pad(len(pads), note, cx, cy, rx, ry, 0.0, SHAPE_POLYGON, 0.0, kind, name, role,
+                        vertices=local, action=action, ccs=ccs, cc_channel=channel if ccs else None,
+                        preset=THUNDER_PRESET_KEYS.get(label, 0), axis=axis))
+    surface = PadSurface("thunder", aspect, pads, None, settings.thunder_hit_scale, 0.0,
+                         timbre_margin(settings.pad_timbre_margin, aspect))
+    w, h = THUNDER_PANEL
+    surface.panel = (ox, oy, w * unit, h * unit)
+    surface.fit = {"preset": settings.thunder_preset, "mode": preset.mode, "scale": preset.scale,
+                   "tonic": preset.tonic, "transpose": preset.transpose}
+    return surface
+
 
 def build_surface(settings, aspect: float, surface_mm: float | None = None) -> PadSurface | None:
     """The pads of the settings' surface (None for the keygrid); ``surface_mm``: the surface's
@@ -935,6 +1316,8 @@ def build_surface(settings, aspect: float, surface_mm: float | None = None) -> P
         return handpan_surface(settings, aspect)
     if settings.surface == "hands":
         return hands_surface(settings, aspect, surface_mm)
+    if settings.surface == "thunder":
+        return thunder_surface(settings, aspect)
     return None
 
 

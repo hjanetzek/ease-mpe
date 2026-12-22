@@ -224,6 +224,58 @@ class SurfaceTest(unittest.TestCase):
             qInstallMessageHandler(previous)
         self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
 
+    def test_thunder(self):
+        """The thunder layout: drawn without a QML error (polygons, the panel letterboxed), a touch
+        on a key plays its note, a hexagon sends its controllers, the bar held and key 6 struck
+        selects preset 6 (channel mode); the settings bar's thunder entries."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.window.setWidth(1280)
+            self.window.setHeight(800)
+            self.assertTrue(self.bridge.apply({"surface": "thunder", "handpan_show_hit": True}))
+            QTest.qWait(150)
+            pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
+            self.assertTrue(pads.isVisible())
+            self.assertEqual(len(self.bridge.pads), 34)
+            panel = self.bridge.padPanel
+            self.assertAlmostEqual(panel["width"] / panel["height"], 586 / 340, places=6)
+            self.assertGreater(len(self.bridge.pads[19]["hitOutline"]), 3)
+            for name in ("thunderPresetBox", "thunderFeatherBendBox"):
+                box = self.window.findChild(QtQuick.QQuickItem, name)
+                self.assertIsNotNone(box, name)
+                self.assertTrue(box.isVisible(), name)
+            device = QTest.createTouchDevice()
+            QTest.touchEvent(self.window, device).press(0, self.pad_point(19)).commit()  # the feather D
+            QTest.qWait(40)
+            self.assertEqual(self.notes_on(), [(1, 50)])
+            self.assertEqual(self.bridge.padLit(19), "held")
+            QTest.touchEvent(self.window, device).release(0, self.pad_point(19)).commit()
+            QTest.qWait(20)
+            self.sent.clear()
+            QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(32))  # the hexagon A
+            QTest.qWait(20)
+            QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(32))
+            self.assertEqual(self.notes_on(), [])
+            self.assertEqual([(m[0], m[1]) for m in self.sent], [(0xB0, 16), (0xB0, 17)])
+            QTest.touchEvent(self.window, device).press(0, self.pad_point(4)).commit()  # the programmer's bar
+            QTest.qWait(20)
+            QTest.touchEvent(self.window, device).stationary(0).press(1, self.pad_point(14)).commit()  # key 6
+            QTest.qWait(60)
+            QTest.touchEvent(self.window, device).release(0, self.pad_point(4)).release(1, self.pad_point(14)).commit()
+            QTest.qWait(60)
+            self.assertEqual((self.instrument.settings.thunder_preset, self.instrument.settings.mode), (6, "channel"))
+            self.assertTrue(self.bridge.thunderPresetNames[5].startswith("6  C major, channel"))
+            self.sent.clear()
+            QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(9))  # key 1: G3 (67)
+            QTest.qWait(20)
+            QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, self.pad_point(9))
+            self.assertEqual(self.notes_on(), [(0, 67)])
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
     def test_hands_calibration(self):
         """The calibration from the settings bar: the overlay shows, three touches held a second
         (real touch events on the surface) fill the progress ring, nothing plays, the layout takes

@@ -65,7 +65,16 @@ enum easempe_touch_kind { EASEMPE_DOWN = 0, EASEMPE_MOVE = 1, EASEMPE_UP = 2, EA
 enum easempe_velocity_source { EASEMPE_VELOCITY_FIXED = 0, EASEMPE_VELOCITY_PRESSURE = 1, EASEMPE_VELOCITY_SIZE = 2 };
 /* What the table plays: the keygrid (cells, row notes) or pads (drums, the handpan). */
 enum easempe_surface { EASEMPE_SURFACE_KEYGRID = 0, EASEMPE_SURFACE_PADS = 1 };
-enum easempe_pad_shape { EASEMPE_PAD_RECT = 0, EASEMPE_PAD_ELLIPSE = 1, EASEMPE_PAD_ROUNDED = 2 };
+/* EASEMPE_PAD_POLYGON: the corners in the pad's easempe_pad_extra (the table's pad_extras) */
+enum easempe_pad_shape { EASEMPE_PAD_RECT = 0, EASEMPE_PAD_ELLIPSE = 1, EASEMPE_PAD_ROUNDED = 2, EASEMPE_PAD_POLYGON = 3 };
+/* What a touch on a pad does (easempe_pad_extra.action; without pad_extras: a note) */
+enum easempe_pad_action {
+    EASEMPE_PAD_NOTE = 0,       /* its note */
+    EASEMPE_PAD_XYZ = 1,        /* no note: X, Y and Z as the controllers cc[0..2] */
+    EASEMPE_PAD_BUTTON = 2,     /* no note: cc[0] 127 at the touch-down, 0 when it lifts */
+    EASEMPE_PAD_SLIDER = 3,     /* no note: cc[0] from the position along the axis, 0..127 */
+    EASEMPE_PAD_MODIFIER = 4    /* silent; held, a touch on a pad with a preset selects it */
+};
 /* A pad's part in the hit test (easempe_pad.hit): a field, or the background (the handpan's
  * shoulder), which only gets what no field's active area holds */
 enum easempe_pad_hit { EASEMPE_PAD_HIT_FIELD = 0, EASEMPE_PAD_HIT_BACKGROUND = 1 };
@@ -154,6 +163,45 @@ typedef struct easempe_pad {
 } easempe_pad;
 #define EASEMPE_PAD_DETUNE_UNIT 10000
 
+/* A pad's polygon, action and slide (pads.py Pad.vertices, action, ccs, cc_channel, preset,
+ * axis): easempe_table.pad_extras[i] for pad i (NULL: none, every pad a note with the
+ * distance from its centre).
+ * - EASEMPE_PAD_POLYGON: the corners (x, y pairs) in the pad's frame, convex, the frame's origin
+ *   strictly inside; rx / ry are the half extents of their bounding box. The polygon distance of
+ *   (lx, ly) with margin m: over the edges (x0, y0) -> (x1, y1) with n = (y1 - y0, x0 - x1) and
+ *   c = n . (x0, y0) (both negated if c < 0: n outward), the largest (n . (lx, ly)) / (c + m |n|):
+ *   the smallest factor the polygon, its edges moved out by m along their normals, is scaled by
+ *   about the origin to hold the point. The hit distance h and the distance d are it with m 0
+ *   (inside: h <= 1), the expression's distance e it with m = timbre_margin, clamped to 1.
+ * - slide (axis[0] != 0 or axis[1] != 0): the expression's distance e is the position along the
+ *   axis, (ax lx + ay ly - along_min) / (along_max - along_min) clamped to [0, 1], and the bend
+ *   comes from the move across it, ((ax ly - ay lx) - (ax ly0 - ay lx0)) / across clamped to
+ *   [-1, 1] times easempe_pad_settings.slide_bend_range (bend_mode doesn't apply).
+ * - action (enum easempe_pad_action): anything but a note plays no note; its touch has note
+ *   EASEMPE_NONE, pitch 0, velocity 0, bend 8192, timbre the controller's value (XYZ: Y;
+ *   silent: -1), extra XYZ's X (else -1), channel the controllers' channel (silent:
+ *   EASEMPE_NONE). XYZ: X = round(127 clamp((lx + rx) / (2 rx))), Y = round(127 clamp((ry - ly) /
+ *   (2 ry))) and Z (the expression's z mapping, as a note's Z: at the strike, on moves if
+ *   z_continuous; none without a z source) sent in that order, each when it differs from the
+ *   touch's last; when it lifts Z 0 if it sent a Z other than 0. BUTTON: 127, 0 when it lifts.
+ *   SLIDER: round(127 e) when it changes. Nothing goes out while nothing is playable.
+ * - preset 1..9: a touch landing here while a MODIFIER pad is held is silent (note EASEMPE_NONE,
+ *   channel EASEMPE_NONE): the host reads it in the state and selects the preset. */
+#define EASEMPE_PAD_MAX_VERTICES 8
+typedef struct easempe_pad_extra {
+    int32_t action;             /* enum easempe_pad_action */
+    int32_t channel;            /* the controllers' channel 0..15, EASEMPE_NONE: none sent */
+    int32_t cc[3];              /* XYZ: x, y, z; BUTTON / SLIDER: cc[0]; 0..127, EASEMPE_NONE: not sent */
+    int32_t preset;             /* 1..9: selected with a MODIFIER held; 0: none */
+    int32_t vertex_count;       /* EASEMPE_PAD_POLYGON: 3..EASEMPE_PAD_MAX_VERTICES */
+    int32_t reserved0;
+    double axis[2];             /* the slide: the unit direction from the near end to the far end; 0, 0: none */
+    double along_min, along_max;  /* the ends' projections on it (along_max > along_min) */
+    double across;              /* the half width across it (> 0): the bend's unit */
+    double vertices[2 * EASEMPE_PAD_MAX_VERTICES];  /* the polygon's corners, x, y pairs */
+    int32_t reserved[8];
+} easempe_pad_extra;
+
 /* The pads' hit test and expression (ease_mpe.settings: the pad_* settings; pads.py "Expression"):
  * the distance d from the centre ((lx/rx)^2 + (ly/ry)^2 under the root, 1 on the drawn edge,
  * unclamped); the expression's distance e with m = timbre_margin: an ellipse
@@ -176,7 +224,8 @@ typedef struct easempe_pad_settings {
                                  * h <= hit_max (>= 0; off unless above max(1, hit_scale)) */
     double timbre_margin;       /* the expression's margin around the drawn shapes, surface
                                  * units (>= 0) */
-    double reserved1;
+    double slide_bend_range;    /* the slide pads' bend across them: semitones per half width
+                                 * (0: off; took reserved space) */
 } easempe_pad_settings;
 
 /* An expression mapping (ease_mpe/expression.py; doc/NATIVE.md "Expression mapping"): the source's
@@ -222,7 +271,9 @@ typedef struct easempe_table {
     const easempe_pad *pads;    /* hit-tested in this order: the first pad containing the point */
     easempe_pad_settings pad;
     const easempe_expression *expression;  /* NULL: none (took reserved space of ABI 2's first build) */
-    int32_t reserved[6];
+    const easempe_pad_extra *pad_extras;   /* EASEMPE_SURFACE_PADS: NULL, or pad_count entries (took
+                                            * reserved space: the sizes stay per data model) */
+    int32_t reserved[6 - sizeof(void *) / sizeof(int32_t)];
 } easempe_table;
 
 /* ---- Coordinates --------------------------------------------------------------------------- */
@@ -328,7 +379,9 @@ typedef struct easempe_touch_state {
     int32_t raw_major;          /* ABS_MT_TOUCH_MAJOR, -1 unknown */
     int32_t raw_minor;          /* ABS_MT_TOUCH_MINOR, -1 unknown */
     int32_t z;                  /* Z's value (easempe_expression), -1 none */
-    int32_t reserved[2];
+    int32_t extra;              /* the extra controller's value (the pads' angle CC, Z's CC, an XYZ
+                                 * pad's X), -1 none (took reserved space) */
+    int32_t reserved[1];
     double pitch;               /* the float note sounding */
     double x, y;                /* the position, grid-normalised */
     double x0, y0;              /* the touch-down position */

@@ -232,7 +232,7 @@ evdev timestamp.
 Not in C: `Instrument.velocity_curve` (a Python hook; the native engine doesn't call it), the
 role colours and the lit cells (Python computes those from the touches it polls).
 
-### Pads (drums, the handpan, the hands)
+### Pads (drums, the handpan, the hands, the thunder layout)
 
 With `surface` `EASEMPE_SURFACE_PADS` the touches play the `pads` instead of the cells (the
 keygrid's fields are still filled and checked). Python lays the pads out (`ease_mpe/pads.py`:
@@ -274,6 +274,43 @@ surface) in surface units, x `0..aspect`, y
 
 The angle CC goes out with the expression (after bend, CC74 and pressure, before the Note On;
 repeats left out; no rest value). In channel mode it is channel-wide like the others.
+
+### Polygon, controller and slide pads (`pad_extras`, the thunder layout)
+
+`easempe_table.pad_extras` (NULL, or one `easempe_pad_extra` per pad) adds what doesn't fit
+`easempe_pad`: the polygon's corners (`EASEMPE_PAD_POLYGON`, 3..`EASEMPE_PAD_MAX_VERTICES` (8)
+x, y pairs in the pad's frame, convex, the frame's origin strictly inside: refused otherwise),
+the action (`EASEMPE_PAD_NOTE`, `_XYZ`, `_BUTTON`, `_SLIDER`, `_MODIFIER`), the controllers'
+channel and numbers (`cc[3]`), the preset (1..9) and the slide (`axis`, `along_min`,
+`along_max`, `across`). The formulas (pads.py, the same operations; easempe.h has them):
+
+- the polygon distance with margin m: over the edges, n = (y1 - y0, x0 - x1) and c = n · v0
+  (both negated if c < 0), the largest `(n · p) / (c + m |n|)`; m 0 gives the hit distance h and
+  the distance d (the drawn edge at 1; inside: h <= 1), m = `timbre_margin` the expression's
+  distance e (clamped to 1): the margin added along the edges' normals;
+- a slide pad (axis not 0, 0): e = `(ax lx + ay ly - along_min) / (along_max - along_min)`
+  clamped to [0, 1]; the bend `slide_bend_range` (the pad settings' former `reserved1`) times
+  the move across it since the strike, `((ax ly - ay lx) - (ax ly0 - ay lx0)) / across`, clamped
+  to ±1 (`bend_mode` doesn't apply);
+- an action other than a note: no note and no voice; the touch's note is `EASEMPE_NONE`, its
+  timbre the controller's value (XYZ: Y; silent: -1), its extra (`easempe_touch_state.extra`, a
+  former reserved field) XYZ's X. XYZ sends X = round(127 clamp((lx + rx) / 2 rx)), Y =
+  round(127 clamp((ry - ly) / 2 ry)) and Z (the expression's z mapping, at the strike and, if
+  z_continuous, on moves) on `cc[0..2]`, each when it differs from the touch's last, and Z 0 when
+  it lifts (if it sent another); a button 127 and 0; a slider round(127 e). On `channel`
+  (`EASEMPE_NONE`: nothing) and only while something is playable. A MODIFIER is silent.
+- a pad with a preset struck while a MODIFIER pad is held: a silent touch (note and channel
+  `EASEMPE_NONE`, timbre -1) that the host reads from the state to select the preset (C changes
+  no settings; Python's `Instrument` applies it and sends the new table).
+
+**The ABI stays 2.** The extras took the table's reserved space: `pad_extras` follows
+`expression` and `reserved` shrank by one pointer (`int32_t reserved[6 - sizeof(void *) /
+sizeof(int32_t)]`), so `sizeof(easempe_table)` is unchanged in every data model (64-bit 368,
+armv7 360, i686 352; model.c asserts it, `pad_extras` aligned to the pointer size; the tests
+check the four with clang's cross targets). `easempe_pad_extra` is 232 bytes everywhere (no
+pointers; `easempe_sizeof("pad_extra")`). A caller of ABI 2's earlier builds leaves the reserved
+space zero: no extras, as before. The pad settings' `slide_bend_range` and the touch state's
+`extra` took reserved fields (sizes unchanged).
 
 ### Expression mapping: velocity and Z (optional)
 
@@ -597,8 +634,8 @@ def hide(self, chain):
 - Checked on the Duet (2026-12-20): `--rotation 90` matches under niri's output transform 90
   (scale 1.5, logical 1280 × 800); the feel of the timing still to judge with realtime
   priority (started from SSH there was none, see "Starting it from SSH").
-- The keygrid and the pads (drums, handpan); faders and other elements (phase 2) will extend
-  the table.
+- The keygrid and the pads (drums, handpan, hands, the thunder layout with its controller pads);
+  faders and other elements (phase 2) will extend the table.
 - The velocity and Z from the contact values are optional (`--map`); they help only where the
   panel reports a usable signal (on the Duet the contact area as Z; its pressure is smoothed and
 lags behind the area). A change of the

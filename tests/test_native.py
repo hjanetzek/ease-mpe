@@ -137,6 +137,18 @@ PAD_VARIANTS = [
     ({"surface": "hands", "hands_rotate": -15, "hands_row_fan": 0.5, "hands_rows": 2, "hands_arc": 2}, 0.75),
     ({"surface": "hands", "hands_calibration": (36.5, 14.2, 0.0, 0.0, -33.0, 26.0), "hands_rows": 3,
       "pad_velocity": "distance"}, 1280 / 648),
+    # The thunder layout: polygons, the feathers' slide, the hexagons' XYZ (with and without Z),
+    # the function buttons, the CC preset's buttons and sliders, channel mode, the feather bend,
+    # the controllers on their own channel, without a master (no controllers), nothing playable
+    ({"surface": "thunder"}, 1280 / 648),
+    ({"surface": "thunder", "thunder_preset": 5, "z_source": "area", "z_in_max": 900}, 1.76),
+    ({"surface": "thunder", "thunder_preset": 7, "thunder_feather_bend": 2, "pad_velocity": "distance",
+      "z_source": "pressure", "z_continuous": False}, 1.3),
+    ({"surface": "thunder", "thunder_preset": 3, "thunder_feather_bend": -1, "thunder_hit_scale": 1,
+      "pad_bend": "radial", "thunder_cc_channel": 5, "z_source": "size", "z_smooth": 30}, 0.7),
+    ({"surface": "thunder", "thunder_preset": 4, "master": None, "member_count": 3, "thunder_hit_scale": 2,
+      "pad_timbre_margin": 0.1, "pad_angle_cc": 71, "thunder_hex_cc": "1,2,3,4,5,6"}, 2.2),
+    ({"surface": "thunder", "mode": "channel", "channel": None, "z_source": "pressure"}, 1.76),
 ]
 
 
@@ -387,6 +399,59 @@ class ParityTest(unittest.TestCase):
                     self.assertSame(p, f"pad seed {seed} step {step}")
             p.both(lambda i: i.reset())
             self.assertSame(p, f"pad seed {seed} end")
+
+    def test_thunder(self):
+        """The thunder layout: every key type struck and slid (the feathers along and across, the
+        hexagons with Z), the presets selected by the bar and a key (the native engine's select
+        touch, applied by the instrument), the CC preset, channel mode."""
+        p = self.pad_pair({"surface": "thunder", "thunder_feather_bend": 1.5, "z_source": "pressure",
+                           "z_in_max": 100, "z_smooth": 20}, 1280 / 648)
+        surface = lambda: p.py.pads  # noqa: E731 (a preset rebuilds it)
+        t_us = 1_000_000
+        tid = 1
+
+        def stroke(index, points, pressure=60):
+            nonlocal tid, t_us
+            x, y = surface().point(index, *points[0])
+            p.touch("down", tid, x, y, pressure, 20, 10, t_us)
+            for k, (fx, fy) in enumerate(points[1:]):
+                t_us += 7000
+                x, y = surface().point(index, fx, fy)
+                p.touch("move", tid, x, y, pressure + 5 * k, 20, 10, t_us)
+            p.touch("up", tid, x, y)
+            tid += 1
+
+        def select(preset):
+            nonlocal tid
+            bar = pd.THUNDER_ORDER.index("bar")
+            key = pd.THUNDER_ORDER.index({5: "S"}.get(preset, str(preset)))
+            p.touch("down", tid, *surface().point(bar))
+            p.touch("down", tid + 1, *surface().point(key))
+            p.engine.sync()
+            p.nat.poll()
+            tid += 2
+            self.assertEqual(p.nat.settings, p.py.settings)
+            self.assertEqual(p.py.settings.thunder_preset, preset)
+
+        for preset in (1, 5, 7, 3, 6, 2):
+            if preset != 1:
+                select(preset)
+            for pad in surface().pads:
+                stroke(pad.index, [(0.5, 0.5), (0.3, 0.2), (0.7, 0.8), (0.9, 0.5), (0.5, 1.2), (0.5, 0.5)])
+                stroke(pad.index, [(0.2, 0.1), (0.35, 0.3), (0.5, 0.5), (0.65, 0.7), (0.8, 0.9)], 30)
+            self.assertSame(p, f"thunder preset {preset}")
+        # Several held, slid over others
+        for k, label in enumerate(("A", "D", "M", "1", "B", "play")):
+            t_us += 5000
+            p.touch("down", 200 + k, *surface().point(pd.THUNDER_ORDER.index(label), 0.4, 0.6), 50 + k, 20, 10,
+                    t_us)
+        for step in range(15):
+            for k in range(6):
+                t_us += 3000
+                p.touch("move", 200 + k, 0.05 * step + 0.12 * k, 0.06 * step, 40 + step, 20, 10, t_us)
+        self.assertSame(p, "thunder held")
+        p.both(lambda i: i.release_all())
+        self.assertSame(p, "thunder released")
 
     def test_mapping_fuzz(self):
         """The expression mapping: contact values (sometimes unknown) on every event, ramps and
@@ -915,3 +980,35 @@ class LoaderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AbiSizeTest(unittest.TestCase):
+    """The header's struct sizes per data model (the table holds pointers; the pad extras took
+    reserved space): clang's cross targets, syntax only."""
+
+    def test_data_models(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        clang = shutil.which("clang")
+        if clang is None:
+            self.skipTest("no clang")
+        include = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native", "include")
+        source = """#include <stddef.h>
+#include "easempe.h"
+_Static_assert(sizeof(easempe_table) == (sizeof(void *) == 8 ? 368 : _Alignof(double) == 8 ? 360 : 352), "table");
+_Static_assert(offsetof(easempe_table, pad_extras) == offsetof(easempe_table, expression) + sizeof(void *), "x");
+_Static_assert(offsetof(easempe_table, pad_extras) % sizeof(void *) == 0, "aligned");
+_Static_assert(sizeof(easempe_pad_extra) == 232, "pad_extra");
+_Static_assert(sizeof(easempe_pad) == 64 && sizeof(easempe_pad_settings) == 88, "pad");
+_Static_assert(sizeof(easempe_touch_state) == 144, "touch_state");
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "abi.c")
+            with open(path, "w") as f:
+                f.write(source)
+            for target in ("x86_64-linux-gnu", "aarch64-linux-gnu", "armv7-linux-gnueabihf", "i686-linux-gnu"):
+                r = subprocess.run([clang, f"--target={target}", "-ffreestanding", "-fsyntax-only", "-I", include,
+                                    path], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{target}: {r.stderr}")

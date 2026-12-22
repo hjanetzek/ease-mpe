@@ -43,7 +43,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
 from .scaler import NOTE_NAMES, SCALES
-from .pads import HANDPAN_SCALES
+from .pads import HANDPAN_SCALES, thunder_preset_title
 from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, HANDS_ROW_OFFSETS, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS,
                        PAD_VELOCITIES, SURFACES, SettingsError, Y_MODES)
 from .touch import DOWN, MOVE, UP, TouchEvent, TouchSource
@@ -95,6 +95,7 @@ class EaseBridge(QObject):
         self._lit: list[str] = []
         self._pads: list[dict] = []
         self._pan: dict = {}
+        self._panel: dict = {}
         self._pad_groups: list[dict] = []
         self._pad_lit: list[str] = []
         self._touches: list[dict] = []
@@ -152,13 +153,16 @@ class EaseBridge(QObject):
                         "note": c.note} for c in self.instrument.grid.cells]
         pads = self.instrument.pads
         self._pads = [p.info() for p in pads.pads] if pads is not None else []
-        show_hit = pads is not None and pads.kind in ("handpan", "hands") and self.instrument.settings.handpan_show_hit
+        show_hit = pads is not None and pads.kind in ("handpan", "hands", "thunder") and \
+            self.instrument.settings.handpan_show_hit
         for info in self._pads:
             info["hitOutline"] = [{"x": x, "y": y} for x, y in pads.hit_outline(info["index"])] if show_hit else []
         self._pan = {"cx": pads.pan[0], "cy": pads.pan[1], "rx": pads.pan[2], "ry": pads.pan[3]} \
             if pads is not None and pads.pan else {}
         self._pad_groups = [dict(g, points=[{"x": x, "y": y} for x, y in g["points"]])
                             for g in (pads.groups if pads is not None else [])]
+        self._panel = dict(zip(("x", "y", "width", "height"), pads.panel)) \
+            if pads is not None and pads.panel else {}
         self._layout_revision += 1
 
     def _update_lit(self) -> None:
@@ -242,13 +246,14 @@ class EaseBridge(QObject):
 
     @Property(str, notify=layoutChanged)
     def surface(self):
-        """"keygrid", "drums", "handpan" or "hands"."""
+        """"keygrid", "drums", "handpan", "hands" or "thunder"."""
         return self.instrument.settings.surface
 
     @Property("QVariantList", notify=layoutChanged)
     def pads(self):
         """The pads (pads.Pad.info(): index, note, cx, cy, rx, ry, angle, shape, corner, kind,
-        label, name, role, drawn, background; hitOutline: with handpan_show_hit the outline of
+        label, name, role, drawn, background, the thunder's vertices {x, y}, action, ccs,
+        ccChannel, preset, axis {x0, y0, x1, y1, across}; hitOutline: with handpan_show_hit the outline of
         the field's active area, points {x, y}) in surface units: pixels = units * the surface's
         height."""
         return self._pads
@@ -285,6 +290,28 @@ class EaseBridge(QObject):
         """The handpan's pan (cx, cy and the half axes rx, ry in surface units; a disc unless
         handpan_fill), empty for the drums."""
         return self._pan
+
+    @Property("QVariantMap", notify=layoutChanged)
+    def padPanel(self):
+        """The thunder's panel (x, y, width, height in surface units; letterboxed), empty for the
+        other surfaces."""
+        return self._panel
+
+    @Property("QStringList", notify=settingsChanged)
+    def thunderPresetNames(self):
+        """The thunder's nine presets for people ("1  C major", ...)."""
+        return [f"{i + 1}  {thunder_preset_title(text)}"
+                for i, text in enumerate(self.instrument.settings.thunder_preset_texts)]
+
+    @Slot(int)
+    def selectPreset(self, preset):
+        """The thunder's preset 1..9 (with its MIDI mode)."""
+        try:
+            self.instrument.select_preset(int(preset))
+            self._message = ""
+        except SettingsError as ex:
+            self._message = str(ex)
+        self.statusChanged.emit()
 
     @Slot(int, result=str)
     def padLit(self, index):

@@ -68,6 +68,7 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `to_dict()` / `from_dict(state)` | the versioned state (below) |
 | `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"`, `"calibration"` |
 | `start_calibration(hand)`, `cancel_calibration()`, `reset_calibration()`, `calibration_info()` | the hands' calibration (README "Hands"): nothing plays while it runs; `poll()` advances it (call it at the frame rate); `set_surface_mm(height)` gives the surface's height in mm, `set_native_enabled(on)` the native engine's on state (kept off while calibrating) |
+| `select_preset(n)` | the thunder layout's preset 1..9 (`thunder_preset` with its MIDI mode; README "Thunder layout"); the programmer's bar and a key 1..9 do the same, also with the native engine (`poll()` picks it up) |
 | `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` (or the mapped one, `velocity_source`) |
 | `set_sampling(on)` / `read_samples()` | the touch samples for a debug view (README "Touch debug and expression mapping"): every event's raw values and the expression it gave, as dicts; the native engine's ring while attached |
 | `monitor` | `fn(bytes, text)` for every message sent (the bridge uses it for its MIDI monitor) |
@@ -269,11 +270,12 @@ for the rings.
 
 ### PadSurface
 
-The drums, the handpan and the hands (`Settings.surface`): the same properties and signals as KeyGrid
+The drums, the handpan, the hands and the thunder layout (`Settings.surface`): the same properties and signals as KeyGrid
 (`engine`, `theme`, `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `inputEnabled`,
 `showNames`, `showMarkers`, `showRings`, `showRingLabels`, `markerSlots`, `activeTouches`,
 `touchPressed`, `touchReleased`; the rings at most two pad radii); the engine adds
-`pads`, `pan`, `padLit(index)` and `surface`, optionally `padGroups` (the hands' clusters) and
+`pads`, `pan`, `padLit(index)` and `surface`, optionally `padGroups` (the hands' clusters),
+`padPanel` (the thunder's panel) and
 `settings.hands_show_degrees`; the theme's `handGroup` colours the hands' patches. A host shows KeyGrid or PadSurface by
 `bridge.surface` and passes the shown one's geometry to `setGridGeometry` (its aspect lays out
 the pads; without a bridge: `Instrument.set_aspect(width / height)`).

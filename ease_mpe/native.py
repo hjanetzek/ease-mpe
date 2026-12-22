@@ -65,7 +65,18 @@ class PadSettings(ctypes.Structure):
     _fields_ = [("aspect", ctypes.c_double), ("curve", ctypes.c_double), ("bend_range", ctypes.c_double)] + \
         [(name, ctypes.c_int32) for name in ("velocity_mode", "velocity_centre", "velocity_edge", "timbre_centre",
                                              "timbre_edge", "angle_cc", "bend_mode", "reserved0")] + \
-        [(name, ctypes.c_double) for name in ("hit_scale", "hit_max", "timbre_margin", "reserved1")]
+        [(name, ctypes.c_double) for name in ("hit_scale", "hit_max", "timbre_margin", "slide_bend_range")]
+
+
+MAX_VERTICES = 8
+
+
+class PadExtra(ctypes.Structure):
+    _fields_ = [("action", ctypes.c_int32), ("channel", ctypes.c_int32), ("cc", ctypes.c_int32 * 3),
+                ("preset", ctypes.c_int32), ("vertex_count", ctypes.c_int32), ("reserved0", ctypes.c_int32),
+                ("axis", ctypes.c_double * 2), ("along_min", ctypes.c_double), ("along_max", ctypes.c_double),
+                ("across", ctypes.c_double), ("vertices", ctypes.c_double * (2 * MAX_VERTICES)),
+                ("reserved", ctypes.c_int32 * 8)]
 
 
 class Mapping(ctypes.Structure):
@@ -87,7 +98,9 @@ class Table(ctypes.Structure):
                 ("period", ctypes.c_double), ("cells", ctypes.POINTER(Cell)),
                 ("row_notes", ctypes.POINTER(ctypes.c_double)), ("settings", Settings),
                 ("surface", ctypes.c_int32), ("pad_count", ctypes.c_int32), ("pads", ctypes.POINTER(Pad)),
-                ("pad", PadSettings), ("expression", ctypes.POINTER(Expression)), ("reserved", ctypes.c_int32 * 6)]
+                ("pad", PadSettings), ("expression", ctypes.POINTER(Expression)),
+                ("pad_extras", ctypes.POINTER(PadExtra)),
+                ("reserved", ctypes.c_int32 * (6 - ctypes.sizeof(ctypes.c_void_p) // 4))]
 
 
 class Transform(ctypes.Structure):
@@ -132,7 +145,7 @@ class Config(ctypes.Structure):
 class TouchState(ctypes.Structure):
     _fields_ = [(name, ctypes.c_int32) for name in (
         "id", "col", "row", "pad", "channel", "note", "velocity", "bend", "timbre", "pressure", "stolen",
-        "from_device", "raw_pressure", "raw_major", "raw_minor", "z")] + [("reserved", ctypes.c_int32 * 2)] + \
+        "from_device", "raw_pressure", "raw_major", "raw_minor", "z", "extra")] + [("reserved", ctypes.c_int32 * 1)] + \
         [(name, ctypes.c_double) for name in ("pitch", "x", "y", "x0", "y0", "distance", "distance0", "angle")] + \
         [("down_time_us", ctypes.c_uint64)]
 
@@ -218,7 +231,8 @@ class MidiMessage(ctypes.Structure):
 STRUCTS = {"settings": Settings, "cell": Cell, "pad": Pad, "pad_settings": PadSettings, "table": Table, "transform": Transform,
            "device_info": DeviceInfo, "device_entry": DeviceEntry, "input_event": InputEvent, "config": Config,
            "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage,
-           "mapping": Mapping, "expression": Expression, "touch_input": TouchInput, "sample": Sample}
+           "mapping": Mapping, "expression": Expression, "touch_input": TouchInput, "sample": Sample,
+           "pad_extra": PadExtra}
 
 
 # ---- Loading -------------------------------------------------------------------------------
@@ -404,9 +418,9 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
     expression.z_continuous = int(settings.z_continuous)
     t.expression = ctypes.pointer(expression)
     t.surface = 0
-    pad_array = None
+    pad_array = extras = None
     if pads is not None and settings.surface != SURFACE_KEYGRID:
-        from .pads import BEND_MODES
+        from .pads import ACTIONS, BEND_MODES, SHAPE_POLYGON
         pad_array = (Pad * len(pads.pads))()
         for i, p in enumerate(pads.pads):
             c = pad_array[i]
@@ -415,6 +429,21 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
             c.note = NONE if p.note is None else p.note
             c.hit = 1 if p.background else 0
             c.detune = p.detune
+        if any(p.shape == SHAPE_POLYGON or p.action != "note" or p.axis is not None for p in pads.pads):
+            extras = (PadExtra * len(pads.pads))()
+            for i, p in enumerate(pads.pads):
+                x = extras[i]
+                x.action = ACTIONS.index(p.action)
+                x.channel = NONE if p.cc_channel is None else p.cc_channel
+                for k in range(3):
+                    x.cc[k] = p.ccs[k] if k < len(p.ccs) and p.ccs[k] is not None else NONE
+                x.preset = p.preset
+                x.vertex_count = len(p.vertices)
+                for k, (vx, vy) in enumerate(p.vertices):
+                    x.vertices[2 * k], x.vertices[2 * k + 1] = vx, vy
+                if p.axis is not None:
+                    x.axis[0], x.axis[1], x.along_min, x.along_max, x.across = p.axis
+            t.pad_extras = extras
         t.surface = 1
         t.pad_count = len(pads.pads)
         t.pads = pad_array
@@ -429,7 +458,8 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
         ps.bend_mode = BEND_MODES[settings.pad_bend]
         ps.hit_scale, ps.hit_max = pads.hit_scale, pads.hit_max
         ps.timbre_margin = pads.timbre_margin
-    return t, (cells, notes, pad_array, expression)
+        ps.slide_bend_range = settings.thunder_feather_bend
+    return t, (cells, notes, pad_array, expression, extras)
 
 
 SOURCE_CODES = {"pressure": 1, "size": 2, "minor": 3, "area": 4}

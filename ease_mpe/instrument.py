@@ -125,6 +125,9 @@ class ActiveTouch:
     """Pads: the expression's distance now (pads.py e)."""
     zf: ex.ZFollower = field(default_factory=ex.ZFollower)
     """Z (expression.py): the smoothed level and the value sent."""
+    sent: list = field(default_factory=list)
+    """A controller pad (pads.py ACTION_XYZ / BUTTON / SLIDER; note -1): the values it sent last
+    ([x, y, z], [value]), None: none."""
 
 
 class Instrument:
@@ -165,6 +168,8 @@ class Instrument:
         """The calibration's clock (seconds; tests replace it)."""
         self._output = as_output(output)
         self._tap = TapOut(self._output, self._sent)
+        self._pending_preset = 0
+        self._native_selects: set[int] = set()
         self._build()
 
     # Setup
@@ -387,7 +392,28 @@ class Instrument:
                 return False
             self._native_seq = seq
             self._changed("touches")
+            self._native_preset()
             return True
+
+    def _native_preset(self) -> None:
+        """The native engine holds a select touch (a preset key struck with the modifier held:
+        model.c, silent: note -1, timbre -1): select that preset, once per touch."""
+        if self.pads is None:
+            return
+        touches = self.native.state()["touches"]
+        ids = set()
+        preset = 0
+        for t in touches:
+            pad = self.pads.pads[t["pad"]] if 0 <= t["pad"] < len(self.pads.pads) else None
+            # Silent (timbre -1) on a preset key: not a modifier, not the CC preset's button
+            if pad is not None and pad.preset and t["note"] < 0 and t["timbre"] < 0 \
+                    and pad.action != pd.ACTION_MODIFIER:
+                ids.add(t["id"])
+                if t["id"] not in self._native_selects:
+                    preset = pad.preset
+        self._native_selects = ids
+        if preset:
+            self.select_preset(preset)
 
     def stop(self) -> None:
         """Note Offs for everything that sounds."""
@@ -528,6 +554,10 @@ class Instrument:
             if self.native is not None:
                 self.native.touch(event.kind, event.id, event.x, event.y, event.pressure, event.size, event.minor,
                                   event.time)
+                if event.kind == DOWN and self.pads is not None and any(p.preset for p in self.pads.pads):
+                    # A preset may have been selected (the device's touches: poll)
+                    self.native.sync()
+                    self._native_preset()
                 return
             if event.time is None:
                 event = TouchEvent(event.kind, event.id, event.x, event.y, event.pressure, event.size, event.minor,
@@ -540,6 +570,15 @@ class Instrument:
                 self._up(event)
             if self._sampling:
                 self._samples.append(self._sample(event))
+            if self._pending_preset:
+                preset, self._pending_preset = self._pending_preset, 0
+                self.select_preset(preset)
+
+    def select_preset(self, preset: int) -> Settings:
+        """The thunder's preset 1..9 (with its MIDI mode; Settings.thunder_preset): the
+        programmer's bar held and a key 1..9 struck, the settings bar, the control socket."""
+        with self.lock:
+            return self.apply_settings(thunder_preset=preset)
 
     # The touch samples (the debug view, touchdebug.py)
 
@@ -614,10 +653,21 @@ class Instrument:
     def _pad_down(self, event: TouchEvent) -> None:
         """A strike on a pad (pads.py "Expression"; model.c pad_down)."""
         hit = self.pads.hit(event.x, event.y)
-        if hit is None or hit[0].note is None:
+        if hit is None:
+            return
+        pad, lx, ly = hit
+        if pad.preset and any(t.pad >= 0 and self.pads.pads[t.pad].action == pd.ACTION_MODIFIER
+                              for t in self.touches.values()):
+            # The modifier held: this key selects its preset (silently)
+            self._control_down(event, pad, lx, ly, True)
+            self._pending_preset = pad.preset
+            return
+        if pad.action != pd.ACTION_NOTE:
+            self._control_down(event, pad, lx, ly, pad.action == pd.ACTION_MODIFIER)
+            return
+        if pad.note is None:
             return
         s = self.settings
-        pad, lx, ly = hit
         d = pd.distance(pad, lx, ly)
         e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
         a = pd.angle(pad, lx, ly)
@@ -640,9 +690,70 @@ class Instrument:
                                              extra=extra, expression0=e, expression=e, zf=zf)
         self._changed("touches")
 
+    def _control_down(self, event: TouchEvent, pad: "pd.Pad", lx: float, ly: float, silent: bool) -> None:
+        """A touch on a pad that plays no note (model.c control_down): silent (the modifier, a
+        preset's selection) or its controllers (xyz: X, Y, Z; button: 127; slider: the position
+        along it) on the pad's channel. Its touch: note -1, timbre the controller's value (xyz:
+        Y; silent: -1), extra xyz's X."""
+        s = self.settings
+        d = pd.distance(pad, lx, ly)
+        e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
+        a = pd.angle(pad, lx, ly)
+        channel = pad.cc_channel if s.playable and not silent else None
+        t = ActiveTouch(event.id, Cell(pad.index, 0, 0.0, pad.role), channel, -1, lx, ly, event.x, event.y,
+                        event.x, event.y, 0.0, 8192, -1, 0, 0, pad=pad.index, distance0=d, distance=d, angle=a,
+                        expression0=e, expression=e)
+        if not silent:
+            t.sent = [None, None, None] if pad.action == pd.ACTION_XYZ else [None]
+            self._control_values(t, pad, event, lx, ly, e, True)
+        self.touches[event.id] = t
+        self._changed("touches")
+
+    def _control_values(self, t: ActiveTouch, pad: "pd.Pad", event: TouchEvent, lx: float, ly: float, e: float,
+                        strike: bool) -> None:
+        """A controller pad's values at the strike or a move: each sent when it changed (model.c
+        control_values)."""
+        s = self.settings
+        if pad.action == pd.ACTION_XYZ:
+            x, y = pd.xy_values(pad, lx, ly)
+            if s.z_source != ex.SOURCE_OFF and (strike or s.z_continuous):
+                t.zf.follow(s, event.pressure, event.size, event.minor, event.time)
+            values = [x, y, t.zf.value]
+            t.timbre, t.extra = y, x
+        elif pad.action == pd.ACTION_BUTTON:
+            values = [127]
+            t.timbre = 127
+        else:
+            values = [pd.unit_value(e)]
+            t.timbre = values[0]
+        for i, value in enumerate(values):
+            if value is not None and value != t.sent[i]:
+                t.sent[i] = value
+                if t.channel is not None and pad.ccs[i] is not None:
+                    self._tap.cc(t.channel, pad.ccs[i], value)
+
+    def _control_up(self, t: ActiveTouch) -> None:
+        """A controller pad's touch lifts: a button sends 0, an xyz pad's Z 0 (if it sent one)."""
+        pad = self.pads.pads[t.pad]
+        if t.channel is None or not t.sent:
+            return
+        if pad.action == pd.ACTION_BUTTON:
+            self._tap.cc(t.channel, pad.ccs[0], 0)
+        elif pad.action == pd.ACTION_XYZ and t.sent[2] is not None and t.sent[2] != 0 and pad.ccs[2] is not None:
+            self._tap.cc(t.channel, pad.ccs[2], 0)
+
     def _pad_move(self, t: ActiveTouch, event: TouchEvent) -> None:
         s = self.settings
         pad = self.pads.pads[t.pad]
+        if t.note < 0:
+            lx, ly = self.pads.local(pad, event.x, event.y)
+            t.distance = pd.distance(pad, lx, ly)
+            t.expression = e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
+            t.angle = pd.angle(pad, lx, ly)
+            if t.sent:
+                self._control_values(t, pad, event, lx, ly, e, False)
+            self._changed("touches")
+            return
         lx, ly = self.pads.local(pad, event.x, event.y)
         d = pd.distance(pad, lx, ly)
         e = pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
@@ -650,7 +761,8 @@ class Instrument:
         t.expression = e
         t.angle = pd.angle(pad, lx, ly)
         timbre = pd.timbre(s, e)
-        semitones = pad.detune / 10000 + pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e)
+        semitones = pad.detune / 10000 + pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e,
+                                                           s.thunder_feather_bend)
         t.pitch = t.note + semitones
         t.bend = bend_value(semitones, self.midi.bend_range)
         extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
@@ -718,7 +830,9 @@ class Instrument:
         t = self.touches.pop(event.id, None)
         if t is None:
             return
-        if not t.stolen:
+        if t.note < 0:
+            self._control_up(t)
+        elif not t.stolen:
             self.midi.note_off(t.id)
         self._changed("touches")
 
@@ -760,11 +874,13 @@ class Instrument:
         with self.lock:
             result: dict[tuple[int, int], str] = {}
             if self.native is not None:
-                touches = [((t["cell"][0], t["cell"][1]), t["pitch"]) for t in self.touches_info()
+                touches = [((t["cell"][0], t["cell"][1]), t["pitch"], t["note"]) for t in self.touches_info()
                            if not t["stolen"]]
             else:
-                touches = [((t.cell.col, t.cell.row), t.pitch) for t in self.touches.values() if not t.stolen]
-            pitches = [p for _, p in touches]
+                touches = [((t.cell.col, t.cell.row), t.pitch, t.note) for t in self.touches.values()
+                           if not t.stolen]
+            pitches = [p for _, p, note in touches if note >= 0]  # not the controller pads' touches
+            touches = [(cell, p) for cell, p, _ in touches]
             if self.pads is not None:
                 for pad in self.pads.pads:
                     if pad.note is not None and any(abs(pad.pitch - p) <= LIT_TOLERANCE for p in pitches):
@@ -807,17 +923,7 @@ class Instrument:
                 "y0": round(t["y0"], 4), "stolen": bool(t["stolen"]), "pad": t["pad"],
                 "distance": round(t["distance"], 4), "distance0": round(t["distance0"], 4),
                 "angle": round(t["angle"], 4), "expression": round(self._expression(t["pad"], t["x"], t["y"]), 4),
-                "z": None if t["z"] < 0 else t["z"], "extra": self._native_extra(t)}
-
-    def _native_extra(self, t: dict) -> int | None:
-        """The extra CC's value of a native touch (its state has none; model.c sends the same): Z
-        if it goes to a CC, else the pads' angle on pad_angle_cc, else None."""
-        s = self.settings
-        if s.z_source != ex.SOURCE_OFF and s.z_target == ex.Z_CC:
-            return None if t["z"] < 0 else t["z"]
-        if t["pad"] >= 0 and s.pad_angle_cc is not None:
-            return pd.angle_value(t["angle"])
-        return None
+                "z": None if t["z"] < 0 else t["z"], "extra": None if t["extra"] < 0 else t["extra"]}
 
     def _expression(self, index: int, x: float, y: float) -> float:
         """The expression's distance (pads.py e) of a touch on pad index at (x, y) (0 off the pads)."""
@@ -825,7 +931,7 @@ class Instrument:
             return 0.0
         pad = self.pads.pads[index]
         lx, ly = self.pads.local(pad, x, y)
-        return pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)
+        return pd.expression_distance(pad, self.pads.timbre_margin, lx, ly)  # a slide pad: along it
 
     def zone(self) -> dict:
         """The MIDI channels in use (0-based): mode "mpe" with master and members, or "channel"
@@ -852,6 +958,8 @@ class Instrument:
                 if self.pads.kind == "hands":
                     state["hands"] = dict(self.pads.fit, surface_mm=self.surface_mm, mm_source=self.mm_source,
                                           calibrating=self.calibration is not None)
+                if self.pads.kind == "thunder":
+                    state["thunder"] = dict(self.pads.fit)
                 return state
             rows = []
             for row in reversed(range(self.grid.rows)):

@@ -32,6 +32,7 @@ typedef struct model_table {
     int32_t surface;
     int32_t pad_count;
     easempe_pad *pads;
+    easempe_pad_extra *extras;  /* NULL, or pad_count (the table's pad_extras) */
     easempe_pad_settings pad;
     int32_t has_expr;           /* the table had an expression (else the velocity_source fields) */
     easempe_expression expr;
@@ -75,6 +76,8 @@ typedef struct model_touch {
     double z_level;             /* Z's smoothed level, -1 none */
     uint64_t z_time;            /* the time of Z's last value */
     uint64_t down_time_us;
+    int32_t nsent;              /* a controller pad's touch (note EASEMPE_NONE): its values, 0 silent */
+    int32_t sent[3];            /* the values it sent last, NONE: none */
 } model_touch;
 
 enum { OUT_MUTE = 0, OUT_MPE = 1, OUT_CHANNEL = 2 };
@@ -103,20 +106,26 @@ double model_glide(const model_table *t, int32_t row, double v);
 double model_note_at(const model_table *t, int32_t row, int32_t key);
 
 /* Pads (ease_mpe/pads.py) */
+/* The pad's extra (polygon, action, slide) on this table, NULL if none */
+const easempe_pad_extra *pad_extra(const model_table *t, int i);
 void pad_local(const easempe_pad *p, double px, double py, double *lx, double *ly);
-int pad_contains(const easempe_pad *p, double lx, double ly);
+/* x: the pad's extra or NULL (the polygon's corners) */
+int pad_contains(const easempe_pad *p, const easempe_pad_extra *x, double lx, double ly);
+double polygon_distance(const easempe_pad_extra *x, double lx, double ly, double margin);
 /* The pad hit at grid position (x, y) (easempe.h, easempe_pad), -1 none; *lx / *ly in its frame. */
 int pad_hit(const model_table *t, double x, double y, double *lx, double *ly);
-double pad_distance(const easempe_pad *p, double lx, double ly);
-double pad_hit_distance(const easempe_pad *p, double lx, double ly);
-/* The expression's distance e: to the shape enlarged by timbre_margin, clamped to 1 */
-double pad_expression_distance(const easempe_pad_settings *s, const easempe_pad *p, double lx, double ly);
+double pad_distance(const easempe_pad *p, const easempe_pad_extra *x, double lx, double ly);
+double pad_hit_distance(const easempe_pad *p, const easempe_pad_extra *x, double lx, double ly);
+/* The expression's distance e: to the shape enlarged by timbre_margin, clamped to 1; a slide
+ * pad's position along it */
+double pad_expression_distance(const easempe_pad_settings *s, const easempe_pad *p, const easempe_pad_extra *x,
+                               double lx, double ly);
 double pad_angle(const easempe_pad *p, double lx, double ly);
 int32_t pad_timbre(const easempe_pad_settings *s, double d);
 int32_t pad_velocity(const easempe_pad_settings *s, double d);
 int32_t pad_angle_value(double a);
-double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, double lx0, double ly0, double d0,
-                double lx, double ly, double d);
+double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, const easempe_pad_extra *x, double lx0,
+                double ly0, double d0, double lx, double ly, double d);
 
 void model_init(model *m, model_emit_fn emit, void *user);
 /* Swap the table: release_all on the old one, then fresh voices and expression memory. */

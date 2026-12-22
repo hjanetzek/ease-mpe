@@ -51,6 +51,16 @@ QtObject {
     property color ripple: "#f2c14e"
     // The hands: the faint patch under each hand's fields
     property color handGroup: "#1f2229"
+    // The thunder layout: the panel, its keys (and their edge, the slide's far end lighter), the
+    // function buttons and the programmer's bar, the hatch marks at the feathers' near ends, the
+    // keys' text
+    property color thunderPanel: "#2a2b2d"
+    property color thunderKey: "#00b2a2"
+    property color thunderKeyEdge: "#007d72"
+    property color thunderFunction: "#1c1d1f"
+    property color thunderBar: "#00b2a2"
+    property color thunderHatch: "#e6fffb"
+    property color thunderText: "#ffffff"
     // The bars around the grid (settings, status)
     property color bar: "#1b1c20"
 

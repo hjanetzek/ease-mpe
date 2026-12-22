@@ -50,7 +50,8 @@ SURFACE_KEYGRID = "keygrid"
 SURFACE_DRUMS = "drums"
 SURFACE_HANDPAN = "handpan"
 SURFACE_HANDS = "hands"
-SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN, SURFACE_HANDS)
+SURFACE_THUNDER = "thunder"
+SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN, SURFACE_HANDS, SURFACE_THUNDER)
 HANDS_ASSIGNS = ("consecutive", "mirror", "mirror-symmetric")
 HANDS_ROW_OFFSETS = ("octave", "fifth", "fourth")
 DRUM_SHAPES = ("rounded", "round", "square")
@@ -59,13 +60,14 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 7
+STATE_VERSION = 8
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
 "area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels); 6: the hands surface
 (hands_*); 7: the hands turned and fanned (hands_rotate, hands_row_fan), hands_spread the gap
-between the hands, the calibration in mm. An older state gets the newer keys' defaults."""
+between the hands, the calibration in mm; 8: the thunder layout (thunder_*). An older state gets the
+newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -248,6 +250,27 @@ class Settings:
     hand's mirrored), the little finger, the middle finger and the thumb (lx, ly, mx, my, tx, ty
     in mm, y down); the hand's size, rotation and thumb come from them instead of hands_size,
     hands_rotate and hands_thumb (pads.calibration_geometry). None: off."""
+    thunder_preset: int = 1
+    """The thunder layout's preset, 1..9 (thunder_presets). Setting it (not from a saved state)
+    also sets ``mode`` to the preset's "mpe" / "channel" on the thunder surface (README "Thunder
+    layout")."""
+    thunder_presets: tuple[str, ...] = ()
+    """The nine presets (pads.parse_thunder_preset: "scale=dorian tonic=D mode=mpe transpose=0",
+    mode "cc": the keys send controllers); empty: pads.THUNDER_PRESETS; fewer than nine: the
+    rest from THUNDER_PRESETS."""
+    thunder_hex_cc: tuple[int, ...] = (16, 17, 18, 19, 20, 21)
+    """The hexagons' controllers: A's X, Y, Z, then B's (Z from the Z mapping, z_source)."""
+    thunder_button_cc: tuple[int, ...] = (22, 23, 24, 25, 26, 27, 28, 29)
+    """The function buttons' controllers (momentary 127 / 0): back, forward, punch, wave, play,
+    stop, record, loop."""
+    thunder_cc_channel: int | None = None
+    """The thunder's controllers' channel (0-based); None: the MPE master (mode mpe) or the
+    channel (mode channel)."""
+    thunder_feather_bend: float = 0.0
+    """The feathers' pitch bend across them: semitones for a move of half their width (-12..12;
+    0: off)."""
+    thunder_hit_scale: float = 1.25
+    """The thunder's keys' active areas, their shapes scaled by this about their centres (1..2)."""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -307,7 +330,10 @@ class Settings:
             raise SettingsError(f"bad state version {version!r}")
         values = state.get("settings") or {}
         known = {f.name for f in dataclasses.fields(cls)}
-        return (base or cls()).updated(**{k: v for k, v in values.items() if k in known})
+        values = {k: v for k, v in values.items() if k in known}
+        result = (base or cls()).updated(**{k: v for k, v in values.items() if k != "mode"})
+        # The saved mode as it was (thunder_preset alone would set its preset's)
+        return result.updated(mode=values["mode"]) if "mode" in values else result
 
     def updated(self, **changes) -> "Settings":
         """A copy with checked changes (SettingsError for an unknown key or a bad value)."""
@@ -318,6 +344,17 @@ class Settings:
             if key not in known:
                 raise SettingsError(f"unknown setting {key!r}; settings: {', '.join(sorted(known))}")
             values[key] = _convert(key, value)
+        if "thunder_preset" in values and "mode" not in values and \
+                values.get("surface", self.surface) == SURFACE_THUNDER:
+            # Selecting a thunder preset sets its MIDI mode (README "Thunder layout")
+            from .pads import THUNDER_PRESETS, parse_thunder_preset
+            texts = tuple(values.get("thunder_presets", self.thunder_presets))
+            texts += THUNDER_PRESETS[len(texts):]
+            preset = values["thunder_preset"]
+            if 1 <= preset <= 9:
+                mode = parse_thunder_preset(texts[preset - 1]).mode
+                if mode in MODES:
+                    values["mode"] = mode
         result = dataclasses.replace(self, **values)
         result.check()
         return result
@@ -437,17 +474,39 @@ class Settings:
             raise SettingsError("hands_thumb: 0.5..2")
         if not 1 <= self.hands_hit_scale <= 3:
             raise SettingsError("hands_hit_scale: 1..3")
+        if not 1 <= self.thunder_preset <= 9:
+            raise SettingsError("thunder_preset: 1..9")
+        if len(self.thunder_presets) > 9:
+            raise SettingsError("thunder_presets: at most nine")
+        if len(self.thunder_hex_cc) != 6 or any(not 0 <= c <= 119 for c in self.thunder_hex_cc):
+            raise SettingsError("thunder_hex_cc: six controllers 0..119 (A's x, y, z, B's x, y, z)")
+        if len(self.thunder_button_cc) != 8 or any(not 0 <= c <= 119 for c in self.thunder_button_cc):
+            raise SettingsError("thunder_button_cc: eight controllers 0..119")
+        if self.thunder_cc_channel is not None and not 0 <= self.thunder_cc_channel <= 15:
+            raise SettingsError("thunder_cc_channel: 0..15 (0-based), or none")
+        if not -12 <= self.thunder_feather_bend <= 12:
+            raise SettingsError("thunder_feather_bend: -12..12 semitones")
+        if not 1 <= self.thunder_hit_scale <= 2:
+            raise SettingsError("thunder_hit_scale: 1..2")
         if self.hands_calibration is not None:
             c = self.hands_calibration
             if len(c) != 6 or not all(math.isfinite(v) for v in c) or \
                     math.hypot(c[0] - c[2], c[1] - c[3]) < 1 or math.hypot(c[4] - c[2], c[5] - c[3]) < 1:
                 raise SettingsError("hands_calibration: lx ly mx my tx ty in mm (the little finger, the middle "
                                     "finger, the thumb; apart), or none")
-        from .pads import HandpanError, parse_handpan
+        from .pads import HandpanError, ThunderError, parse_handpan, parse_thunder_preset
         try:
             parse_handpan(self.handpan_scale)
-        except HandpanError as ex:
+            for text in self.thunder_presets:
+                parse_thunder_preset(text)
+        except (HandpanError, ThunderError) as ex:
             raise SettingsError(str(ex)) from None
+
+    @property
+    def thunder_preset_texts(self) -> tuple[str, ...]:
+        """The nine presets: thunder_presets, the rest from pads.THUNDER_PRESETS."""
+        from .pads import THUNDER_PRESETS
+        return tuple(self.thunder_presets) + THUNDER_PRESETS[len(self.thunder_presets):]
 
     def as_dict(self) -> dict:
         """The settings as plain values (JSON: channel tuples as lists)."""
@@ -509,11 +568,11 @@ def _convert(key: str, value):
         if key in ("octave", "columns", "rows", "velocity", "member_count", "bend_range", "master_bend_range",
                    "channel_bend_range", "drum_columns", "drum_rows", "pad_velocity_centre", "pad_velocity_edge",
                    "pad_timbre_centre", "pad_timbre_edge", "handpan_transpose", "velocity_out_min",
-                   "velocity_out_max", "z_cc", "z_out_min", "z_out_max", "hands_rows"):
+                   "velocity_out_max", "z_cc", "z_out_min", "z_out_max", "hands_rows", "thunder_preset"):
             return int(value)
         if key == "drum_base":
             return parse_note_name(value)
-        if key in ("master", "channel", "pad_angle_cc"):
+        if key in ("master", "channel", "pad_angle_cc", "thunder_cc_channel"):
             if value is None or str(value).strip().lower() in ("", "none", "off"):
                 return None
             return int(value)
@@ -523,6 +582,14 @@ def _convert(key: str, value):
             return parse_note_name(value)
         if key in ("member_channels", "exclude_channels"):
             return parse_channels(value)
+        if key in ("thunder_hex_cc", "thunder_button_cc"):
+            if isinstance(value, str):
+                value = value.replace(",", " ").split()
+            return tuple(int(v) for v in value)
+        if key == "thunder_presets":
+            if isinstance(value, str):
+                value = [v for v in value.split(";")]
+            return tuple(" ".join(str(v).split()) for v in value)
         if key == "drum_notes":
             if isinstance(value, str):
                 return tuple(parse_note_name(v) for v in value.replace(",", " ").split())
@@ -530,7 +597,8 @@ def _convert(key: str, value):
         if key in ("row_offset", "y_drag_range", "in_tune", "velocity_in_min", "velocity_in_max", "drum_gap",
                    "pad_curve", "pad_bend_range", "drum_hit_scale", "pad_timbre_margin", "handpan_hit_scale",
                    "handpan_hit_max", "velocity_curve", "z_in_min", "z_in_max", "z_curve", "z_smooth", "hands_size",
-                   "hands_spread", "hands_arc", "hands_thumb", "hands_hit_scale", "hands_rotate", "hands_row_fan"):
+                   "hands_spread", "hands_arc", "hands_thumb", "hands_hit_scale", "hands_rotate", "hands_row_fan",
+                   "thunder_feather_bend", "thunder_hit_scale"):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
                    "touch_rings", "touch_ring_labels", "hands_show_degrees"):
