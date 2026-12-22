@@ -382,8 +382,11 @@ void model_start(model *m)
 _Static_assert(sizeof(easempe_pad) == 64, "easempe_pad: ABI 2 size");
 _Static_assert(sizeof(easempe_pad_settings) == 88, "easempe_pad_settings: ABI 2 size");
 /* ABI 2: the expression, the sample ring and the device's width / orientation took reserved space */
-_Static_assert(sizeof(easempe_table) == 368, "easempe_table: ABI 2 size");
-_Static_assert(offsetof(easempe_table, expression) % 8 == 0, "easempe_table.expression: aligned");
+/* The table holds pointers: its size depends on the data model (64-bit 368; 32-bit 360 with
+ * doubles aligned to 8 as on armv7, 352 with doubles aligned to 4 as on i686) */
+_Static_assert(sizeof(easempe_table) == (sizeof(void *) == 8 ? 368 : _Alignof(double) == 8 ? 360 : 352),
+               "easempe_table: ABI 2 size");
+_Static_assert(offsetof(easempe_table, expression) % sizeof(void *) == 0, "easempe_table.expression: aligned");
 _Static_assert(sizeof(easempe_touch_state) == 144, "easempe_touch_state: ABI 2 size");
 _Static_assert(sizeof(easempe_device_info) == 472, "easempe_device_info: ABI 2 size");
 
