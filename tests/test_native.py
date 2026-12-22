@@ -964,6 +964,131 @@ class AppTest(unittest.TestCase):
         self.compare(["--size", "1280x800", "--touch-debug", "--map", "pressure:z:0-80:smooth=20"])
 
 
+NO_SERVER = {"JACK_DEFAULT_SERVER": "ease-mpe-test-no-such-server",  # jack2
+             "PIPEWIRE_REMOTE": "ease-mpe-test-no-such-server"}      # PipeWire's JACK ignores the other
+
+
+@unittest.skipUnless(available(), "libeasempe not available")
+class JackFailureTest(unittest.TestCase):
+    """A JACK output that can't open (no server: a server name nobody runs) is reported, not
+    silent: the engine's jack_info and the dump say why, the status line warns; nothing crashes."""
+
+    def test_engine(self):
+        import os
+        saved = {k: os.environ.get(k) for k in NO_SERVER}
+        os.environ.update(NO_SERVER)
+        try:
+            engine = native.NativeEngine(jack=True, jack_retry_ms=50)
+            try:
+                engine.start()
+                inst = Instrument(None, Settings())
+                inst.attach_native(engine, send_config=False)
+                info = engine.jack_info()
+                self.assertFalse(info["active"])
+                self.assertLess(info["error"], 0)
+                self.assertTrue(info["error_text"])
+                self.assertTrue(info["text"].startswith("JACK: no output: "), info["text"])
+                self.assertEqual(inst.dump_state()["jack"], info)
+                import time
+                time.sleep(0.2)  # the library's retries, in vain
+                inst.set_native_enabled(True)
+                engine.touch("down", 1, 0.3, 0.3)
+                engine.sync()
+                self.assertTrue(engine.stats()["running"])
+                self.assertFalse(engine.jack_info()["active"])
+                inst.detach_native()
+            finally:
+                engine.close()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIsNone(native.NativeEngine().jack_info())  # no JACK asked: nothing to report
+
+    def test_texts(self):
+        import errno
+        self.assertEqual(native.jack_error_text(0), "")
+        self.assertEqual(native.jack_error_text(-errno.ENODEV, 0x11),
+                         "server not running (status: failure, server failed)")
+        self.assertIn("every client name taken", native.jack_error_text(-errno.EBUSY, 0x05))
+        self.assertEqual(native.jack_error_text(-errno.ESHUTDOWN), "the server shut down")
+
+    def test_app(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = os.path.join(tmp, "state.json")
+            result = subprocess.run([sys.executable, "-m", "ease_mpe", "--no-gui", "--jack", "--touch-delay", "0.2",
+                                     "--quit-when-done", "--dump", dump, "--midi-out-file", os.path.join(tmp, "m.txt"),
+                                     "--touch", "down id=1 cell=2,1"],
+                                    cwd=root, env=dict(os.environ, **NO_SERVER), capture_output=True, text=True,
+                                    timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(dump) as f:
+                jack = json.load(f)["jack"]
+        self.assertFalse(jack["active"])
+        self.assertLess(jack["error"], 0)
+        warning = [line for line in result.stdout.splitlines() if "JACK: no output: " in line]
+        self.assertTrue(warning, result.stdout)
+        self.assertIn(jack["error_text"], warning[0])
+
+    def test_watch(self):
+        """The status line follows the JACK state; a client that comes gets --jack-connect again."""
+        from types import SimpleNamespace
+
+        from ease_mpe import main
+
+        class Engine:
+            closed = False
+            info = {"active": False, "client": "", "error": -19, "error_text": "server not running",
+                    "text": "JACK: no output: server not running"}
+            connected: list = []
+
+            def stats(self):
+                return {"sched": "SCHED_OTHER", "sched_priority": 0, "realtime": 0, "rt_error": 0, "rt_error_text": "",
+                        "jack_sched": "SCHED_FIFO", "jack_sched_priority": 80, "jack_realtime": True}
+
+            def jack_info(self):
+                return dict(self.info)
+
+            def connect(self, port):
+                self.connected.append(port)
+
+        class Loop:
+            pending: list = []
+
+            def call_later(self, seconds, fn):
+                self.pending.append(fn)
+
+            def tick(self):
+                fn = self.pending.pop(0)
+                fn()
+
+        engine, loop, posted = Engine(), Loop(), []
+        args = SimpleNamespace(native_device="auto", jack_connect=["synth:in"])
+        main.watch_jack(engine, args, loop, posted.append)
+        self.assertEqual(len(posted), 1)
+        self.assertTrue(posted[0].startswith("JACK: no output: server not running"), posted[0])
+        loop.tick()
+        self.assertEqual(len(posted), 1)  # no change: no new line
+        engine.info = {"active": True, "client": "ease-mpe-2", "error": 0, "error_text": "",
+                       "text": "JACK ease-mpe-2:mpe_out"}
+        loop.tick()
+        self.assertEqual(len(posted), 2)
+        self.assertIn("JACK ease-mpe-2:mpe_out", posted[1])
+        self.assertNotIn("no output", posted[1])
+        self.assertEqual(engine.connected, ["synth:in"])
+        engine.closed = True
+        loop.tick()
+        self.assertEqual(loop.pending, [])  # stops with the engine
+
+
 class LoaderTest(unittest.TestCase):
     @unittest.skipUnless(available(), "libeasempe not available")
     def test_struct_layouts(self):

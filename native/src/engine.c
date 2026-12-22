@@ -33,6 +33,7 @@
 #define RETRY_US 1000000u
 #define DEFAULT_RT_PRIORITY 60
 #define MAX_IGNORED 64
+#define JACK_RETRY_MS 5000
 
 enum {
     CMD_TOUCH, CMD_EVENT, CMD_DEVINFO, CMD_TABLE, CMD_TRANSFORM, CMD_ENABLE, CMD_CONFIG, CMD_RELEASE,
@@ -93,8 +94,18 @@ struct easempe {
     spsc_ring samples;          /* the debug view's touch samples (easempe_read_samples) */
     _Atomic int sampling;
     _Atomic uint64_t samples_dropped;
-    jack_out *jack;
+    jack_out *jack;             /* written under jack_lock and proc_lock (emit reads it under
+                                   proc_lock, the stats and connect under jack_lock) */
     jack_out_stats jstats;
+    _Atomic int32_t jack_error; /* the last open's error (0: none), easempe_stats.jack_error */
+    _Atomic uint32_t jack_status;
+
+    /* The JACK watcher (config.jack): reopens the client while it is missing */
+    pthread_mutex_t jack_lock;
+    pthread_mutex_t wlock;
+    pthread_cond_t wcond;
+    pthread_t watcher;
+    int watching, wstop;        /* under wlock */
 
     /* Stats */
     _Atomic uint64_t events_read, midi_sent;
@@ -627,6 +638,82 @@ static void *engine_thread(void *arg)
     return NULL;
 }
 
+/* ---- The JACK watcher -------------------------------------------------------------------- */
+
+#ifdef EASEMPE_HAVE_JACK
+/* Replaces the client (both locks: emit uses it under proc_lock, the stats and connect under
+ * jack_lock) and closes the old one */
+static void jack_replace(easempe *e, jack_out *j)
+{
+    pthread_mutex_lock(&e->jack_lock);
+    jack_out *old = e->jack;
+    pthread_mutex_lock(&e->proc_lock);
+    e->jack = j;
+    pthread_mutex_unlock(&e->proc_lock);
+    jack_out_close(old);
+    pthread_mutex_unlock(&e->jack_lock);
+}
+
+/* Opens the client if there is none (the server or a free name was missing); one the server
+ * shut down is closed first (jack2 can't open a client while a dead one is still open). */
+static void jack_watch_tick(easempe *e)
+{
+    jack_out *cur = e->jack;  /* only this thread writes it while the watcher runs */
+    if (cur != NULL) {
+        if (jack_out_active(cur))
+            return;
+        jack_replace(e, NULL);
+        atomic_store(&e->jack_error, -ESHUTDOWN);
+        atomic_store(&e->jack_status, 0);
+    }
+    jack_out *j = NULL;
+    uint32_t status;
+    int err = jack_out_open(&j, e->suffix, &e->jstats, &status);
+    atomic_store(&e->jack_error, err);
+    atomic_store(&e->jack_status, status);
+    if (err == 0)
+        jack_replace(e, j);
+}
+
+static void *jack_watch(void *arg)
+{
+    easempe *e = arg;
+    int interval = e->cfg.jack_retry_ms > 0 ? e->cfg.jack_retry_ms : JACK_RETRY_MS;
+    pthread_mutex_lock(&e->wlock);
+    while (!e->wstop) {
+        struct timespec at;
+        clock_gettime(CLOCK_MONOTONIC, &at);
+        at.tv_sec += interval / 1000;
+        at.tv_nsec += (long)(interval % 1000) * 1000000L;
+        if (at.tv_nsec >= 1000000000L) {
+            at.tv_sec++;
+            at.tv_nsec -= 1000000000L;
+        }
+        while (!e->wstop && pthread_cond_timedwait(&e->wcond, &e->wlock, &at) != ETIMEDOUT)
+            ;
+        if (e->wstop)
+            break;
+        pthread_mutex_unlock(&e->wlock);
+        jack_watch_tick(e);
+        pthread_mutex_lock(&e->wlock);
+    }
+    pthread_mutex_unlock(&e->wlock);
+    return NULL;
+}
+#endif
+
+static void stop_watcher(easempe *e)
+{
+    pthread_mutex_lock(&e->wlock);
+    int watching = e->watching;
+    e->wstop = 1;
+    e->watching = 0;
+    pthread_cond_broadcast(&e->wcond);
+    pthread_mutex_unlock(&e->wlock);
+    if (watching)
+        pthread_join(e->watcher, NULL);
+}
+
 /* ---- Lifecycle ---------------------------------------------------------------------------- */
 
 static void init_mutex(pthread_mutex_t *m)
@@ -667,6 +754,13 @@ easempe *easempe_create(const easempe_config *config)
     init_mutex(&e->qlock);
     init_mutex(&e->proc_lock);
     pthread_cond_init(&e->qcond, NULL);
+    pthread_mutex_init(&e->jack_lock, NULL);
+    pthread_mutex_init(&e->wlock, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&e->wcond, &ca);
+    pthread_condattr_destroy(&ca);
     e->fd = -1;
     model_init(&e->m, emit, e);
     easempe_transform_init(&e->tf);
@@ -680,9 +774,23 @@ int easempe_start(easempe *e)
     if (atomic_load(&e->running))
         return 0;
     drain_here(e);  /* what was posted before runs first, in order */
+    atomic_store(&e->jack_error, 0);
+    atomic_store(&e->jack_status, 0);
 #ifdef EASEMPE_HAVE_JACK
-    if (e->cfg.jack && e->jack == NULL)
-        jack_out_open(&e->jack, e->suffix, &e->jstats);  /* no server: the engine runs without JACK */
+    if (e->cfg.jack && e->jack == NULL) {
+        /* No server or no free name: the engine runs without JACK, the watcher tries again */
+        jack_out *j = NULL;
+        uint32_t status;
+        int jerr = jack_out_open(&j, e->suffix, &e->jstats, &status);
+        atomic_store(&e->jack_error, jerr);
+        atomic_store(&e->jack_status, status);
+        pthread_mutex_lock(&e->jack_lock);
+        e->jack = j;
+        pthread_mutex_unlock(&e->jack_lock);
+    }
+#else
+    if (e->cfg.jack)
+        atomic_store(&e->jack_error, -ENOTSUP);
 #endif
     atomic_store(&e->stopping, 0);
     e->retry_at = 0;
@@ -710,6 +818,16 @@ int easempe_start(easempe *e)
         return -err;
     }
     pthread_setname_np(e->thread, "easempe");
+#ifdef EASEMPE_HAVE_JACK
+    if (e->cfg.jack && e->cfg.jack_retry_ms >= 0) {
+        pthread_mutex_lock(&e->wlock);
+        e->wstop = 0;
+        e->watching = pthread_create(&e->watcher, NULL, jack_watch, e) == 0;
+        pthread_mutex_unlock(&e->wlock);
+        if (e->watching)
+            pthread_setname_np(e->watcher, "easempe-jack");
+    }
+#endif
     return 0;
 }
 
@@ -717,6 +835,7 @@ void easempe_stop(easempe *e)
 {
     if (!atomic_load(&e->running))
         return;
+    stop_watcher(e);  /* the JACK client stays as it is from here */
     /* The held notes end while the outputs still run */
     easempe_release_all(e);
     easempe_sync(e);
@@ -739,8 +858,10 @@ void easempe_stop(easempe *e)
         close_device(e);
     pthread_mutex_unlock(&e->proc_lock);
 #ifdef EASEMPE_HAVE_JACK
+    pthread_mutex_lock(&e->jack_lock);
     jack_out_close(e->jack);
     e->jack = NULL;
+    pthread_mutex_unlock(&e->jack_lock);
 #endif
 }
 
@@ -760,6 +881,9 @@ void easempe_destroy(easempe *e)
     pthread_cond_destroy(&e->qcond);
     pthread_mutex_destroy(&e->qlock);
     pthread_mutex_destroy(&e->proc_lock);
+    pthread_mutex_destroy(&e->jack_lock);
+    pthread_mutex_destroy(&e->wlock);
+    pthread_cond_destroy(&e->wcond);
     free(e->queue);
     free(e);
 }
@@ -913,7 +1037,10 @@ int easempe_get_stats(easempe *e, easempe_stats *s)
     s->jack_dropped = atomic_load(&e->jstats.dropped);
     s->jack_late = atomic_load(&e->jstats.late);
     s->jack_clock = atomic_load(&e->jstats.clock);
+    s->jack_error = atomic_load(&e->jack_error);
+    s->jack_status = atomic_load(&e->jack_status);
 #ifdef EASEMPE_HAVE_JACK
+    pthread_mutex_lock(&e->jack_lock);
     s->jack_active = jack_out_active(e->jack);
     if (e->jack != NULL)
         snprintf(s->jack_client, sizeof s->jack_client, "%s", jack_out_name(e->jack));
@@ -923,7 +1050,10 @@ int easempe_get_stats(easempe *e, easempe_stats *s)
         s->jack_server_realtime = server_rt;
         s->jack_sched_policy = policy < 0 ? -1 : policy == SCHED_FIFO ? 1 : policy == SCHED_RR ? 2 : 0;
         s->jack_sched_priority = priority;
+    } else if (e->jack != NULL && s->jack_error == 0) {
+        s->jack_error = -ESHUTDOWN;  /* the server went away; the watcher's next try says more */
     }
+    pthread_mutex_unlock(&e->jack_lock);
 #endif
     return 0;
 }
@@ -943,11 +1073,20 @@ int easempe_get_device_info(easempe *e, easempe_device_info *info)
 int easempe_connect(easempe *e, const char *destination)
 {
 #ifdef EASEMPE_HAVE_JACK
+    int err = -ENOTCONN;
+    pthread_mutex_lock(&e->jack_lock);
     if (jack_out_active(e->jack))
-        return jack_out_connect(e->jack, destination);
+        err = jack_out_connect(e->jack, destination);
+    pthread_mutex_unlock(&e->jack_lock);
+    return err;
 #else
     (void)e;
     (void)destination;
-#endif
     return -ENOTCONN;
+#endif
+}
+
+size_t easempe_jack_error_text(int32_t error, uint32_t status, char *buf, size_t size)
+{
+    return jack_error_text(error, status, buf, size);
 }

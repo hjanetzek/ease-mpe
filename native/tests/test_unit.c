@@ -1372,6 +1372,126 @@ static void test_list(void)
     CHECK(evdev_list("/nonexistent-easempe", entries, 4, 0) < 0);
 }
 
+/* ---- The JACK client names (a stub server) ------------------------------------------------- */
+
+typedef struct stub_server {
+    int jack2;                  /* refusals as jack2's library reports them: Failure | ServerError */
+    int running;
+    int broken;                 /* reachable, but it refuses every client */
+    const char *taken[12];
+    int ntaken;
+    int opens, probes, closes;
+    char last[80];
+} stub_server;
+
+static int stub_taken(const stub_server *s, const char *name)
+{
+    for (int i = 0; i < s->ntaken; i++)
+        if (strcmp(s->taken[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+static void *stub_open(void *ctx, const char *name, int exact, uint32_t *status)
+{
+    stub_server *s = ctx;
+    *status = 0;
+    if (exact)
+        s->opens++;
+    else
+        s->probes++;
+    if (!s->running) {
+        *status = JACK_ST_FAILURE | JACK_ST_SERVER_FAILED;
+        return NULL;
+    }
+    if (s->broken || (exact && stub_taken(s, name))) {
+        *status = s->jack2 || s->broken ? JACK_ST_FAILURE | JACK_ST_SERVER_ERROR : JACK_ST_FAILURE | JACK_ST_NAME_NOT_UNIQUE;
+        return NULL;
+    }
+    snprintf(s->last, sizeof s->last, "%s", name);
+    return s;
+}
+
+static void stub_close(void *ctx, void *client)
+{
+    stub_server *s = ctx;
+    CHECK(client == s);
+    s->closes++;
+}
+
+static int stub_search(stub_server *s, char *name, uint32_t *status)
+{
+    jack_open_ops ops = {stub_open, stub_close, s};
+    void *client = NULL;
+    int err = jack_open_unique(&ops, "ease-mpe-t", &client, name, status);
+    CHECK(err == 0 ? client == s : client == NULL);
+    return err;
+}
+
+static void test_jack_names(void)
+{
+    char name[80], text[160];
+    uint32_t status;
+    /* PipeWire / jack1: a taken name says JackNameNotUnique, no probe */
+    stub_server pw = {.running = 1, .taken = {"ease-mpe-t", "ease-mpe-t-2"}, .ntaken = 2};
+    CHECK_EQ(stub_search(&pw, name, &status), 0);
+    CHECK(strcmp(name, "ease-mpe-t-3") == 0 && strcmp(pw.last, "ease-mpe-t-3") == 0);
+    CHECK_EQ(status, 0);
+    CHECK_EQ(pw.opens, 3);
+    CHECK_EQ(pw.probes, 0);
+    /* jack2: Failure | ServerError for the taken name; one probe tells it from a broken server */
+    stub_server j2 = {.jack2 = 1, .running = 1, .taken = {"ease-mpe-t", "ease-mpe-t-2"}, .ntaken = 2};
+    CHECK_EQ(stub_search(&j2, name, &status), 0);
+    CHECK(strcmp(name, "ease-mpe-t-3") == 0);
+    CHECK_EQ(j2.opens, 3);
+    CHECK_EQ(j2.probes, 1);
+    CHECK_EQ(j2.closes, 1);  /* the probe */
+    /* a free name at once: no probe */
+    stub_server free_ = {.jack2 = 1, .running = 1};
+    CHECK_EQ(stub_search(&free_, name, &status), 0);
+    CHECK(strcmp(name, "ease-mpe-t") == 0);
+    CHECK_EQ(free_.probes, 0);
+    /* no server */
+    stub_server none = {.jack2 = 1};
+    CHECK_EQ(stub_search(&none, name, &status), -ENODEV);
+    CHECK_EQ(none.opens, 1);
+    CHECK_EQ(status, JACK_ST_FAILURE | JACK_ST_SERVER_FAILED);
+    jack_error_text(-ENODEV, status, text, sizeof text);
+    CHECK(strcmp(text, "server not running (status: failure, server failed)") == 0);
+    /* a server that refuses everyone: not a name problem */
+    stub_server broken = {.jack2 = 1, .running = 1, .broken = 1};
+    CHECK_EQ(stub_search(&broken, name, &status), -EIO);
+    CHECK_EQ(broken.opens, 1);
+    CHECK_EQ(broken.probes, 1);
+    CHECK_EQ(broken.closes, 0);
+    jack_error_text(-EIO, status, text, sizeof text);
+    CHECK(strcmp(text, "the server refused the client (status: failure, server error)") == 0);
+    /* every name taken, both kinds of server */
+    for (int kind = 0; kind < 2; kind++) {
+        stub_server all = {.jack2 = kind, .running = 1,
+                           .taken = {"ease-mpe-t", "ease-mpe-t-2", "ease-mpe-t-3", "ease-mpe-t-4", "ease-mpe-t-5",
+                                     "ease-mpe-t-6", "ease-mpe-t-7", "ease-mpe-t-8", "ease-mpe-t-9"},
+                           .ntaken = 9};
+        CHECK_EQ(stub_search(&all, name, &status), -EBUSY);
+        CHECK_EQ(all.opens, JACK_NAME_TRIES);
+        CHECK_EQ(all.probes, kind);
+        CHECK(status & JACK_ST_NAME_NOT_UNIQUE);
+    }
+    /* the texts */
+    CHECK_EQ(jack_error_text(0, 0x21, text, sizeof text), 0);
+    CHECK(text[0] == 0);
+    jack_error_text(-EBUSY, JACK_ST_FAILURE | JACK_ST_NAME_NOT_UNIQUE, text, sizeof text);
+    CHECK(strcmp(text, "every client name taken (the base and -2 ... -9) (status: failure, name not unique)") == 0);
+    jack_error_text(-ESHUTDOWN, 0, text, sizeof text);
+    CHECK(strcmp(text, "the server shut down") == 0);
+    /* truncation: as snprintf */
+    char small[8];
+    size_t need = jack_error_text(-ENODEV, JACK_ST_FAILURE | JACK_ST_SERVER_FAILED, small, sizeof small);
+    CHECK_EQ(need, strlen("server not running (status: failure, server failed)"));
+    CHECK(strcmp(small, "server ") == 0);
+    CHECK(easempe_jack_error_text(-ENOTSUP, 0, text, sizeof text) > 0 && strstr(text, "without JACK") != NULL);
+}
+
 int main(void)
 {
     test_ring();
@@ -1386,6 +1506,7 @@ int main(void)
     test_model_channel();
     test_transform();
     test_jack_place();
+    test_jack_names();
     test_caps();
     test_list();
     test_pads();

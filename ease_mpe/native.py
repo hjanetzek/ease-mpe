@@ -139,7 +139,7 @@ SinkFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER
 class Config(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("jack", ctypes.c_int32), ("jack_suffix", ctypes.c_char_p),
                 ("device", ctypes.c_char_p), ("sink", SinkFn), ("sink_user", ctypes.c_void_p),
-                ("rt_priority", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+                ("rt_priority", ctypes.c_int32), ("jack_retry_ms", ctypes.c_int32)]
 
 
 class TouchState(ctypes.Structure):
@@ -163,7 +163,8 @@ class Stats(ctypes.Structure):
                 ("jack_clock", ctypes.c_uint64), ("sched_policy", ctypes.c_int32), ("sched_priority", ctypes.c_int32),
                 ("rt_error", ctypes.c_int32), ("jack_server_realtime", ctypes.c_int32),
                 ("jack_sched_policy", ctypes.c_int32), ("jack_sched_priority", ctypes.c_int32),
-                ("reserved", ctypes.c_int32 * 6), ("jack_client", ctypes.c_char * 64)]
+                ("jack_error", ctypes.c_int32), ("jack_status", ctypes.c_uint32),
+                ("reserved", ctypes.c_int32 * 4), ("jack_client", ctypes.c_char * 64)]
 
 
 class TouchInput(ctypes.Structure):
@@ -292,6 +293,7 @@ def _bind(lib) -> None:
         "easempe_get_stats": (c.c_int, [eng, c.POINTER(Stats)]),
         "easempe_get_device_info": (c.c_int, [eng, c.POINTER(DeviceInfo)]),
         "easempe_connect": (c.c_int, [eng, c.c_char_p]),
+        "easempe_jack_error_text": (c.c_size_t, [c.c_int32, c.c_uint32, c.c_char_p, c.c_size_t]),
         "easempe_map_point": (c.c_int, [c.POINTER(Transform), c.POINTER(DeviceInfo), c.c_double, c.c_double,
                                         c.POINTER(c.c_double), c.POINTER(c.c_double)]),
         "easempe_find_device": (c.c_int, [c.c_char_p, c.c_size_t]),
@@ -347,6 +349,17 @@ def load_error() -> str | None:
 def library_path() -> str | None:
     lib = load()
     return lib.path if lib is not None else None
+
+
+def jack_error_text(error: int, status: int = 0) -> str:
+    """The library's text of a JACK open error (easempe_stats.jack_error) with the jack_status_t
+    bits decoded; "" for 0."""
+    lib = load()
+    if lib is None:
+        raise NativeError(f"libeasempe not available: {load_error()}")
+    buf = ctypes.create_string_buffer(256)
+    lib.easempe_jack_error_text(error, status, buf, len(buf))
+    return buf.value.decode()
 
 
 def _check(result: int, what: str) -> int:
@@ -567,10 +580,12 @@ class NativeEngine:
     thread (or the caller of ``sync`` before ``start``), e.g. the standalone's ALSA send or a
     host's raw MIDI function. ``device``: None (touches only through ``touch``/``feed_events``),
     "auto" or an evdev path. ``jack_suffix``: the client is "ease-mpe-<suffix>" (default
-    "ease-mpe"); the port is "mpe_out"."""
+    "ease-mpe"); the port is "mpe_out". Without a JACK client (no server, every name taken, the
+    server shut down) the engine plays on, ``jack_info()`` says why, and the library tries again
+    every ``jack_retry_ms`` (0: 5 s, negative: never)."""
 
     def __init__(self, jack: bool = False, jack_suffix: str | None = None, device: str | None = None,
-                 sink=None, rt_priority: int = 60):
+                 sink=None, rt_priority: int = 60, jack_retry_ms: int = 0):
         lib = load()
         if lib is None:
             raise NativeError(f"libeasempe not available: {load_error()}")
@@ -584,10 +599,12 @@ class NativeEngine:
         config.device = device.encode() if device else None
         config.sink = self._sink
         config.rt_priority = rt_priority
+        config.jack_retry_ms = jack_retry_ms
         self._handle = lib.easempe_create(ctypes.byref(config))
         if not self._handle:
             raise NativeError("easempe_create failed")
         self.device = device
+        self.jack = bool(jack)
         self.device_input = True
         self._state = State()
         self._table_keep = None
@@ -608,6 +625,10 @@ class NativeEngine:
 
     def stop(self) -> None:
         self._lib.easempe_stop(self.handle)
+
+    @property
+    def closed(self) -> bool:
+        return not self._handle
 
     def close(self) -> None:
         """Release the held notes, stop, free (idempotent)."""
@@ -723,7 +744,22 @@ class NativeEngine:
         result["rt_error_text"] = os.strerror(s.rt_error) if s.rt_error else ""
         result["jack_sched"] = {1: "SCHED_FIFO", 2: "SCHED_RR", 0: "SCHED_OTHER"}.get(s.jack_sched_policy, "unknown")
         result["jack_realtime"] = s.jack_sched_policy in (1, 2)
+        result["jack_error_text"] = jack_error_text(s.jack_error, s.jack_status)
         return result
+
+    def jack_info(self) -> dict | None:
+        """The JACK output's state (None without ``jack``): ``active``, ``client`` (the port is
+        "<client>:mpe_out"), ``error`` (a negative errno, 0 none) and ``error_text`` (the library's,
+        the status bits decoded), ``text`` for a status line: "JACK ease-mpe:mpe_out" or the
+        warning "JACK: no output: server not running (status: failure, server failed)"."""
+        if not self.jack:
+            return None
+        s = self.stats()
+        active = bool(s["jack_active"])
+        reason = s["jack_error_text"] or "no client"
+        return {"active": active, "client": s["jack_client"] if active else "", "error": s["jack_error"],
+                "error_text": s["jack_error_text"],
+                "text": f"JACK {s['jack_client']}:mpe_out" if active else f"JACK: no output: {reason}"}
 
     def device_info(self) -> dict | None:
         d = DeviceInfo()

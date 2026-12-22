@@ -514,22 +514,11 @@ def main(argv=None) -> int:
     if engine is not None:
         engine.start()
         instrument.attach_native(engine, send_config=False)
-        stats = engine.stats()
-        sched = f"{stats['sched']} {stats['sched_priority']}" if stats["realtime"] else \
-            f"{stats['sched']} (SCHED_FIFO refused: {stats['rt_error_text']})" if stats["rt_error"] else stats["sched"]
-        status = f"native: libeasempe {native.library_path()}, thread {sched}, device {args.native_device or 'none'}"
+        post = bridge.post_status if bridge is not None else log
         if args.jack:
-            status += f", JACK {stats['jack_client'] + ':mpe_out' if stats['jack_active'] else 'not available'}"
-            if stats["jack_active"]:
-                status += f" ({stats['jack_sched']} {stats['jack_sched_priority']})" if stats["jack_realtime"] else \
-                    (" (WARNING: JACK callback not realtime: xruns likely; start it from the session, e.g. "
-                     "ease-mpe-session, or raise RLIMIT_RTPRIO)")
-            for target in args.jack_connect:
-                try:
-                    engine.connect(target)
-                except native.NativeError as ex:
-                    status += f" ({ex})"
-        (bridge.post_status if bridge is not None else log)(status)
+            watch_jack(engine, args, loop, post)
+        else:
+            post(native_status(engine, args))
         if args.no_gui:
             instrument.set_native_enabled(True)
     if args.no_gui:
@@ -555,6 +544,55 @@ def main(argv=None) -> int:
     if args.no_gui:
         return run_headless(loop, args, session, cleanup)
     return run_gui(app, loop, bridge, controller, session, args, cleanup)
+
+
+def native_status(engine, args, connected: str = "") -> str:
+    """The status line of the native engine: the library, the threads, the device, the JACK
+    output; without a JACK client its warning comes first ("JACK: no output: <reason>")."""
+    from . import native
+    stats = engine.stats()
+    sched = f"{stats['sched']} {stats['sched_priority']}" if stats["realtime"] else \
+        f"{stats['sched']} (SCHED_FIFO refused: {stats['rt_error_text']})" if stats["rt_error"] else stats["sched"]
+    status = f"native: libeasempe {native.library_path()}, thread {sched}, device {args.native_device or 'none'}"
+    jack = engine.jack_info()
+    if jack is None:
+        return status
+    if not jack["active"]:
+        return f"{jack['text']} (retrying)   |   {status}"
+    status += f", {jack['text']}"
+    status += f" ({stats['jack_sched']} {stats['jack_sched_priority']})" if stats["jack_realtime"] else \
+        (" (WARNING: JACK callback not realtime: xruns likely; start it from the session, e.g. "
+         "ease-mpe-session, or raise RLIMIT_RTPRIO)")
+    return status + connected
+
+
+JACK_WATCH_S = 1.0
+
+
+def watch_jack(engine, args, loop, post) -> None:
+    """Every second: the JACK output's state to the status line when it changes; a new client
+    (the library reopens it every 5 s while it is missing: jackd started later or restarted)
+    gets the --jack-connect connections again."""
+    from . import native
+    last = {"key": None}
+
+    def check() -> None:
+        if engine.closed:
+            return
+        jack = engine.jack_info()
+        key = (jack["active"], jack["client"], jack["error_text"])
+        if key != last["key"]:
+            connected = ""
+            if jack["active"]:
+                for target in args.jack_connect:
+                    try:
+                        engine.connect(target)
+                    except native.NativeError as ex:
+                        connected += f" ({ex})"
+            last["key"] = key
+            post(native_status(engine, args, connected))
+        loop.call_later(JACK_WATCH_S, check)
+    check()
 
 
 def run_headless(loop, args, session, cleanup) -> int:

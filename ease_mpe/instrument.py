@@ -942,7 +942,22 @@ class Instrument:
     def dump_state(self) -> dict:
         """The state for --dump and the control socket: the settings, the zone, the cells (rows
         top first, "NAME:role" with "*" for held and "+" for sounding, "" for a hidden cell), the
-        touches and the last MIDI messages."""
+        touches and the last MIDI messages; with the native engine's JACK output its state
+        ("jack": native.NativeEngine.jack_info: active, client, the error if it has no client)."""
+        with self.lock:
+            state = self._dump_state()
+            jack = self.jack_info()
+            if jack is not None:
+                state["jack"] = jack
+            return state
+
+    def jack_info(self) -> dict | None:
+        """The native engine's JACK output (native.NativeEngine.jack_info), None without one
+        (the Python path, or the native engine without JACK)."""
+        engine = self.native
+        return engine.jack_info() if engine is not None else None
+
+    def _dump_state(self) -> dict:
         with self.lock:
             if self.native is not None:
                 self.native.sync()

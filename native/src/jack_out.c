@@ -41,6 +41,92 @@ int jack_place(uint32_t frame, uint32_t cycle_start, uint32_t nframes, uint32_t 
     return 1;
 }
 
+int jack_open_unique(const jack_open_ops *ops, const char *base, void **client, char *name, uint32_t *status)
+{
+    int probed = 0;
+    *client = NULL;
+    *status = 0;
+    for (int n = 1; n <= JACK_NAME_TRIES; n++) {
+        if (n == 1)
+            snprintf(name, 80, "%s", base);
+        else
+            snprintf(name, 80, "%s-%d", base, n);
+        uint32_t st = 0;
+        void *c = ops->open(ops->ctx, name, 1, &st);
+        if (c != NULL) {
+            *client = c;
+            *status = 0;
+            return 0;
+        }
+        *status = st;
+        if (st & JACK_ST_SERVER_FAILED)
+            return -ENODEV;
+        if (st & JACK_ST_NAME_NOT_UNIQUE)
+            continue;
+        if (!probed) {
+            /* jack2: a taken name and a broken server look the same; the server renames a
+             * probe without the exact name ("<name>-01") if it works */
+            uint32_t pst = 0;
+            void *probe = ops->open(ops->ctx, name, 0, &pst);
+            if (probe == NULL) {
+                *status = st | pst;
+                return pst & JACK_ST_SERVER_FAILED ? -ENODEV : -EIO;
+            }
+            ops->close(ops->ctx, probe);
+            probed = 1;
+        }
+    }
+    *status |= JACK_ST_NAME_NOT_UNIQUE;
+    return -EBUSY;
+}
+
+size_t jack_error_text(int32_t error, uint32_t status, char *buf, size_t size)
+{
+    static const char *const bits[] = {
+        "failure", "invalid option", "name not unique", "server started", "server failed", "server error",
+        "no such client", "load failure", "init failure", "shm failure", "version error", "backend error",
+        "client zombie",
+    };
+    const char *what;
+    char other[64];
+    switch (error) {
+    case 0:
+        what = "";
+        break;
+    case -ENODEV:
+        what = "server not running";
+        break;
+    case -EBUSY:
+        what = "every client name taken (the base and -2 ... -9)";
+        break;
+    case -EIO:
+        what = status ? "the server refused the client" : "the port or the activation failed";
+        break;
+    case -ESHUTDOWN:
+        what = "the server shut down";
+        break;
+    case -ENOTSUP:
+        what = "libeasempe built without JACK";
+        break;
+    default:
+        snprintf(other, sizeof other, "%s", strerror(-error));
+        what = other;
+        break;
+    }
+    size_t n = (size_t)snprintf(buf, size, "%s", what);
+    if (error != 0 && status != 0) {
+        const char *sep = " (status: ";
+        for (size_t i = 0; i < sizeof bits / sizeof bits[0]; i++) {
+            if (!(status & (1u << i)))
+                continue;
+            n += (size_t)snprintf(buf + (n < size ? n : size), n < size ? size - n : 0, "%s%s", sep, bits[i]);
+            sep = ", ";
+        }
+        n += (size_t)snprintf(buf + (n < size ? n : size), n < size ? size - n : 0, ")");
+    }
+    return n;
+}
+
 #ifdef EASEMPE_HAVE_JACK
 
 #include <jack/jack.h>
@@ -52,6 +138,12 @@ int jack_place(uint32_t frame, uint32_t cycle_start, uint32_t nframes, uint32_t 
 
 #define RING_SIZE 4096
 #define PRETTY_NAME_KEY "http://jackaudio.org/metadata/pretty-name"
+
+_Static_assert(JACK_ST_FAILURE == (unsigned)JackFailure && JACK_ST_NAME_NOT_UNIQUE == (unsigned)JackNameNotUnique &&
+               JACK_ST_SERVER_FAILED == (unsigned)JackServerFailed &&
+               JACK_ST_SERVER_ERROR == (unsigned)JackServerError &&
+               JACK_ST_INIT_FAILURE == (unsigned)JackInitFailure &&
+               JACK_ST_CLIENT_ZOMBIE == (unsigned)JackClientZombie, "jack_status_t's bits");
 
 struct jack_out {
     jack_client_t *client;
@@ -99,9 +191,25 @@ static void on_shutdown(void *arg)
     atomic_store(&j->active, 0);
 }
 
-int jack_out_open(jack_out **out, const char *suffix, jack_out_stats *stats)
+static void *open_client(void *ctx, const char *name, int exact, uint32_t *status)
+{
+    (void)ctx;
+    jack_status_t st = 0;
+    jack_client_t *c = jack_client_open(name, JackNoStartServer | (exact ? JackUseExactName : 0), &st);
+    *status = (uint32_t)st;
+    return c;
+}
+
+static void close_client(void *ctx, void *client)
+{
+    (void)ctx;
+    jack_client_close(client);
+}
+
+int jack_out_open(jack_out **out, const char *suffix, jack_out_stats *stats, uint32_t *status)
 {
     char base[64], name[80];
+    *status = 0;
     if (suffix != NULL && suffix[0] != 0)
         snprintf(base, sizeof base, "%s-%s", EASEMPE_JACK_CLIENT, suffix);
     else
@@ -114,23 +222,10 @@ int jack_out_open(jack_out **out, const char *suffix, jack_out_stats *stats)
         return -ENOMEM;
     }
     j->stats = stats;
-    int err = -EBUSY;
-    for (int n = 1; n <= 16 && j->client == NULL; n++) {
-        if (n == 1)
-            snprintf(name, sizeof name, "%s", base);
-        else
-            snprintf(name, sizeof name, "%s-%d", base, n);
-        jack_status_t status = 0;
-        j->client = jack_client_open(name, JackNoStartServer | JackUseExactName, &status);
-        if (j->client == NULL && (status & JackServerFailed)) {
-            err = -ENODEV;
-            break;
-        }
-        if (j->client == NULL && !(status & JackNameNotUnique)) {
-            err = -EIO;
-            break;
-        }
-    }
+    const jack_open_ops ops = {open_client, close_client, NULL};
+    void *client;
+    int err = jack_open_unique(&ops, base, &client, name, status);
+    j->client = client;
     if (j->client == NULL)
         goto fail;
     err = -EIO;

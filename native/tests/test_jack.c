@@ -1,7 +1,10 @@
 /* The JACK test: runs only if a JACK server is reachable (exit 77, "skipped", otherwise; it
  * never starts one). An engine with its own client name plays a replay in real time into a
  * reader client; the events must all arrive, in order, at frames that follow their evdev
- * timestamps with a constant latency of one period.
+ * timestamps with a constant latency of one period. Before that, without a server (a
+ * JACK_DEFAULT_SERVER / PIPEWIRE_REMOTE nobody runs), the engine must say why it has no client; with one, two
+ * engines of one base name get "<base>" and "<base>-2", and with every name taken the engine
+ * says so and its watcher takes the first name that comes free.
  *
  * Copyright (c) 2026 Hannes Janetzek
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -11,6 +14,7 @@
 #include <jack/metadata.h>
 #include <jack/midiport.h>
 #include <linux/input.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,8 +80,88 @@ static void feed_frame(easempe *e, uint64_t t, int32_t x)
     easempe_feed_events(e, ev, 2);
 }
 
+static void wait_active(easempe *e, easempe_stats *st, int ms)
+{
+    for (int waited = 0; waited < ms; waited += 20) {
+        easempe_get_stats(e, st);
+        if (st->jack_active)
+            return;
+        usleep(20000);
+    }
+}
+
+/* Without a server: no client, the reason in the stats, the engine runs on */
+static void test_no_server(void)
+{
+    char server[64], text[160];
+    snprintf(server, sizeof server, "ease-mpe-test-none-%d", (int)getpid());
+    setenv("JACK_DEFAULT_SERVER", server, 1);  /* jack2 */
+    setenv("PIPEWIRE_REMOTE", server, 1);      /* PipeWire's JACK ignores JACK_DEFAULT_SERVER */
+    easempe_config c;
+    easempe_config_init(&c);
+    c.jack = 1;
+    c.jack_retry_ms = 100;
+    easempe *e = easempe_create(&c);
+    CHECK(easempe_start(e) == 0);
+    easempe_stats st;
+    easempe_get_stats(e, &st);
+    easempe_jack_error_text(st.jack_error, st.jack_status, text, sizeof text);
+    printf("without a server: active %d, error %d (%s)\n", st.jack_active, st.jack_error, text);
+    CHECK(!st.jack_active && st.jack_error != 0 && text[0] != 0);
+    usleep(300000);  /* the watcher tries again, in vain */
+    easempe_get_stats(e, &st);
+    CHECK(st.running && !st.jack_active && st.jack_error != 0);
+    easempe_touch(e, EASEMPE_DOWN, 1, 0.1, 0.1, -1, -1);
+    easempe_sync(e);
+    easempe_destroy(e);
+    unsetenv("JACK_DEFAULT_SERVER");
+    unsetenv("PIPEWIRE_REMOTE");
+}
+
+/* Every name taken: -EBUSY, then the watcher takes the first name that comes free */
+static void test_names_taken(void)
+{
+    char suffix[48], base[64], name[80], text[160];
+    jack_client_t *holders[9];
+    snprintf(suffix, sizeof suffix, "test-taken-%d", (int)getpid());
+    snprintf(base, sizeof base, "ease-mpe-%s", suffix);
+    for (int n = 1; n <= 9; n++) {
+        if (n == 1)
+            snprintf(name, sizeof name, "%s", base);
+        else
+            snprintf(name, sizeof name, "%s-%d", base, n);
+        jack_status_t status;
+        holders[n - 1] = jack_client_open(name, JackNoStartServer | JackUseExactName, &status);
+        CHECK(holders[n - 1] != NULL);
+    }
+    easempe_config c;
+    easempe_config_init(&c);
+    c.jack = 1;
+    c.jack_suffix = suffix;
+    c.jack_retry_ms = 100;
+    easempe *e = easempe_create(&c);
+    CHECK(easempe_start(e) == 0);
+    easempe_stats st;
+    easempe_get_stats(e, &st);
+    easempe_jack_error_text(st.jack_error, st.jack_status, text, sizeof text);
+    printf("every name taken: active %d, error %d (%s)\n", st.jack_active, st.jack_error, text);
+    CHECK(!st.jack_active && st.jack_error == -EBUSY);
+    if (holders[4] != NULL)
+        jack_client_close(holders[4]);
+    holders[4] = NULL;
+    wait_active(e, &st, 3000);
+    snprintf(name, sizeof name, "%s-5", base);
+    printf("after %s came free: active %d, client %s, error %d\n", name, st.jack_active, st.jack_client, st.jack_error);
+    CHECK(st.jack_active && strcmp(st.jack_client, name) == 0 && st.jack_error == 0);
+    easempe_destroy(e);
+    for (int i = 0; i < 9; i++)
+        if (holders[i] != NULL)
+            jack_client_close(holders[i]);
+}
+
 int main(void)
 {
+    test_no_server();
     char name[64], suffix[48];
     snprintf(name, sizeof name, "ease-mpe-test-reader-%d", (int)getpid());
     snprintf(suffix, sizeof suffix, "test-%d", (int)getpid());
@@ -90,6 +174,7 @@ int main(void)
     in_port = jack_port_register(reader, "in", JACK_DEFAULT_MIDI_TYPE, JackPortIsInput, 0);
     jack_set_process_callback(reader, process, NULL);
     jack_activate(reader);
+    test_names_taken();
 
     /* The engine: a 12 x 6 chromatic grid, linear glide (in_tune 0), two members */
     static easempe_cell cells[72];

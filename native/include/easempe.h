@@ -359,7 +359,9 @@ typedef struct easempe_config {
     void *sink_user;
     int32_t rt_priority;        /* SCHED_FIFO priority of the engine thread (default 60);
                                    0: don't ask for SCHED_FIFO */
-    int32_t reserved;
+    int32_t jack_retry_ms;      /* with jack: while the client is missing (no server, every name
+                                   taken, the server shut down) try again every this many ms;
+                                   0: the default, 5000; negative: never (took the reserved field) */
 } easempe_config;
 
 /* A touch as the UI draws it (ease_mpe.Instrument.touches_info()). */
@@ -420,7 +422,11 @@ typedef struct easempe_stats {
     int32_t jack_sched_policy;  /* JACK's process thread for our client: as sched_policy (-1 unknown);
                                    not SCHED_FIFO/RR: the callback misses cycles (xruns) */
     int32_t jack_sched_priority;
-    int32_t reserved[6];
+    int32_t jack_error;         /* with config.jack: why there is no client (0: none): -ENODEV no
+                                   server, -EBUSY every name taken, -EIO refused, -ESHUTDOWN the
+                                   server went away, -ENOTSUP no JACK built in; easempe_jack_error_text */
+    uint32_t jack_status;       /* the last refusal's jack_status_t bits (0: none) */
+    int32_t reserved[4];
     char jack_client[64];       /* the client's actual name */
 } easempe_stats;
 
@@ -492,8 +498,11 @@ void easempe_destroy(easempe *engine);
 
 /* Start the engine thread (SCHED_FIFO if allowed, else a normal thread; easempe_stats.realtime
  * says which), the device (opened on the thread, retried every second while it is missing) and
- * the JACK client if config.jack (no server: the engine runs without JACK, stats.jack_active 0).
- * Connects nothing. 0, or a negative errno if the thread can't start. */
+ * the JACK client if config.jack (no server or no free name: the engine runs without JACK,
+ * stats.jack_active 0 and stats.jack_error why; a watcher thread tries again every
+ * config.jack_retry_ms, also after the server shut down, and the new client replaces the old:
+ * connect it again, the connections went with the old). Connects nothing. 0, or a negative
+ * errno if the thread can't start. */
 int easempe_start(easempe *engine);
 /* Release the held notes (sent while the outputs still run), stop the thread, close the device
  * and JACK; the engine can be started again. */
@@ -560,6 +569,11 @@ size_t easempe_read_monitor(easempe *engine, easempe_midi_message *out, size_t m
 int easempe_get_stats(easempe *engine, easempe_stats *stats);
 /* 0 and the info while a device is open, -ENODEV otherwise. */
 int easempe_get_device_info(easempe *engine, easempe_device_info *info);
+
+/* The text of easempe_stats.jack_error with jack_status's bits decoded ("server not running
+ * (status: failure, server failed)"; "" for 0) into buf (NUL-terminated if size > 0). Returns
+ * the length it needs, as snprintf. */
+size_t easempe_jack_error_text(int32_t error, uint32_t status, char *buf, size_t size);
 
 /* Connect our JACK port to a destination port (the standalone use; zynthian's autoconnect does
  * its own). -ENOTCONN without a JACK client. */

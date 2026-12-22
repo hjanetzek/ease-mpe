@@ -200,9 +200,13 @@ evdev timestamp.
 
 - The client name always starts with `ease-mpe`: by default exactly `ease-mpe`; with
   `easempe_config.jack_suffix` it is `ease-mpe-<suffix>`.
-- If the name is taken, the library tries `<name>-2`, `<name>-3`, … up to `-16` itself (always
+- If the name is taken, the library tries `<name>-2`, `<name>-3`, … up to `-9` itself (always
   with `JackUseExactName`, so JACK never renames it on its own). `easempe_stats.jack_client`
-  gives the actual name.
+  gives the actual name. A taken name: `JackNameNotUnique` (PipeWire's JACK, jack1); jack2's
+  library reports every refusal after reaching the server as `JackFailure | JackServerError`
+  (it overwrites the `JackNameNotUnique` its server sent), so on such a refusal the library
+  probes once without the exact name: if that opens (as `<name>-01`, closed again at once), the
+  server works and the name was taken; if not, the server refused us (`-EIO`).
 - The port is always `mpe_out`, a MIDI output; its `http://jackaudio.org/metadata/pretty-name`
   is "MPE keygrid" where the server supports metadata (failures are ignored).
 - The library connects nothing by default (zynthian's autoconnect does). `easempe_connect(e,
@@ -210,6 +214,24 @@ evdev timestamp.
 - One JACK client per engine; the library lives in the host's process (loaded by the standalone
   app or by zynthian's screen through ctypes). It never starts a JACK server
   (`JackNoStartServer`); without one the engine runs on without JACK.
+
+### Without a client: the error, the retries
+
+- No client is never silent: `easempe_stats.jack_error` says why (0: a client): `-ENODEV` no
+  server, `-EBUSY` every name taken (`ease-mpe…` to `-9`), `-EIO` the server refused it (or
+  the port or the activation failed), `-ESHUTDOWN` the server went away, `-ENOTSUP` the library
+  has no JACK built in. `easempe_stats.jack_status` holds the last refusal's `jack_status_t`
+  bits; `easempe_jack_error_text(error, status, buf, size)` gives the text with the bits decoded
+  ("server not running (status: failure, server failed)").
+- **The watcher** (a thread `easempe-jack`, with `config.jack`): while there is no client, or
+  the server shut it down, it tries again every `easempe_config.jack_retry_ms` (0: 5000;
+  negative: never) and the new client replaces the old one between two of the engine's steps
+  (a dead one is closed first: jack2 can't open a client while one is still open). That covers
+  jackd starting after the app and a restarted jackd (zynthian's restarts). The new client's
+  connections are new: the host connects again (the standalone app redoes `--jack-connect`;
+  zynthian's autoconnect sees a new `ease-mpe…:mpe_out`). The watcher never touches the realtime
+  path: the open runs on its own thread, the swap takes the engine's lock for a pointer store.
+  jack2 logs each failed try to stderr ("jack server is not running or cannot be started").
 
 ## The table
 
@@ -525,7 +547,7 @@ bytes in every case (the parity tests check it).
 ## Python: the binding and the switch
 
 `ease_mpe.native.NativeEngine(jack=False, jack_suffix=None, device=None, sink=None,
-rt_priority=60)` wraps an engine: `start`, `stop`, `close`, `set_table(grid, settings)`,
+rt_priority=60, jack_retry_ms=0)` wraps an engine: `start`, `stop`, `close`, `set_table(grid, settings)`,
 `set_transform(rotation=, flip_x=, flip_y=, matrix=, screen=(w, h), grid_rect=(x, y, w, h))`,
 `enable`, `send_config`, `release_all`, `reset`, `touch(kind, id, x, y, pressure=None,
 size=None, minor=None, time_us=None)` (`easempe_touch_ex`), `set_sampling(on)`, `read_samples()`,
@@ -534,7 +556,11 @@ size=None, minor=None, time_us=None)` (`easempe_touch_ex`), `set_sampling(on)`, 
 `set_device_info(native.device_info(...))` and `feed_events([(sec, usec, type, code, value),
 ...])`; `set_device_input(on)` (the Qt touch fallback); `native.map_point(transform, info, x, y)` is the C transform; `native.list_devices()`,
 `native.find_device()` the devices; `stats()` adds `sched` ("SCHED_FIFO", "SCHED_OTHER",
-"none") and `rt_error_text`.
+"none"), `rt_error_text` and `jack_error_text`. `jack_info()` (None without `jack`): `active`,
+`client`, `error`, `error_text`, and `text` for a status line ("JACK ease-mpe:mpe_out", or the
+warning "JACK: no output: server not running (status: failure, server failed)");
+`native.jack_error_text(error, status)` is the library's text. `Instrument.jack_info()` is the
+attached engine's, and `dump_state()` (`--dump`, `ease-mpe-ctl state`) has it as `"jack"`.
 
 **The instrument switches** with `Instrument.attach_native(engine, send_config=True)` and back
 with `detach_native()`:
@@ -563,7 +589,10 @@ ease-mpe --jack [--jack-suffix S] [--jack-connect PORT]    # MIDI on ease-mpe[-S
 ```
 
 `--flip-x`, `--flip-y`, `--calibration "a b c d e f"` complete the transform. The status bar
-says which library, whether the thread got SCHED_FIFO, the device and the JACK client.
+says which library, whether the thread got SCHED_FIFO, the device and the JACK client. With
+`--jack` it follows the JACK output every second: without a client the line starts with the
+warning "JACK: no output: <reason> (retrying)"; when the library's watcher gets a client (jackd
+started, restarted, a name came free) the line names it and `--jack-connect` connects again.
 
 ## zynthian
 
@@ -611,8 +640,16 @@ def hide(self, chain):
   pressure 0..127): disabled and pre-enable touches ignored, two fingers in one frame, a glide,
   `SYN_DROPPED`, a tracking id replaced, enable/disable, a table swap, the threaded engine.
 - `native/tests/test_jack.c`: only with a reachable JACK server (exit 77 = skipped otherwise; it
-  never starts one): unique client names (also the `-2` fallback), the pretty name, a real-time
-  replay into a reader client: all events, in order, at one period's latency.
+  never starts one; the no-server part runs first, also without one): no server (a
+  `JACK_DEFAULT_SERVER` / `PIPEWIRE_REMOTE` nobody runs: the error, the watcher's vain tries,
+  the engine plays on), every name taken (`-EBUSY`, then the watcher takes the name that comes
+  free), unique client names (also the `-2` fallback), the pretty name, a real-time replay into
+  a reader client: all events, in order, at one period's latency. The names, the errors and the
+  watcher are checked against PipeWire's JACK and jack2 1.9.22 (Alpine, `jackd -d dummy`, also
+  a jackd killed and restarted; the dummy backend's clock fails the latency part, before this
+  change as after).
+- `test_unit.c` also checks the name search against a stub server: PipeWire's and jack2's
+  refusals, no server, a server that refuses everyone, every name taken; and the error texts.
 - `tests/test_native.py` (skipped without the library): **parity** of the MIDI bytes and of the
   touches between a Python `Instrument` and one with the engine attached: the pads (16 drum and
   handpan variants, also drawn-only, wide hit areas, a distance clamp, filled and portrait: every
@@ -628,6 +665,9 @@ def hide(self, chain):
   calibrated, and with pressure / size / minor ramps (frames of only them, width and
   orientation) into Z; the sample ring; the standalone app headless and offscreen with and
   without `--native` (identical MIDI and dump; also with the debug view shown and a Z mapping).
+  A JACK output that can't open (no server): `jack_info`, the dump's `"jack"`, the app's
+  "JACK: no output" line, the engine playing on; the status line following the JACK state (a
+  client that comes gets `--jack-connect` again).
 
 ## Limits and open points
 

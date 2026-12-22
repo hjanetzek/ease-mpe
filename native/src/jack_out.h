@@ -26,10 +26,51 @@ typedef struct jack_out_stats {
 int jack_place(uint32_t frame, uint32_t cycle_start, uint32_t nframes, uint32_t min_offset,
                uint32_t *offset, int *late, int *clock);
 
+/* The client names tried: the base, then "-2" ... "-<JACK_NAME_TRIES>" */
+#define JACK_NAME_TRIES 9  /* jack_error_text says "-9" */
+
+/* jack_status_t's bits (jack/types.h: a stable ABI; jack_out.c checks them against JACK's own),
+ * here so that the name search and the error text build and test without JACK */
+#define JACK_ST_FAILURE 0x1u
+#define JACK_ST_INVALID_OPTION 0x2u
+#define JACK_ST_NAME_NOT_UNIQUE 0x4u
+#define JACK_ST_SERVER_STARTED 0x8u
+#define JACK_ST_SERVER_FAILED 0x10u
+#define JACK_ST_SERVER_ERROR 0x20u
+#define JACK_ST_NO_SUCH_CLIENT 0x40u
+#define JACK_ST_LOAD_FAILURE 0x80u
+#define JACK_ST_INIT_FAILURE 0x100u
+#define JACK_ST_SHM_FAILURE 0x200u
+#define JACK_ST_VERSION_ERROR 0x400u
+#define JACK_ST_BACKEND_ERROR 0x800u
+#define JACK_ST_CLIENT_ZOMBIE 0x1000u
+
+/* How the name search opens a client (pure: the unit test stubs it): `exact` asks for exactly
+ * `name` (JackUseExactName), else the server may rename it; NULL and *status on failure. */
+typedef struct jack_open_ops {
+    void *(*open)(void *ctx, const char *name, int exact, uint32_t *status);
+    void (*close)(void *ctx, void *client);
+    void *ctx;
+} jack_open_ops;
+
+/* Opens `base`, else "<base>-2" ... "<base>-<JACK_NAME_TRIES>", each with the exact name. A name
+ * is taken if the server says JackNameNotUnique (PipeWire, jack1), or, since jack2 reports every
+ * refusal after reaching the server as JackFailure | JackServerError (it overwrites the
+ * JackNameNotUnique its server sent), if a probe without the exact name opens (the server works,
+ * so the name was the problem; the probe closes again at once; one probe per search).
+ * 0 and *client, or -ENODEV (no server) / -EBUSY (every name taken) / -EIO (the server refused);
+ * *status: the last refusal's bits (0 on success). `name` (size >= 80) gets the name opened. */
+int jack_open_unique(const jack_open_ops *ops, const char *base, void **client, char *name, uint32_t *status);
+
+/* The text of a JACK open error (jack_out_open's, easempe_stats.jack_error) with the status
+ * bits decoded: "server not running (status: failure, server failed)". "" for 0. */
+size_t jack_error_text(int32_t error, uint32_t status, char *buf, size_t size);
+
 #ifdef EASEMPE_HAVE_JACK
-/* Opens the client ("ease-mpe" or "ease-mpe-<suffix>", then "-2", "-3", ... if taken), the port,
- * activates it. 0, or -ENODEV (no server) / -EBUSY (no free name) / -EIO. */
-int jack_out_open(jack_out **out, const char *suffix, jack_out_stats *stats);
+/* Opens the client ("ease-mpe" or "ease-mpe-<suffix>", then "-2" ... "-9" if taken:
+ * jack_open_unique), the port, activates it. 0, or -ENODEV (no server) / -EBUSY (no free name) /
+ * -EIO (refused, or the port or the activation failed); *status: JACK's status bits. */
+int jack_out_open(jack_out **out, const char *suffix, jack_out_stats *stats, uint32_t *status);
 void jack_out_close(jack_out *j);
 /* Engine thread (the one producer): 0 if the ring is full. */
 int jack_out_push(jack_out *j, const easempe_midi_message *msg);
