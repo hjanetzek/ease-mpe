@@ -6,6 +6,7 @@
 
 import contextlib
 import io
+import importlib.util
 import json
 import os
 import signal
@@ -293,6 +294,8 @@ class RunTest(unittest.TestCase):
         """SIGUSR1 without --dump writes $XDG_RUNTIME_DIR/ease-mpe-state.json; the app runs on."""
         for gui in (False, True):
             with self.subTest(gui=gui):
+                if gui and importlib.util.find_spec("PySide6") is None:
+                    self.skipTest("PySide6 missing")
                 dump = os.path.join(self.runtime, "ease-mpe-state.json")
                 argv = [sys.executable, "-m", "ease_mpe", "--no-alsa", "--control", "auto", "--no-save",
                         "--quit-after", "90"]
