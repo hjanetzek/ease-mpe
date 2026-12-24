@@ -18,6 +18,7 @@ Qt-free: the QML surface and the touch controllers (later) draw what ``cells`` s
 
 import math
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .scaler import OUTSIDE, Scaler, note_name
 
@@ -32,6 +33,9 @@ class Cell:
     """scaler.TONIC, IN_SCALE or OUTSIDE."""
     visible: bool = True
     """False for an out-of-scale cell while they are hidden: drawn empty, not playable."""
+    nominal: float | None = None
+    """The scaler's note before a tuning (tunings.py) moved it; None: ``note``. The name and the
+    role are the nominal note's."""
 
     @property
     def mrow(self) -> int:
@@ -49,7 +53,12 @@ class Cell:
 
     @property
     def name(self) -> str:
-        return note_name(self.note)
+        return note_name(self.note if self.nominal is None else self.nominal)
+
+    @property
+    def cents(self) -> float:
+        """The tuning's deviation in cents (0 without one)."""
+        return 0.0 if self.nominal is None else (self.note - self.nominal) * 100
 
 
 @dataclass
@@ -68,6 +77,8 @@ class Keygrid:
     scaler: Scaler = field(default_factory=Scaler)
     show_outside: bool = True
     """Out-of-scale cells: shown (dimmed by the surface) or hidden (empty, not playable)."""
+    tuning: Callable[[float], float] | None = None
+    """A retuning (tunings.Retuning.pitch): the scaler's note -> the played pitch; None: none."""
 
     def __post_init__(self):
         self.cells: list[Cell] = []
@@ -80,9 +91,11 @@ class Keygrid:
         self.cells = []
         for row in range(self.rows):
             for col in range(self.columns):
-                note = self.note_at(row, col)
-                role = self.scaler.role(note)
-                self.cells.append(Cell(col, row, note, role, self.show_outside or role != OUTSIDE))
+                nominal = self.scaler.note(row, col)
+                role = self.scaler.role(nominal)
+                note = self.tuning(nominal) if self.tuning is not None else nominal
+                self.cells.append(Cell(col, row, note, role, self.show_outside or role != OUTSIDE,
+                                       nominal if self.tuning is not None else None))
 
     def cell(self, col: int, row: int) -> Cell | None:
         if 0 <= col < self.columns and 0 <= row < self.rows:
@@ -90,8 +103,10 @@ class Keygrid:
         return None
 
     def note_at(self, row: int, col: float) -> float:
-        """The note of a column of a row; also beyond the grid's edges (a glide may leave it)."""
-        return self.scaler.note(row, col)
+        """The (tuned) pitch of a column of a row; also beyond the grid's edges (a glide may leave
+        it)."""
+        note = self.scaler.note(row, col)
+        return self.tuning(note) if self.tuning is not None else note
 
     def hit(self, x: float, y: float) -> Hit | None:
         """The cell under a normalised position (x from the left, y from the top), None outside."""

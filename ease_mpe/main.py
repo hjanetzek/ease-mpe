@@ -22,6 +22,7 @@ from . import app_settings, qml_import_path
 from .control import Controller, Session
 from .expression import MapError, parse_map
 from .instrument import Instrument
+from . import tunings as tn
 from .scaler import SCALES
 from .pads import HANDPAN_SCALES
 from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, LAYOUTS, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, Settings,
@@ -62,7 +63,8 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "handpan_hit_scale", "handpan_hit_max", "pad_timbre_margin", "touch_rings", "touch_ring_labels",
                 "hands_assign", "hands_row_offset", "hands_rows", "hands_size", "hands_spread", "hands_arc",
                 "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan",
-                "thunder_preset", "thunder_hex_cc", "thunder_button_cc", "thunder_feather_bend", "thunder_hit_scale")
+                "thunder_preset", "thunder_hex_cc", "thunder_button_cc", "thunder_feather_bend", "thunder_hit_scale",
+                "tuning", "tuning_root", "tuning_reference_hz")
 
 
 NO_CHANNEL = -1
@@ -205,8 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
     sf.add_argument("--pad-bend-range", type=float, default=d.pad_bend_range,
                     help="pads: semitones for a move of one pad radius")
     g = p.add_argument_group("the grid")
-    g.add_argument("--scale", default=d.scale, choices=tuple(SCALES), metavar="NAME",
-                   help="the scale: " + ", ".join(SCALES))
+    g.add_argument("--scale", default=d.scale, metavar="NAME",
+                   help="the scale: " + ", ".join(SCALES) + "; or a tuning of any step count as a scale: its name "
+                        "(--list-tunings) or a Scala file (PATH.scl)")
     g.add_argument("--tonic", default="C", help="the tonic: a note name (C, F#, Bb) or semitones above C")
     g.add_argument("--octave", type=int, default=d.octave, help="the octave of the bottom-left cell (3: C3 = 48)")
     g.add_argument("--layout", default=d.layout, choices=LAYOUTS,
@@ -217,6 +220,18 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--columns", type=int, default=d.columns, help="cells per row")
     g.add_argument("--rows", type=int, default=d.rows, help="rows (row 0 at the bottom)")
     g.add_argument("--hide-outside", action="store_true", help="hide out-of-scale cells (else dimmed)")
+    tg = p.add_argument_group("tunings (README \"Tunings\"; through each note's initial bend: MPE)")
+    tg.add_argument("--tuning", default=d.tuning, metavar="NAME|FILE",
+                    help="retune the 12 keys on every surface: " + ", ".join(tn.BUILTIN) + ", a tuning of "
+                         f"{tn.user_dir()}, or a Scala file with 12 pitches (PATH.scl)")
+    tg.add_argument("--tuning-root", default=None, metavar="NOTE",
+                    help="the key of the tuning's 1/1 (a note: D4, 62), or tonic (default: the surface's tonic)")
+    tg.add_argument("--tuning-reference-hz", type=float, default=None, metavar="HZ",
+                    help="the concert pitch, A4 in Hz (default 440)")
+    tg.add_argument("--tuning-cents", action="store_true",
+                    help="show the tuned pitches' deviation from 12-TET on the cells and pads (\"E4 −14¢\")")
+    tg.add_argument("--list-tunings", action="store_true",
+                    help="list the tunings and the scales (built-in, the user's .scl files) and quit")
     e = p.add_argument_group("expression")
     e.add_argument("--y-mode", default=d.y_mode, choices=Y_MODES,
                    help="Y -> CC74: drag (64 at touch-down, up/down from there) or absolute (in the cell)")
@@ -336,6 +351,7 @@ def settings_from_args(args, base: Settings | None = None) -> Settings:
     given = {key for key in SETTING_ARGS if key in explicit}
     for dest, keys in (("hide_outside", ("show_outside",)), ("no_snap", ("snap",)),
                        ("handpan_show_hit", ("handpan_show_hit",)), ("handpan_fill", ("handpan_fill",)),
+                       ("tuning_cents", ("tuning_show_cents",)),
                        ("no_config", ("send_config",)), ("zone", ("master",)), ("master", ("master",)),
                        ("member_channels", ("member_channels",)), ("exclude_channels", ("exclude_channels",)),
                        ("channel", ("channel",)), ("thunder_cc_channel", ("thunder_cc_channel",))):
@@ -352,6 +368,7 @@ def setting_values(args) -> dict:
     values["snap"] = not args.no_snap
     values["handpan_show_hit"] = args.handpan_show_hit
     values["handpan_fill"] = args.handpan_fill
+    values["tuning_show_cents"] = args.tuning_cents
     values["send_config"] = not args.no_config
     if args.master is None:
         values["master"] = 15 if args.zone == "upper" else 0
@@ -397,6 +414,27 @@ def open_alsa(args, log):
     return seq, port
 
 
+def list_tunings() -> str:
+    """--list-tunings: the tunings (12 pitches: retunings of the 12 keys) and the scales."""
+    lines = ["Tunings (--tuning; 12 pitches per period, retune the 12 keys on every surface):"]
+    others = []
+    for t in tn.library():
+        cents = " ".join(f"{c:+.1f}" for c in t.deviations()) if t.retuning else ""
+        where = "" if t.source == "built-in" else f"  [{t.source}]"
+        if t.retuning:
+            lines.append(f"  {t.name:18s} {cents}{where}")
+            if t.description:
+                lines.append(f"  {'':18s} {t.description}")
+        else:
+            others.append(f"  {t.name:18s} {t.size} pitches in {t.period:.2f} cents{where}")
+    lines.append("Scales (--scale; their own steps per period on the keygrid and the hands):")
+    for name, scale in SCALES.items():
+        lines.append(f"  {name:18s} {scale.degrees} degrees in {scale.period * 100:.2f} cents")
+    lines += others
+    lines.append(f"User tunings: {tn.user_dir()}/*.scl; any Scala file: --tuning PATH.scl / --scale PATH.scl")
+    return "\n".join(lines)
+
+
 def load_settings(args) -> Settings:
     """The saved settings (unless --reset-settings) with the options given on top
     (SettingsError)."""
@@ -424,6 +462,9 @@ def main(argv=None) -> int:
     # Until the session takes it (Session.start): SIGUSR1 must not end the program
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     args = parse_args(argv)
+    if args.list_tunings:
+        print(list_tunings())
+        return 0
     try:
         settings = load_settings(args)
     except SettingsError as ex:

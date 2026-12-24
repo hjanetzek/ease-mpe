@@ -39,6 +39,7 @@ window drives.
 | Module | What |
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
+| `tunings.py` | tunings (README "Tunings"): `Tuning` (Scala-style cents, the period last), the Scala parser, the built-in retunings (just, Pythagorean, meantone, Werckmeister III, Kirnberger III, maqam Rast / Bayati), the library (built-in, `$XDG_DATA_HOME/ease-mpe/tunings/*.scl`, `file:PATH`, the host's), `Retuning` (a 12-TET pitch → the tuned pitch on a root, the concert pitch), `find_scale` (a scale setting naming a tuning), the status note |
 | `expression.py` | the expression mapping of the contact values: the source's raw value (pressure, touch major / minor, area), the input range, Z's low-pass, the curve, the output range; the velocity, `ZFollower`; `--map` specs (`parse_map`, `describe_map`) |
 | `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the hands (`HandGeometry`, turned rows in a V, the calibration's geometry and point assignment, the notes per assignment and row offset), the expression (distance, angle, CC74, velocity, bend) |
 | `calibration.py` | the hands' calibration: `HandCalibration` (three touches held still, averaged; the overlay's preview), Qt-free, clock-injected |
@@ -107,6 +108,19 @@ channel mode, where a glide further than that is clamped.
 
 **Velocity** is fixed (`Instrument.velocity_curve` is the hook), unless mapped from the landing's
 contact value; channel pressure is 0 before the Note On unless Z goes there (below).
+
+**Tunings** (tunings.py). The scaler gives the *nominal* note (12-TET); a 12-pitch tuning maps it
+to the played pitch (`Retuning.pitch`: by the key's distance from the root, its pitch class's
+cents and the period; fractional pitches interpolated between the neighbouring keys). The
+keygrid's `Keygrid.tuning` applies it to every cell and to `note_at` (so the table's row notes,
+the glide's interpolation and the lit cells all use tuned pitches; the cell's name and role stay
+the nominal note's, `Cell.nominal`, `Cell.cents`); the hands retune each field's degree before
+rounding it into note and detune; the drums, the handpan and the thunder (`pads.retune_pads`)
+keep each pad's note and put the offset into `detune` (an offset beyond a semitone moves the
+note by its whole semitones, so the detune stays in model.c's ±1 semitone). Only 12-tone scales
+are retuned (`tunings.twelve_tone`); `Instrument.tuning_note` says why not. The C engine gets
+the tuned values in the fields it already has: no tuning code in C, byte parity by construction
+(tests/test_native.py's tuning variants).
 
 ## Expression mapping (expression.py)
 

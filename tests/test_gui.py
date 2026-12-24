@@ -176,6 +176,41 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual(self.bridge.pads[0]["hitOutline"], [])
         self.assertEqual([m for m in messages if "Error" in m], [])
 
+    def test_tuning(self):
+        """The settings bar's tuning entries on every surface, the cents on the labels, the status
+        note of a scale with its own pitches; no QML error."""
+        from PySide6.QtCore import qInstallMessageHandler
+        messages = []
+        previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
+        try:
+            self.assertIn("just 5-limit", self.bridge.tuningNames)
+            self.assertIn("31-TET", self.bridge.scaleNames)
+            for surface in ("keygrid", "drums", "handpan", "hands", "thunder"):
+                self.assertTrue(self.bridge.apply({"surface": surface, "tuning": "just 5-limit",
+                                                   "tuning_show_cents": True}))
+                QTest.qWait(60)
+                for name in ("tuningBox", "tuningRootBox", "tuningCentsBox"):
+                    box = self.window.findChild(QtQuick.QQuickItem, name)
+                    self.assertIsNotNone(box, name)
+                    self.assertTrue(box.isVisible(), f"{name} on {surface}")
+            self.assertTrue(self.bridge.set("surface", "keygrid"))
+            QTest.qWait(60)
+            e = next(c for c in self.bridge.cells if c["name"].startswith("E"))
+            self.assertTrue(e["name"].endswith("\u221214\u00a2"), e["name"])
+            self.assertTrue(self.bridge.set("tuning_show_cents", False))  # display only: the labels again
+            QTest.qWait(60)
+            self.assertFalse(any("\u00a2" in c["name"] for c in self.bridge.cells))
+            self.assertTrue(self.bridge.set("tuning_root", "D4"))
+            self.assertTrue(self.bridge.apply({"scale": "19-TET", "layout": "in-key"}))
+            QTest.qWait(60)
+            self.assertIn("not applied", self.bridge.statusText)
+            self.assertTrue(self.bridge.set("tuning", "12-TET"))
+            QTest.qWait(60)
+            self.assertFalse(self.window.findChild(QtQuick.QQuickItem, "tuningRootBox").isVisible())
+        finally:
+            qInstallMessageHandler(previous)
+        self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
+
     def test_hands(self):
         """Switching to the hands: the clusters drawn without a QML error, a touch plays its
         field's note, the settings bar's hands entries; too small fields warn in the status."""
@@ -444,6 +479,9 @@ class SurfaceTest(unittest.TestCase):
         messages = []
         previous = qInstallMessageHandler(lambda mode, context, text: messages.append(text))
         try:
+            # Wide enough that the bar's rows stay when "Values" hides (else the surface's size
+            # changes, which lays the pads out again and ends the note)
+            self.window.setWidth(1600)
             self.assertTrue(self.bridge.apply({"surface": "drums", "z_source": "pressure"}))
             QTest.qWait(40)
             pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")

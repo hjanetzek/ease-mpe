@@ -7,7 +7,8 @@
 // hands' notes, rows, row spacing, size, rotation, gap and fan, their calibration, the pads'
 // curve and timbre margin); the
 // keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode,
-// out-of-scale cells shown or hidden, snap; the touches' expression rings and their values. The
+// out-of-scale cells shown or hidden, snap; the tuning (every surface: the retuning of the 12 keys,
+// its root, the cents on the labels); the touches' expression rings and their values. The
 // controls wrap into more rows on narrow windows; every one is at least theme.touchTarget high. The
 // gear (or key S) folds it to a thin strip (tap it to open); a window too small for the bar and the
 // grid lays it over the grid (Main.qml). "Debug" (key D) shows the touch debug view. A host can
@@ -377,6 +378,7 @@ Rectangle {
             Box {
                 model: bar.engine.scaleNames
                 currentIndex: model.indexOf(bar.s.scale)
+                displayText: currentIndex < 0 ? bar.s.scale : currentText
                 onActivated: (i) => bar.engine.set("scale", model[i])
                 width: 150
             }
@@ -385,6 +387,38 @@ Rectangle {
                 currentIndex: Math.round(bar.s.tonic) % 12
                 onActivated: (i) => bar.engine.set("tonic", i)
                 width: 70
+            }
+        }
+        // The tuning (all surfaces): the retuning of the 12 keys, its 1/1 (the tonic or a key),
+        // the cents on the labels
+        Group {
+            Label { text: "Tuning" }
+            Box {
+                objectName: "tuningBox"
+                model: bar.engine.tuningNames
+                currentIndex: model.indexOf(bar.s.tuning)
+                displayText: currentIndex < 0 ? bar.s.tuning : currentText
+                onActivated: (i) => bar.engine.set("tuning", model[i])
+                width: 170
+            }
+            Box {
+                objectName: "tuningRootBox"
+                visible: bar.s.tuning !== "12-TET"
+                model: ["tonic"].concat(bar.engine.tonicNames)
+                currentIndex: bar.s.tuning_root === null || bar.s.tuning_root === undefined ? 0
+                              : 1 + bar.s.tuning_root % 12
+                onActivated: (i) => bar.engine.set("tuning_root", i === 0 ? "tonic" : 60 + i - 1)
+                width: 86
+            }
+            CheckBox {
+                objectName: "tuningCentsBox"
+                visible: bar.s.tuning !== "12-TET" || bar.s.tuning_reference_hz !== null
+                text: "¢"
+                height: bar.target
+                checked: bar.s.tuning_show_cents
+                onToggled: bar.engine.set("tuning_show_cents", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
             }
         }
         Group {

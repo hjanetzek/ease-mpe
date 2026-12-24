@@ -24,9 +24,11 @@ start and after a zone change; off when the host configures the synth itself."""
 
 import dataclasses
 import math
+import os
 from dataclasses import dataclass
 
-from .scaler import NOTE_NAMES, SCALES, SEMITONES, STEPS, ScaleError, parse_note_name
+from . import tunings as tn
+from .scaler import NOTE_NAMES, SEMITONES, STEPS, ScaleError, parse_note_name
 
 CHROMATIC = "chromatic"
 IN_KEY = "in-key"
@@ -60,14 +62,15 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 8
+STATE_VERSION = 9
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
 "area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels); 6: the hands surface
 (hands_*); 7: the hands turned and fanned (hands_rotate, hands_row_fan), hands_spread the gap
-between the hands, the calibration in mm; 8: the thunder layout (thunder_*). An older state gets the
-newer keys' defaults."""
+between the hands, the calibration in mm; 8: the thunder layout (thunder_*); 9: the tunings (tuning, tuning_root,
+tuning_reference_hz, tuning_show_cents, host_tuning, host_tuning_name; scale may name a tuning).
+An older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -77,6 +80,8 @@ class SettingsError(ValueError):
 @dataclass(frozen=True)
 class Settings:
     scale: str = "major"
+    """A scale of scaler.SCALES, or a tuning used as a scale (tunings.find: a Scala file's name in
+    the user's directory, "file:PATH", the host's): its pitches per period are the scale's steps."""
     tonic: float = 0.0
     """Semitones above C."""
     octave: int = 3
@@ -271,6 +276,24 @@ class Settings:
     0: off)."""
     thunder_hit_scale: float = 1.25
     """The thunder's keys' active areas, their shapes scaled by this about their centres (1..2)."""
+    tuning: str = tn.EQUAL
+    """The retuning of the 12 keys (tunings.py, README "Tunings"): "12-TET" (none), a built-in or
+    the user's tuning of 12 pitches per period, "file:PATH" (a Scala file), the host's
+    (host_tuning_name). The notes start with the bend to their tuned pitch (MPE)."""
+    tuning_root: int | None = None
+    """The MIDI note of the tuning's 1/1 (its pitch class; the octave the period counts from);
+    None: the surface's tonic (``tonic``; the handpan's ding, the thunder preset's tonic) in the
+    octave of middle C."""
+    tuning_reference_hz: float | None = None
+    """The concert pitch, A4 in Hz (300..600): every note shifted by 12 log2(hz / 440)
+    semitones; None: 440."""
+    tuning_show_cents: bool = False
+    """Display only: the tuned pitch's deviation from 12-TET on the cells and pads ("E4 −14¢")."""
+    host_tuning: tuple[float, ...] = ()
+    """A host's tuning (Instrument.set_tuning): the pitches above the 1/1 in cents, the last the
+    period (as in a Scala file); empty: none. Named host_tuning_name, usable as ``tuning`` (12
+    pitches) or ``scale``."""
+    host_tuning_name: str = ""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -331,7 +354,12 @@ class Settings:
         values = state.get("settings") or {}
         known = {f.name for f in dataclasses.fields(cls)}
         values = {k: v for k, v in values.items() if k in known}
-        result = (base or cls()).updated(**{k: v for k, v in values.items() if k != "mode"})
+        base = base or cls()
+        for key in ("scale", "tuning"):
+            # A tuning (file) that is gone: the rest of the state still loads, this keeps base's
+            if key in values and not _resolves(key, values):
+                del values[key]
+        result = base.updated(**{k: v for k, v in values.items() if k != "mode"})
         # The saved mode as it was (thunder_preset alone would set its preset's)
         return result.updated(mode=values["mode"]) if "mode" in values else result
 
@@ -360,8 +388,14 @@ class Settings:
         return result
 
     def check(self) -> None:
-        if self.scale not in SCALES:
-            raise SettingsError(f"unknown scale {self.scale!r}; scales: {', '.join(SCALES)}")
+        try:
+            tn.check_settings(self)
+        except (tn.TuningError, ScaleError) as ex:
+            raise SettingsError(str(ex)) from None
+        if self.tuning_root is not None and not 0 <= self.tuning_root <= 127:
+            raise SettingsError("tuning_root: a note 0..127, or none (the tonic)")
+        if self.tuning_reference_hz is not None and not 300 <= self.tuning_reference_hz <= 600:
+            raise SettingsError("tuning_reference_hz: 300..600 Hz (A4), or none (440)")
         if self.layout not in LAYOUTS:
             raise SettingsError(f"layout: {' or '.join(LAYOUTS)}")
         if self.row_unit not in (SEMITONES, STEPS):
@@ -513,6 +547,30 @@ class Settings:
         return {k: list(v) if isinstance(v, tuple) else v for k, v in dataclasses.asdict(self).items()}
 
 
+def _tuning_name(value) -> str:
+    """A scale's or tuning's name; a path (from "/", "~" or ".", or ending in ".scl") as "file:"
+    and the absolute path."""
+    text = str(value).strip()
+    if not text.startswith(tn.FILE_PREFIX) and (text.startswith(("/", "~", ".")) or text.lower().endswith(".scl")):
+        return tn.FILE_PREFIX + os.path.abspath(os.path.expanduser(text))
+    return text
+
+
+def _resolves(key: str, values: dict) -> bool:
+    """Whether a saved state's scale or tuning can be found (its file may be gone)."""
+    name = _tuning_name(values[key])
+    if key == "scale" and name in tn.SCALES:
+        return True
+    host = Settings(host_tuning=tuple(float(v) for v in values.get("host_tuning") or ()),
+                    host_tuning_name=str(values.get("host_tuning_name", ""))) \
+        if values.get("host_tuning") else None
+    try:
+        tn.find(name, host)
+    except (tn.TuningError, ValueError, SettingsError):
+        return False
+    return True
+
+
 def parse_tonic(value) -> float:
     """A tonic as semitones above C: a number or a name ("C", "F#", "Bb")."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -570,6 +628,18 @@ def _convert(key: str, value):
                    "pad_timbre_centre", "pad_timbre_edge", "handpan_transpose", "velocity_out_min",
                    "velocity_out_max", "z_cc", "z_out_min", "z_out_max", "hands_rows", "thunder_preset"):
             return int(value)
+        if key in ("scale", "tuning"):
+            return _tuning_name(value)
+        if key == "host_tuning_name":
+            return str(value).strip()
+        if key == "host_tuning":
+            if isinstance(value, str):
+                value = value.replace(",", " ").split()
+            return tuple(float(v) for v in value or ())
+        if key in ("tuning_root", "tuning_reference_hz"):
+            if value is None or str(value).strip().lower() in ("", "none", "off", "tonic"):
+                return None
+            return parse_note_name(value) if key == "tuning_root" else float(value)
         if key == "drum_base":
             return parse_note_name(value)
         if key in ("master", "channel", "pad_angle_cc", "thunder_cc_channel"):
@@ -601,7 +671,7 @@ def _convert(key: str, value):
                    "thunder_feather_bend", "thunder_hit_scale"):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
-                   "touch_rings", "touch_ring_labels", "hands_show_degrees"):
+                   "touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents"):
             return _bool(value)
         if key == "hands_row_offset":
             if isinstance(value, (int, float)) and not isinstance(value, bool):

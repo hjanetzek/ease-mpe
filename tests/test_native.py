@@ -50,6 +50,16 @@ VARIANTS = [
     {"octave": 9, "rows": 8},  # notes above 127: not playable
     {"velocity_source": "pressure", "velocity_in_min": 20, "velocity_in_max": 90},
     {"velocity_source": "size", "velocity_in_min": 3, "velocity_in_max": 40, "mode": "channel", "channel": 2},
+    # Tunings (tunings.py): retuned cells (floats in the table), the root, the concert pitch,
+    # in-key, channel mode, a non-12 scale (not applied)
+    {"tuning": "just 5-limit"},
+    {"tuning": "pythagorean", "tonic": "D", "layout": "in-key", "row_offset": 3, "row_unit": "steps"},
+    {"tuning": "maqam rast", "in_tune": 0.0, "tuning_reference_hz": 415},
+    {"tuning": "meantone", "tuning_root": 62, "snap": False},
+    {"tuning": "werckmeister III", "mode": "channel", "channel": 1},
+    {"tuning": "kirnberger III", "scale": "31-TET", "layout": "in-key", "row_offset": 13, "row_unit": "steps"},
+    {"scale": "24-TET", "layout": "in-key", "row_offset": 10, "row_unit": "steps"},
+    {"scale": "harmonics 8-16", "layout": "in-key", "row_offset": 3, "row_unit": "steps"},
 ]
 
 # The expression mapping (expression.py): velocity sources, curves and ranges, Z to each target,
@@ -149,6 +159,19 @@ PAD_VARIANTS = [
     ({"surface": "thunder", "thunder_preset": 4, "master": None, "member_count": 3, "thunder_hit_scale": 2,
       "pad_timbre_margin": 0.1, "pad_angle_cc": 71, "thunder_hex_cc": "1,2,3,4,5,6"}, 2.2),
     ({"surface": "thunder", "mode": "channel", "channel": None, "z_source": "pressure"}, 1.76),
+    # Tunings on every surface: the fixed notes detuned (and moved by whole semitones with a far
+    # concert pitch), the hands' degrees retuned, a non-12 scale on the hands (not applied)
+    ({"surface": "drums", "tuning": "just 5-limit", "pad_bend": "vertical"}, 1.0),
+    ({"surface": "drums", "tuning": "maqam rast", "tuning_reference_hz": 392, "mode": "channel",
+      "channel": 9}, 1.33),
+    ({"surface": "handpan", "tuning": "pythagorean", "handpan_slap": 39, "pad_bend": "radial"}, 1.6),
+    ({"surface": "handpan", "handpan_scale": "D Kurd 12", "tuning": "maqam bayati", "tuning_root": 50}, 1.76),
+    ({"surface": "hands", "tuning": "just 5-limit", "pad_bend": "horizontal"}, 1280 / 648),
+    ({"surface": "hands", "tuning": "meantone", "scale": "minor", "tonic": "A",
+      "tuning_reference_hz": 466}, 1.6),
+    ({"surface": "hands", "tuning": "just 5-limit", "scale": "19-TET"}, 1.6),
+    ({"surface": "thunder", "tuning": "kirnberger III", "thunder_feather_bend": 1.5}, 1280 / 648),
+    ({"surface": "thunder", "thunder_preset": 3, "tuning": "just 5-limit", "tuning_reference_hz": 432}, 1.76),
 ]
 
 

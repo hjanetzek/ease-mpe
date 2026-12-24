@@ -261,6 +261,66 @@ settings (`thunder_presets`, nine words such as `"scale=dorian tonic=D mode=mpe 
 mode `mpe`, `channel` or `cc`; through the control socket: `set thunder_presets=...;...`), so
 other scales and transpositions can replace the defaults.
 
+### Tunings
+
+In MPE every note has its own channel, so the bend it starts with can put it at any pitch: ease-mpe
+plays **any tuning on any MPE synth**, without tuning support in the synth. Two kinds, kept apart:
+
+- **A scale** (`--scale`, "Scale" in the bar) decides *which* pitches the keygrid and the hands
+  lay out: its steps per period are the cells (in-key layout) or the hands' fields. Built in, besides
+  the 12-tone scales: `17-TET`, `19-TET`, `24-TET` (quarter tones), `31-TET`, `harmonics 8-16`
+  (the harmonic series in an octave, 8 degrees) and `Bohlen-Pierce` (13 steps in a tritave). Any
+  Scala file is a scale too (`--scale my.scl`, or its name in the tunings directory).
+- **A tuning** (`--tuning`, "Tuning" in the bar, on every surface) **retunes the 12 keys**: each
+  key keeps its MIDI note (C stays C, the kick stays the kick) and gets the cents of its pitch
+  class, the 1/1 on the tuning's root. Only tunings with exactly 12 pitches per period are
+  tunings. It applies to the keygrid and the hands with a 12-tone scale (its degrees retuned: C
+  major in just intonation), the drums, the handpan and the thunder. With a scale that has its
+  own pitches (17-TET, a Scala scale) the tuning is not applied, and the status line says so.
+
+**Scales with more than 12 tones per octave** play best in the in-key layout, a cell per step,
+and a row offset in steps: 31-TET with `--layout in-key --scale 31-TET --row-offset 13
+--row-unit steps` (13 steps of 31 ≈ a fourth, 18 ≈ a fifth); 24-TET with 10 steps (a fourth);
+19-TET with 8; Bohlen-Pierce with 3 or 4. A glide of one cell is one step.
+
+The built-in tunings (`--list-tunings` shows each one's cents from 12-TET):
+
+| tuning | what | E (C root) |
+|---|---|---|
+| `12-TET` | no retuning (the default) | 0 ¢ |
+| `just 5-limit` | 1/1 16/15 9/8 6/5 5/4 4/3 45/32 3/2 8/5 5/3 9/5 15/8 | −13.7 ¢ |
+| `pythagorean` | pure fifths 3/2, Eb .. G# | +7.8 ¢ |
+| `meantone` | quarter-comma meantone (pure thirds), Eb .. G# | −13.7 ¢ |
+| `werckmeister III` | four fifths narrowed by 1/4 Pythagorean comma (1691) | −9.8 ¢ |
+| `kirnberger III` | C-G-D-A-E meantone, the rest pure (1779) | −13.7 ¢ |
+| `maqam rast` | Rast on the root: E and B keys half-flat (−50 ¢; Eb, Bb stay) | −50 ¢ |
+| `maqam bayati` | Bayati on the root (tonic D: Bayati on D): the 2nd half-flat | 0 ¢ |
+
+- **The root** (`--tuning-root NOTE`, "tonic" or a key in the bar): the key of the 1/1. Default
+  the surface's tonic: the keygrid's and the hands' `--tonic` (just intonation in D major is
+  on D), the handpan's ding, the thunder preset's tonic; the drums use `--tonic`.
+- **The concert pitch** `--tuning-reference-hz 415`: A4 in Hz (default 440), every note shifted.
+- **The keys keep their notes.** On the keygrid and the hands the note is the tuned pitch rounded
+  (a key 50 ¢ off goes to the even neighbour, as Python's and C's rounding), the rest is the
+  bend; on the drums, the handpan and the thunder the key's own note stays and the bend carries
+  the offset (more than a semitone, from a far root or concert pitch: the whole semitones move
+  the note).
+- **The bend range** is ±48 semitones on the members (14 bits: 0.59 ¢ a step). The synth must
+  use the RPN's range (or be set to 48 by hand), else the tuning is off by a factor.
+- **Channel mode** (`--midi-mode channel`): one bend for the channel; the latest note's goes out
+  (as its expression), so only that note is in tune; chords are not. The status line says so. A
+  tuning needs MPE.
+- **Glides** between keygrid cells run from one tuned pitch to the next.
+- **"¢"** (`--tuning-cents`) adds the deviation to the cell and pad labels ("E4 −14¢").
+- **Scala files** (`.scl`): the description line, the pitch count, the pitches (cents with a
+  dot, or ratios `a/b` / `a`), the last the period; `!` comments. `--tuning PATH.scl` (12
+  pitches) or `--scale PATH.scl` (any count); or put them in
+  `$XDG_DATA_HOME/ease-mpe/tunings/` (`~/.local/share/ease-mpe/tunings/NAME.scl`, offered by
+  name). Keyboard mappings (`.kbm`) are not read yet: the root and the concert pitch are the
+  two settings above.
+- A host gives its own tunings as data (doc/EMBEDDING.md "Tunings"); `ease-mpe-ctl tunings`
+  lists them, `ease-mpe-ctl set tuning=pythagorean tuning_root=D4` sets one.
+
 The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,
 out-of-scale cells shown or hidden, snap. On narrow windows its controls wrap into more rows; on

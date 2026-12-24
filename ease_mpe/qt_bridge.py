@@ -43,7 +43,8 @@ from collections import deque
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
-from .scaler import NOTE_NAMES, SCALES
+from . import tunings as tn
+from .scaler import NOTE_NAMES
 from .pads import HANDPAN_SCALES, thunder_preset_title
 from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, HANDS_ROW_OFFSETS, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS,
                        PAD_VELOCITIES, SURFACES, SettingsError, Y_MODES)
@@ -54,6 +55,15 @@ LOG_LINES = 400
 TICK_MS = 16
 # The least field size across in px (the hands warn below it; EaseTheme.touchTarget)
 TOUCH_TARGET = 44
+
+
+def cents_text(cents: float) -> str:
+    """A tuning's deviation for a label: " −14¢", " +8¢"; "" within half a cent."""
+    value = round(cents)
+    if value == 0:
+        return ""
+    sign = "+" if value > 0 else "\u2212"
+    return f" {sign}{abs(value)}\u00a2"
 
 
 def _ranges(channels: list[int]) -> list[str]:
@@ -152,10 +162,17 @@ class EaseBridge(QObject):
     # Model
 
     def _rebuild_cells(self) -> None:
-        self._cells = [{"col": c.col, "row": c.row, "name": c.name, "role": c.role, "visible": c.visible,
-                        "note": c.note} for c in self.instrument.grid.cells]
+        cents = self.instrument.settings.tuning_show_cents
+        self._show_cents = cents
+        self._cells = [{"col": c.col, "row": c.row, "name": c.name + (cents_text(c.cents) if cents else ""),
+                        "role": c.role, "visible": c.visible, "note": c.note, "cents": c.cents}
+                       for c in self.instrument.grid.cells]
         pads = self.instrument.pads
         self._pads = [p.info() for p in pads.pads] if pads is not None else []
+        if cents:
+            for info in self._pads:
+                if info["name"]:
+                    info["name"] += cents_text(info["cents"])
         show_hit = pads is not None and pads.kind in ("handpan", "hands", "thunder") and \
             self.instrument.settings.handpan_show_hit
         for info in self._pads:
@@ -192,6 +209,11 @@ class EaseBridge(QObject):
             self._rebuild_cells()
             self.layoutChanged.emit()
             self.statusChanged.emit()  # the touch target note
+        if "settings" in dirty and "cells" not in dirty and \
+                self.instrument.settings.tuning_show_cents != self._show_cents:
+            dirty.add("cells")  # the cents on the labels (a display setting: no "cells" from the instrument)
+            self._rebuild_cells()
+            self.layoutChanged.emit()
         if "settings" in dirty:
             self.settingsChanged.emit()
             self.statusChanged.emit()
@@ -501,9 +523,15 @@ class EaseBridge(QObject):
 
     # Settings (TopBar.qml)
 
-    @Property("QStringList", constant=True)
+    @Property("QStringList", notify=settingsChanged)
     def scaleNames(self):
-        return list(SCALES)
+        """scaler.SCALES and the tunings of other step counts (tunings.scale_names)."""
+        return tn.scale_names(self.instrument.settings)
+
+    @Property("QStringList", notify=settingsChanged)
+    def tuningNames(self):
+        """The retunings of the 12 keys, 12-TET first (tunings.tuning_names)."""
+        return tn.tuning_names(self.instrument.settings)
 
     @Property("QStringList", constant=True)
     def tonicNames(self):
@@ -603,6 +631,8 @@ class EaseBridge(QObject):
         note = self._calibration.get("note")
         if note:
             parts.append(note)
+        if self.instrument.tuning_note:
+            parts.append(self.instrument.tuning_note)
         target = self.target_note()
         if target:
             parts.append(target)

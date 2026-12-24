@@ -1,6 +1,15 @@
 # ease-mpe: status
 
-**Where to pick up (2026-12-22):**
+**Where to pick up (2026-12-25):**
+- **Tunings** (branch `tunings`, not merged, not played yet; README "Tunings"): `--tuning`
+  retunes the 12 keys on every surface through each note's initial bend (MPE): built-in just
+  5-limit, Pythagorean, quarter-comma meantone, Werckmeister III, Kirnberger III, maqam Rast and
+  Bayati; Scala `.scl` files (`--tuning FILE`, `~/.local/share/ease-mpe/tunings/`), the root
+  (`--tuning-root`, default the tonic), the concert pitch, the cents on the labels; new scales
+  24-TET, 31-TET, harmonics 8-16, any Scala file as a scale. Host API `Instrument.set_tuning`
+  (raw cents or Scala text; saved, state version 9), ctl `tunings` / `tuning`. No C change (the
+  tuned pitches go in the table's float notes and the pads' detune); parity variants on every
+  surface. Open: playing it; `.kbm` keyboard mappings; zynthian pushing its scales.
 - **Thunder layout** (branch `thunder`, not merged, not played yet): `--mode thunder`, the layout
   of the Buchla Thunder overlay for the Sensel Morph (README "Thunder layout"): 34 polygon keys
   measured from the overlay's "Default Note Numbers" picture, letterboxed (586:340); the feathers

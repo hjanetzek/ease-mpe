@@ -52,6 +52,10 @@ COMMANDS = {
     "config": "config: send the MPE configuration again (for a synth connected after the start)",
     "set": "set KEY=VALUE ...: change settings (e.g. {\"cmd\": \"set\", \"scale\": \"minor\", \"tonic\": \"D\"})",
     "settings": "settings: the current settings",
+    "tunings": "tunings: the tunings and scales there are (README \"Tunings\"), the active tuning",
+    "tuning": "tuning [name=NAME] [cents=[0, 111.7, ...]] [period_cents=1200] [scl=TEXT] [root=NOTE] "
+              "[reference_hz=HZ] [use=auto|tuning|scale]: a tuning as data (Instrument.set_tuning); only name: "
+              "select one; nothing: 12-TET",
     "calibrate": "calibrate [action=start|cancel|reset|status] [hand=auto|right|left] [wait=true]: the hands' "
                  "calibration (start: three fingers held still; wait: answer when it ends)",
     "dump": "dump: the state (the --dump JSON)",
@@ -287,6 +291,33 @@ class Controller:
             return apply
         if cmd == "settings":
             return lambda answer: answer({"settings": self.instrument.settings.as_dict()})
+        if cmd == "tunings":
+            from . import tunings as tn
+
+            def tunings(answer):
+                s = self.instrument.settings
+                answer({"tunings": [t.info() for t in tn.library(s)], "scales": tn.scale_names(s),
+                        "tuning": self.instrument.tuning_info(), "user_dir": str(tn.user_dir())})
+            return tunings
+        if cmd == "tuning":
+            keys = ("name", "cents", "period_cents", "scl", "root", "reference_hz", "use")
+            unknown = set(request) - set(keys) - {"cmd", "req"}
+            if unknown:
+                raise ScriptError(f"tuning: unknown fields {', '.join(sorted(unknown))}; fields {', '.join(keys)}")
+            args = {k: request[k] for k in keys if k in request}
+            if "name" in args:
+                args["name"] = str(args["name"])
+            if isinstance(args.get("cents"), (int, float)):
+                args["cents"] = [args["cents"]]
+
+            def tuning(answer):
+                try:
+                    settings = self.instrument.set_tuning(**args)
+                except SettingsError as ex:
+                    answer(error=str(ex))
+                    return
+                answer({"settings": settings.as_dict(), "tuning": self.instrument.tuning_info()})
+            return tuning
         if cmd == "calibrate":
             return self._calibrate(request)
         if cmd == "dump":

@@ -103,6 +103,12 @@ SCALES: dict[str, Scale] = {s.name: s for s in (
     Scale("chromatic", tuple(range(13))),
     equal_temperament("17-TET", 17),
     equal_temperament("19-TET", 19),
+    # Quarter tones (Arabic and Turkish theory's notation), and 31-TET (Huygens, Fokker: near
+    # quarter-comma meantone)
+    equal_temperament("24-TET", 24),
+    equal_temperament("31-TET", 31),
+    # The harmonic series 8..16 in an octave (8 degrees: 9/8, 10/8, ..., 15/8, 2/1)
+    Scale("harmonics 8-16", tuple(12 * math.log2(n / 8) for n in range(8, 17))),
     # Bohlen-Pierce (equal tempered): 13 steps in a tritave (3:1, 19.02 semitones)
     equal_temperament("Bohlen-Pierce", 13, 12 * math.log2(3)),
 )}

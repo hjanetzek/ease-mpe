@@ -51,6 +51,7 @@ from . import calibration as cal
 from . import expression as ex
 from . import pads as pd
 from . import scaler as sc
+from . import tunings as tn
 from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
@@ -64,7 +65,7 @@ SAMPLES = 4096
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
-DISPLAY_KEYS = ("touch_rings", "touch_ring_labels", "hands_show_degrees")
+DISPLAY_KEYS = ("touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents")
 """Settings only the surfaces' drawing reads: changing them keeps the held notes."""
 CHANNEL_KEYS = ("mode", "master", "member_count", "member_channels", "exclude_channels", "channel",
                 "send_config", "bend_range", "master_bend_range", "channel_bend_range")
@@ -177,9 +178,17 @@ class Instrument:
     def _build(self) -> None:
         s = self.settings
         in_key = s.layout == IN_KEY
-        scaler = sc.Scaler(sc.SCALES[s.scale], s.tonic, s.octave, s.row_offset, s.row_unit,
+        scale = tn.find_scale(s.scale, s)
+        scaler = sc.Scaler(scale, s.tonic, s.octave, s.row_offset, s.row_unit,
                            sc.STEPS if in_key else sc.SEMITONES)
-        self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside)
+        retuning = tn.retuning(s, s.tonic)
+        # A scale with its own pitches (17-TET, a Scala scale) isn't retuned; the fixed notes of
+        # the drums, the handpan and the thunder always are
+        applied = retuning is not None and (s.surface not in (SURFACE_KEYGRID, "hands") or tn.twelve_tone(scale))
+        self.tuning_note = tn.status_note(s, applied)
+        """Why the tuning doesn't play as set ("" when it does or there is none): the status line."""
+        self.grid = Keygrid(s.columns, s.rows, scaler, s.show_outside,
+                            retuning.pitch if applied and s.surface == SURFACE_KEYGRID else None)
         self.pads = pd.build_surface(s, self.aspect, self.surface_mm)
         """The pads (pads.PadSurface) on the drums, handpan and hands surfaces, None on the keygrid."""
         self.midi = make_out(self._tap, s)
@@ -517,6 +526,64 @@ class Instrument:
                 changes["member_channels"] = tuple(members)
         changes.update(more)
         return self.apply_settings(**changes)
+
+    def set_tuning(self, name: str | None = None, cents=None, period_cents: float = 1200.0,
+                   root: int | str | None = None, reference_hz: float | None = None, scl: str | None = None,
+                   use: str = "auto") -> Settings:
+        """A host's own tuning, as data (doc/EMBEDDING.md "Tunings"): ``cents`` the pitches of a
+        period from the 1/1 in cents (the first 0 may be left out; ascending), ``period_cents``
+        the period; or ``scl`` the text of a Scala file. ``name`` names it (default: the Scala
+        file's description, else "host"). ``use``: "tuning" (12 pitches: retune the 12 keys),
+        "scale" (the keygrid's and the hands' scale), "auto" (a tuning with 12 pitches, else a
+        scale). ``root``: the MIDI note of the 1/1 (None: the tonic); ``reference_hz``: A4.
+        Saved in the state (host_tuning, host_tuning_name). Without data: select a tuning by
+        name (``set_tuning("pythagorean")``); ``set_tuning()``: back to 12-TET, the host's tuning
+        dropped. SettingsError for bad data."""
+        with self.lock:
+            if cents is None and scl is None:
+                if name is None or name == tn.EQUAL:
+                    changes = {"tuning": tn.EQUAL, "tuning_root": root, "tuning_reference_hz": reference_hz,
+                               "host_tuning": (), "host_tuning_name": ""}
+                    if self.settings.host_tuning and self.settings.scale == self.settings.host_tuning_name:
+                        changes["scale"] = Settings().scale
+                    return self.apply_settings(**changes)
+                return self.apply_settings(tuning=name, tuning_root=root, tuning_reference_hz=reference_hz)
+            try:
+                if scl is not None:
+                    tuning = tn.parse_scl(scl, name or "host", "host")
+                    if name is None and tuning.description:
+                        tuning = tn.Tuning(" ".join(tuning.description.split())[:60], tuning.steps)
+                else:
+                    values = [float(c) for c in cents]
+                    if values and abs(values[0]) < 1e-9:
+                        values = values[1:]
+                    tuning = tn.Tuning(name or "host", tuple(values) + (float(period_cents),))
+            except (tn.TuningError, TypeError, ValueError) as ex:
+                raise SettingsError(f"set_tuning: {ex}") from None
+            if use not in ("auto", "tuning", "scale"):
+                raise SettingsError("set_tuning: use auto, tuning or scale")
+            as_tuning = use == "tuning" or (use == "auto" and tuning.retuning)
+            changes = {"host_tuning": tuning.steps, "host_tuning_name": tuning.name, "tuning_root": root,
+                       "tuning_reference_hz": reference_hz}
+            if as_tuning:
+                changes["tuning"] = tuning.name
+            else:
+                changes["scale"] = tuning.name
+                if self.settings.tuning == self.settings.host_tuning_name:
+                    changes["tuning"] = tn.EQUAL
+            return self.apply_settings(**changes)
+
+    def tuning_info(self) -> dict:
+        """The tuning for the dump and a host: its pitches (tunings.Tuning.info), the root, the
+        reference, whether it is applied, the status note."""
+        with self.lock:
+            s = self.settings
+            try:
+                t = tn.find(s.tuning, s)
+            except tn.TuningError as ex:
+                return {"name": s.tuning, "error": str(ex)}
+            return dict(t.info(), root=s.tuning_root, reference_hz=s.tuning_reference_hz,
+                        applied=": not applied" not in self.tuning_note, note=self.tuning_note)
 
     def to_dict(self) -> dict:
         """The whole state, versioned (Settings.state), JSON-safe: for snapshots."""
@@ -969,6 +1036,7 @@ class Instrument:
                           + marks.get(lit.get((p.index, 0), ""), "") for p in self.pads.pads]]
                 state = {"settings": self.settings.as_dict(), "zone": self.midi.zone(), "surface": self.surface,
                          "aspect": self.aspect, "cells": cells, "touches": self.touches_info(),
+                         "tuning": self.tuning_info(),
                          "midi": [f"{h}  {d}" for h, d in self.midi_log]}
                 if self.pads.kind == "hands":
                     state["hands"] = dict(self.pads.fit, surface_mm=self.surface_mm, mm_source=self.mm_source,
@@ -986,7 +1054,7 @@ class Instrument:
                 rows.append(line)
             return {"settings": self.settings.as_dict(),
                     "zone": self.midi.zone(), "surface": self.surface,
-                    "cells": rows,
+                    "cells": rows, "tuning": self.tuning_info(),
                     "touches": self.touches_info(),
                     "midi": [f"{h}  {d}" for h, d in self.midi_log]}
 

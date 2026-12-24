@@ -181,6 +181,8 @@ class Pad:
     where the centre line through the pad's centre leaves it), and the half width across it. The
     expression's distance e is then the position along it (0 at the near end, 1 at the far end)
     and the bend comes from the move across it; None: from the centre."""
+    cents: float = 0.0
+    """The tuning's deviation from 12-TET in cents (tunings.py; the display), 0 without one."""
 
     @property
     def pitch(self) -> float:
@@ -242,7 +244,7 @@ class Pad:
                 "degree": self.degree, "group": self.group,
                 "vertices": [dict(zip("xy", self.surface_point(x, y))) for x, y in self.vertices],
                 "action": self.action, "ccs": list(self.ccs), "ccChannel": self.cc_channel, "preset": self.preset,
-                "axis": self._axis_ends()}
+                "axis": self._axis_ends(), "cents": round(self.cents, 2)}
 
     def _axis_ends(self) -> dict | None:
         """The slide's near and far ends in surface units (x0, y0, x1, y1; the drawing's gradient)
@@ -1001,9 +1003,11 @@ def hands_surface(settings, aspect: float, surface_mm: float | None = None) -> P
     bottom; pads in the order row, hand (left, right), finger (thumb .. little): the index is
     row * 10 + hand * 5 + finger (piano fingering minus 1). ``surface_mm``: the surface's height
     in mm (for a calibration)."""
-    from .scaler import SCALES, STEPS, Scaler
-    scale = SCALES[settings.scale]
+    from .scaler import STEPS, Scaler
+    from .tunings import find_scale, retuning, twelve_tone
+    scale = find_scale(settings.scale, settings)
     scaler = Scaler(scale, settings.tonic, settings.octave, 0.0, STEPS, STEPS)
+    tuning = retuning(settings, settings.tonic) if twelve_tone(scale) else None
     requested = settings.hands_rows
     offset = row_offset_degrees(scale, settings.hands_row_offset)
     per_row = hands_degrees(settings.hands_assign, scale.degrees)
@@ -1036,18 +1040,19 @@ def hands_surface(settings, aspect: float, surface_mm: float | None = None) -> P
             for f in range(5):
                 x, y, rx, ry, a = rows_fields[r][5 * h + f]
                 degree = per_row[h][f] + r * offset
-                value = scaler.note(0, degree)
+                nominal = scaler.note(0, degree)
+                value = tuning.pitch(nominal) if tuning is not None else nominal
                 note = round(value)
                 detune = round((value - note) * 10000)
                 if not 0 <= note <= 127:
                     note, detune = None, 0
                 index = degree % scale.degrees
                 role = "silent" if note is None else ("tonic" if index == 0 else "scale")
-                label = note_name(value) if note is not None else ""
+                label = note_name(nominal) if note is not None else ""
                 indices.append(len(pads))
                 pads.append(Pad(len(pads), note, ox + pitch * x, oy + pitch * (y + offsets[r]), pitch * rx,
                                 pitch * ry, a, SHAPE_ELLIPSE, 0.0, KIND_FINGER, label, role, True, False, detune,
-                                index, len(groups)))
+                                index, len(groups), cents=(value - nominal) * 100 if note is not None else 0.0))
             groups.append({"row": r, "hand": HAND_NAMES[h], "fields": indices,
                            "points": [(pads[i].cx, pads[i].cy) for i in indices],
                            "margin": pitch * HANDS_OUTLINE, "band": pitch * 0.5})
@@ -1311,14 +1316,43 @@ def build_surface(settings, aspect: float, surface_mm: float | None = None) -> P
     """The pads of the settings' surface (None for the keygrid); ``surface_mm``: the surface's
     height in mm (the hands' calibration)."""
     if settings.surface == "drums":
-        return drum_surface(settings, aspect)
+        return retune_pads(drum_surface(settings, aspect), settings, settings.tonic)
     if settings.surface == "handpan":
-        return handpan_surface(settings, aspect)
+        surface = handpan_surface(settings, aspect)
+        ding = next((p.note for p in surface.pads if p.kind == KIND_DING and p.note is not None), None)
+        return retune_pads(surface, settings, settings.tonic if ding is None else ding % 12)
     if settings.surface == "hands":
-        return hands_surface(settings, aspect, surface_mm)
+        return hands_surface(settings, aspect, surface_mm)  # retuned with its scale (a 12-tone one)
     if settings.surface == "thunder":
-        return thunder_surface(settings, aspect)
+        surface = thunder_surface(settings, aspect)
+        return retune_pads(surface, settings, surface.fit["tonic"])
     return None
+
+
+def retune_pads(surface: PadSurface, settings, tonic: float) -> PadSurface:
+    """The tuning (tunings.py) on fixed notes (the drums, the handpan, the thunder): each note
+    pad keeps its MIDI note and starts with the bend to its tuned pitch (``detune``); an offset
+    beyond a semitone (a far root, the concert pitch) moves the note by its whole semitones, the
+    rest stays the detune (at most a semitone either way: model.c's range)."""
+    from .tunings import retuning
+    tuning = retuning(settings, tonic)
+    if tuning is None:
+        return surface
+    for p in surface.pads:
+        if p.action != ACTION_NOTE or p.note is None:
+            continue
+        offset = tuning.offset(p.note)
+        note = p.note
+        rest = offset
+        if abs(offset) > 1 + 1e-9:
+            whole = round(offset)
+            note, rest = note + whole, offset - whole
+        p.cents = offset * 100
+        if 0 <= note <= 127:
+            p.note, p.detune = note, round(rest * 10000)
+        else:
+            p.note, p.detune, p.role = None, 0, "silent"
+    return surface
 
 
 def scale_names() -> list[str]:

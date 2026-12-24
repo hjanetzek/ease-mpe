@@ -109,6 +109,31 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 Lists come as tuples (`as_dict()` gives lists); `member_channels` / `exclude_channels` also take a
 text such as `"1,2,5-9"` (0-based).
 
+### Tunings
+
+A tuning retunes the 12 keys through each note's initial bend (README "Tunings"; tunings.py).
+The settings `tuning` (a name of `tunings.tuning_names()`, "file:PATH"), `tuning_root` (the MIDI
+note of the 1/1, None: the tonic), `tuning_reference_hz` (A4, None: 440) and `tuning_show_cents`
+(display only) select one; a host gives its own as data:
+
+```python
+inst.set_tuning("zyn just", cents=[0, 111.73, 203.91, 315.64, 386.31, 498.04, 590.22, 701.96,
+                                   813.69, 884.36, 1017.6, 1088.27], period_cents=1200, root=60)
+inst.set_tuning(scl=open("slendro.scl").read(), use="scale")  # a Scala file's text
+inst.set_tuning("pythagorean")   # select a known one
+inst.set_tuning()                # back to 12-TET (the host's tuning dropped)
+inst.tuning_info()               # name, cents, root, reference_hz, applied, note (status)
+```
+
+`cents`: the pitches of a period from the 1/1 (the leading 0 may be left out), ascending;
+`use`: "auto" (12 pitches: the tuning; else the keygrid's and the hands' scale), "tuning",
+"scale". It is stored in the settings (`host_tuning`: the pitches above the 1/1 with the period
+last, as in a Scala file; `host_tuning_name`), so `to_dict` carries it (state version 9) and
+`tuning` / `scale` name it. One host tuning at a time; SettingsError for bad data. The
+instrument's `tuning_note` (also in the bridge's `statusText`) says when it isn't applied (a
+scale with its own pitches) or can't be (channel mode: one bend). The native engine needs nothing:
+the table carries the tuned pitches (the cells' and rows' float notes, the pads' detune).
+
 ## Output modes
 
 **`mpe`**: a member channel per note (MPE v1.0).
