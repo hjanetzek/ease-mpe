@@ -389,6 +389,9 @@ _Static_assert(sizeof(easempe_table) == (sizeof(void *) == 8 ? 368 : _Alignof(do
 _Static_assert(offsetof(easempe_table, expression) % sizeof(void *) == 0, "easempe_table.expression: aligned");
 _Static_assert(offsetof(easempe_table, pad_extras) % sizeof(void *) == 0, "easempe_table.pad_extras: aligned");
 _Static_assert(sizeof(easempe_pad_extra) == 232, "easempe_pad_extra: size");
+_Static_assert(offsetof(easempe_table, glide) == offsetof(easempe_table, pad_extras) + sizeof(void *),
+               "easempe_table.glide: took reserved space");
+_Static_assert(sizeof(easempe_glide) == 1104, "easempe_glide: size");
 _Static_assert(sizeof(easempe_touch_state) == 144, "easempe_touch_state: ABI 2 size");
 _Static_assert(offsetof(easempe_touch_state, pitch) == 72, "easempe_touch_state: extra took reserved space");
 _Static_assert(sizeof(easempe_device_info) == 472, "easempe_device_info: ABI 2 size");
@@ -663,6 +666,95 @@ double pad_bend(const easempe_pad_settings *s, const easempe_pad *p, const easem
     }
     delta = delta < -1.0 ? -1.0 : delta > 1.0 ? 1.0 : delta;  /* Python's max(-1, min(1, delta)) */
     return s->bend_range * delta;
+}
+
+/* ---- Glide steps (glide.py) ---------------------------------------------------------------- */
+
+#define GLIDE_DEAD_ZONE 0.2
+
+static double glide_shape(double t, double m)
+{
+    if (m >= 1.0)
+        return t < 0.5 ? 0.0 : 1.0;
+    if (m <= 0.0)
+        return t;
+    double x = t <= 0.5 ? t : 1.0 - t;
+    double z = GLIDE_DEAD_ZONE * (1.0 - m);
+    if (x > z) {
+        double u = (x - z) / (0.5 - z);
+        x = z + (0.5 - z) * pow(u, 1.0 / (1.0 - m));
+    }
+    return t <= 0.5 ? x : 1.0 - x;
+}
+
+double glide_quantize(const easempe_glide *g, double p, double ref, int64_t *index)
+{
+    int32_t n = g->step_count;
+    double rel = p - ref;
+    int64_t octave = (int64_t)floor(rel / g->period);
+    double r = rel - (double)octave * g->period;
+    if (r >= g->period) {
+        r -= g->period;
+        octave += 1;
+    }
+    if (r < 0.0)
+        r = 0.0;
+    int32_t i = n - 1;
+    while (i > 0 && g->steps[i] > r)
+        i--;
+    double lo = g->steps[i];
+    double hi = i + 1 < n ? g->steps[i + 1] : g->period;
+    double t = (r - lo) / (hi - lo);
+    double f = glide_shape(t, g->magnet);
+    *index = octave * n + i + (t >= 0.5 ? 1 : 0);
+    return ref + (double)octave * g->period + lo + f * (hi - lo);
+}
+
+/* glide.Follower(): at the touch-down */
+static void glide_start(const model_table *tab, model_touch *t, uint64_t time_us)
+{
+    const easempe_glide *g = &tab->glide;
+    t->glide = 1;
+    t->q_ref = g->relative ? t->pitch : g->reference;
+    t->q_out = t->pitch;
+    glide_quantize(g, t->pitch, t->q_ref, &t->q_index);
+    t->q_rate = 0.0;
+    t->q_time = time_us;
+}
+
+/* glide.Follower.follow: the pitch played for the slide's pitch p */
+static double glide_follow(const model_table *tab, model_touch *t, double p, uint64_t time_us)
+{
+    const easempe_glide *g = &tab->glide;
+    int64_t index;
+    double target = glide_quantize(g, p, t->q_ref, &index);
+    double dt = (double)(int64_t)(time_us - t->q_time) / 1000.0;
+    t->q_time = time_us;
+    if (index != t->q_index) {
+        t->q_index = index;
+        t->q_rate = g->slew_ms > 0 ? fabs(target - t->q_out) / g->slew_ms : 0.0;
+    }
+    if (t->q_rate > 0) {
+        double step = dt > 0 ? t->q_rate * dt : 0.0;
+        double d = target - t->q_out;
+        if (fabs(d) <= step) {
+            t->q_out = target;
+            t->q_rate = 0.0;
+        } else if (d > 0) {
+            t->q_out = t->q_out + step;
+        } else {
+            t->q_out = t->q_out - step;
+        }
+    } else {
+        t->q_out = target;
+    }
+    return t->q_out;
+}
+
+/* Instrument._pad_bends: the pad's pitch follows the slide */
+static int pad_bends(const easempe_pad_settings *ps, const easempe_pad_extra *x)
+{
+    return pad_slides(x) ? ps->slide_bend_range != 0 : ps->bend_mode != EASEMPE_PAD_BEND_OFF;
 }
 
 /* ---- The instrument (instrument.py) -------------------------------------------------------- */
@@ -972,6 +1064,8 @@ static int pad_down(model *m, int32_t id, double x, double y, int from_device, u
     t.down_time_us = time_us;
     t.z = -1;
     t.z_level = -1;
+    if (tab->has_glide && pad_bends(ps, ex))
+        glide_start(tab, &t, time_us);
     int32_t pressure;
     z_apply(tab, &t, raw, time_us, 1, &t.timbre, &pressure, &extra);
     t.pressure = pressure == NONE ? 0 : pressure;
@@ -1008,8 +1102,13 @@ static void pad_move(model *m, model_touch *t, double x, double y, const model_r
     }
     t->timbre = pad_timbre(ps, e);
     double semitones = p->detune / 10000.0 + pad_bend(ps, p, ex, t->u0, t->r0, t->expression0, lx, ly, e);
-    t->pitch = (double)t->note + semitones;
-    t->bend = model_bend_value(semitones, m->bend_range);
+    if (t->glide) {
+        t->pitch = glide_follow(tab, t, (double)t->note + semitones, time_us);
+        t->bend = model_bend_value(t->pitch - t->note, m->bend_range);
+    } else {
+        t->pitch = (double)t->note + semitones;
+        t->bend = model_bend_value(semitones, m->bend_range);
+    }
     int32_t extra = ps->angle_cc != EASEMPE_NONE ? pad_angle_value(t->angle) : NONE;
     int32_t pressure;
     z_apply(tab, t, raw, time_us, 0, &t->timbre, &pressure, &extra);
@@ -1063,6 +1162,8 @@ static int touch_down(model *m, int32_t id, double x, double y, int from_device,
     t.down_time_us = time_us;
     t.z = -1;
     t.z_level = -1;
+    if (tab->has_glide)
+        glide_start(tab, &t, time_us);
     int32_t pressure, extra = NONE;
     z_apply(tab, &t, raw, time_us, 1, &t.timbre, &pressure, &extra);
     t.pressure = pressure == NONE ? 0 : pressure;
@@ -1097,6 +1198,8 @@ static int touch_move(model *m, int32_t id, double x, double y, const model_raw 
         return 1;
     }
     t->pitch = pitch_at(m, t, x * tab->columns - 0.5);
+    if (t->glide)
+        t->pitch = glide_follow(tab, t, t->pitch, time_us);
     t->bend = model_bend_value(t->pitch - t->note, m->bend_range);
     t->timbre = timbre_at(m, t, (1 - y) * tab->rows);
     int32_t pressure, extra = NONE;
@@ -1310,6 +1413,19 @@ model_table *model_table_copy(const easempe_table *src, int *err)
             ps->angle_cc != EASEMPE_NONE)
             return NULL;  /* one extra controller */
     }
+    const easempe_glide *g = src->glide;
+    if (g != NULL) {
+        if (g->size != sizeof(easempe_glide) || g->step_count < 1 || g->step_count > EASEMPE_GLIDE_MAX_STEPS ||
+            (g->relative != 0 && g->relative != 1) || !isfinite(g->reference) ||
+            !(g->period > 0 && isfinite(g->period)) || !(g->magnet >= 0 && g->magnet <= 1) ||
+            !(g->slew_ms >= 0 && g->slew_ms <= 1000) || g->steps[0] != 0.0)
+            return NULL;
+        for (int32_t i = 1; i < g->step_count; i++)
+            if (!(g->steps[i] > g->steps[i - 1] && isfinite(g->steps[i])))
+                return NULL;
+        if (!(g->steps[g->step_count - 1] < g->period))
+            return NULL;
+    }
     size_t ncells = (size_t)src->columns * (size_t)src->rows;
     size_t nnotes = (size_t)src->rows * (size_t)src->key_count;
     size_t nextras = npads > 0 && src->pad_extras != NULL ? npads : 0;
@@ -1334,6 +1450,11 @@ model_table *model_table_copy(const easempe_table *src, int *err)
         t->expr = *ex;
     else
         memset(&t->expr, 0, sizeof t->expr);
+    t->has_glide = g != NULL;
+    if (g != NULL)
+        t->glide = *g;
+    else
+        memset(&t->glide, 0, sizeof t->glide);
     t->pads = (easempe_pad *)(t + 1);  /* the pads first: doubles, aligned after the struct */
     easempe_pad_extra *extras = (easempe_pad_extra *)(t->pads + npads);
     t->extras = nextras > 0 ? extras : NULL;

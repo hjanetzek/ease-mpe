@@ -365,6 +365,30 @@ pointers; `easempe_sizeof("pad_extra")`). A caller of ABI 2's earlier builds lea
 space zero: no extras, as before. The pad settings' `slide_bend_range` and the touch state's
 `extra` took reserved fields (sizes unchanged).
 
+### Glide steps (`glide`, optional)
+
+`easempe_table.glide` (NULL: continuous slides) points to an `easempe_glide` (ease_mpe/glide.py,
+README "Glide steps"): `step_count` steps of a period (`steps[0]` 0, ascending, below `period`,
+at most `EASEMPE_GLIDE_MAX_STEPS` 128; uniform grids are equal steps too), the origin
+(`reference`, or with `relative` the touch-down pitch: `semitone`, `quarter`, `sixth`, `edo:N`),
+`magnet` 0..1 and `slew_ms`. Python resolves the mode (the scale's tuned degrees, a tuning's
+pitches, the EDO) into this list, so C knows no modes. On the keygrid the glide's pitch (after
+the in-tune band) and on a pad its pitch while a bend is on (`bend_mode`, a slide pad's
+`slide_bend_range`) go through `glide_quantize` (the step's interval, the magnet's curve: the
+dead zone 0.2 (1 - magnet) of the interval, then `pow(u, 1 / (1 - magnet))`) and
+`glide_follow` (the slew, advanced on the events' times as Z's low-pass); the formulas are in
+easempe.h and glide.py, the same floating point operations in the same order: byte parity
+(test_native.py's `GLIDE_VARIANTS` on every surface with explicit event times, and slew-free
+variants in the fuzz). The touch-down pitch is not moved; the touch keeps the origin, the
+nearest step, the played pitch, the slew's rate and its previous event's time (model.c
+`model_touch.q_*`).
+
+`glide` took the table's reserved space after `pad_extras` (`reserved[6 - 2 * sizeof(void *) /
+sizeof(int32_t)]`): the table's sizes stay 368 / 360 / 352 (asserted; the clang cross-target
+test checks the offset). `easempe_glide` is 1104 bytes everywhere (`easempe_sizeof("glide")`).
+A caller of ABI 2's earlier builds leaves it NULL. Tunings need nothing in C: the tuned pitches
+are the cells' and rows' float notes and the pads' `detune` (doc/ARCHITECTURE.md "Tunings").
+
 ### Expression mapping: velocity and Z (optional)
 
 Off by default (the velocity fixed, no Z). `easempe_table.expression` points to an

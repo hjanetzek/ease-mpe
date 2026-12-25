@@ -92,6 +92,16 @@ class Expression(ctypes.Structure):
                 ("reserved", ctypes.c_int32 * 8)]
 
 
+GLIDE_MAX_STEPS = 128
+
+
+class Glide(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("step_count", ctypes.c_int32), ("relative", ctypes.c_int32),
+                ("reserved0", ctypes.c_int32)] + \
+        [(name, ctypes.c_double) for name in ("reference", "period", "magnet", "slew_ms")] + \
+        [("steps", ctypes.c_double * GLIDE_MAX_STEPS), ("reserved", ctypes.c_int32 * 8)]
+
+
 class Table(ctypes.Structure):
     _fields_ = [("size", ctypes.c_uint32), ("columns", ctypes.c_int32), ("rows", ctypes.c_int32),
                 ("key_min", ctypes.c_int32), ("key_count", ctypes.c_int32), ("period_keys", ctypes.c_int32),
@@ -99,8 +109,8 @@ class Table(ctypes.Structure):
                 ("row_notes", ctypes.POINTER(ctypes.c_double)), ("settings", Settings),
                 ("surface", ctypes.c_int32), ("pad_count", ctypes.c_int32), ("pads", ctypes.POINTER(Pad)),
                 ("pad", PadSettings), ("expression", ctypes.POINTER(Expression)),
-                ("pad_extras", ctypes.POINTER(PadExtra)),
-                ("reserved", ctypes.c_int32 * (6 - ctypes.sizeof(ctypes.c_void_p) // 4))]
+                ("pad_extras", ctypes.POINTER(PadExtra)), ("glide", ctypes.POINTER(Glide)),
+                ("reserved", ctypes.c_int32 * (6 - 2 * ctypes.sizeof(ctypes.c_void_p) // 4))]
 
 
 class Transform(ctypes.Structure):
@@ -234,7 +244,7 @@ STRUCTS = {"settings": Settings, "cell": Cell, "pad": Pad, "pad_settings": PadSe
            "device_info": DeviceInfo, "device_entry": DeviceEntry, "input_event": InputEvent, "config": Config,
            "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage,
            "mapping": Mapping, "expression": Expression, "touch_input": TouchInput, "sample": Sample,
-           "pad_extra": PadExtra}
+           "pad_extra": PadExtra, "glide": Glide}
 
 
 # ---- Loading -------------------------------------------------------------------------------
@@ -371,10 +381,10 @@ def _check(result: int, what: str) -> int:
 
 # ---- The table from the Python model -----------------------------------------------------
 
-def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
-    """The C table of a ``mapper.Keygrid``, its ``Settings`` and the pads (``pads.PadSurface``,
-    None on the keygrid): (the struct, the arrays it points to, to be kept alive while it is
-    used)."""
+def build_table(grid, settings, pads=None, glide=None) -> tuple[Table, tuple]:
+    """The C table of a ``mapper.Keygrid``, its ``Settings``, the pads (``pads.PadSurface``,
+    None on the keygrid) and the glide steps (``glide.Grid``, None: off): (the struct, the arrays
+    it points to, to be kept alive while it is used)."""
     from . import scaler as sc
     columns, rows = grid.columns, grid.rows
     cells = (Cell * (columns * rows))()
@@ -431,6 +441,17 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
     expression.z_cc = settings.z_cc
     expression.z_continuous = int(settings.z_continuous)
     t.expression = ctypes.pointer(expression)
+    glide_struct = None
+    if glide is not None:
+        glide_struct = Glide()
+        glide_struct.size = ctypes.sizeof(Glide)
+        glide_struct.step_count = len(glide.steps)
+        glide_struct.relative = 1 if glide.reference is None else 0
+        glide_struct.reference = 0.0 if glide.reference is None else glide.reference
+        glide_struct.period, glide_struct.magnet, glide_struct.slew_ms = glide.period, glide.magnet, glide.slew_ms
+        for i, step in enumerate(glide.steps):
+            glide_struct.steps[i] = step
+        t.glide = ctypes.pointer(glide_struct)
     t.surface = 0
     pad_array = extras = None
     if pads is not None and settings.surface != SURFACE_KEYGRID:
@@ -473,7 +494,7 @@ def build_table(grid, settings, pads=None) -> tuple[Table, tuple]:
         ps.hit_scale, ps.hit_max = pads.hit_scale, pads.hit_max
         ps.timbre_margin = pads.timbre_margin
         ps.slide_bend_range = settings.thunder_feather_bend
-    return t, (cells, notes, pad_array, expression, extras)
+    return t, (cells, notes, pad_array, expression, extras, glide_struct)
 
 
 SOURCE_CODES = {"pressure": 1, "size": 2, "minor": 3, "area": 4}
@@ -643,8 +664,8 @@ class NativeEngine:
         except Exception:  # noqa: BLE001 - interpreter shutdown
             pass
 
-    def set_table(self, grid, settings, pads=None) -> None:
-        table, keep = build_table(grid, settings, pads)
+    def set_table(self, grid, settings, pads=None, glide=None) -> None:
+        table, keep = build_table(grid, settings, pads, glide)
         _check(self._lib.easempe_set_table(self.handle, ctypes.byref(table)), "set_table")
 
     def set_transform(self, transform: Transform | None = None, **kwargs) -> None:

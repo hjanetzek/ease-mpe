@@ -64,7 +64,7 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "hands_assign", "hands_row_offset", "hands_rows", "hands_size", "hands_spread", "hands_arc",
                 "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan",
                 "thunder_preset", "thunder_hex_cc", "thunder_button_cc", "thunder_feather_bend", "thunder_hit_scale",
-                "tuning", "tuning_root", "tuning_reference_hz")
+                "tuning", "tuning_root", "tuning_reference_hz", "glide_quantize", "glide_magnet", "glide_slew_ms")
 
 
 NO_CHANNEL = -1
@@ -230,6 +230,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the concert pitch, A4 in Hz (default 440)")
     tg.add_argument("--tuning-cents", action="store_true",
                     help="show the tuned pitches' deviation from 12-TET on the cells and pads (\"E4 −14¢\")")
+    tg.add_argument("--glide-quantize", default=d.glide_quantize, metavar="MODE",
+                    help="glide steps (README \"Glide steps\"): a slide's pitch (the keygrid's glide, the pads' "
+                         "bends, the feathers) snaps to off, scale, semitone, quarter, sixth, edo:N (from the "
+                         "touch-down pitch), tuning or tuning:NAME (e.g. \"tuning:shruti 22\")")
+    tg.add_argument("--glide-magnet", type=float, default=d.glide_magnet,
+                    help="glide steps: the pull, 1 hard steps .. 0 continuous (softer: a small vibrato on a step "
+                         "passes)")
+    tg.add_argument("--glide-slew-ms", type=float, default=d.glide_slew_ms,
+                    help="glide steps: ms from step to step (0..50)")
     tg.add_argument("--list-tunings", action="store_true",
                     help="list the tunings and the scales (built-in, the user's .scl files) and quit")
     e = p.add_argument_group("expression")

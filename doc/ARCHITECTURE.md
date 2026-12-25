@@ -40,6 +40,7 @@ window drives.
 |---|---|
 | `scaler.py` | `Scale` (float offsets, last = period; interpolated fractional degrees), `Scaler` (tonic, octave, row offset with an explicit unit: scale steps or semitones; key unit: steps = in-key layout, semitones = chromatic), roles TONIC / IN_SCALE / OUTSIDE, built-in scales incl. 17-TET, 19-TET, Bohlen-Pierce |
 | `tunings.py` | tunings (README "Tunings"): `Tuning` (Scala-style cents, the period last), the Scala parser, the built-in retunings (just, Pythagorean, meantone, Werckmeister III, Kirnberger III, maqam Rast / Bayati), the library (built-in, `$XDG_DATA_HOME/ease-mpe/tunings/*.scl`, `file:PATH`, the host's), `Retuning` (a 12-TET pitch → the tuned pitch on a root, the concert pitch), `find_scale` (a scale setting naming a tuning), the status note |
+| `glide.py` | glide steps (README "Glide steps"): the grid of a `glide_quantize` mode (`Grid`: the steps of a period, the origin or relative), `quantize` (the step's interval, the magnet's curve with the dead zone), `Follower` (a touch's origin, step and slew on the events' times); model.c `glide_quantize` / `glide_follow`, `easempe_table.glide` |
 | `expression.py` | the expression mapping of the contact values: the source's raw value (pressure, touch major / minor, area), the input range, Z's low-pass, the curve, the output range; the velocity, `ZFollower`; `--map` specs (`parse_map`, `describe_map`) |
 | `pads.py` | the pad surfaces: `Pad` (centre, half axes, rotation, shape: rect / ellipse / rounded; note, label, role), `PadSurface` (hit test, the scripted touches' points), the drum grid, the handpan (scales, zigzag, ding / ring / bottom / shoulder), the hands (`HandGeometry`, turned rows in a V, the calibration's geometry and point assignment, the notes per assignment and row offset), the expression (distance, angle, CC74, velocity, bend) |
 | `calibration.py` | the hands' calibration: `HandCalibration` (three touches held still, averaged; the overlay's preview), Qt-free, clock-injected |
@@ -98,6 +99,11 @@ that stops near a centre lands in tune. The cost: vibrato narrower than the half
 swallowed; `--in-tune 0` gives fully linear bends (and `--in-tune 0.1` a compromise).
 
 The bend is 14-bit relative to the Note On's note with the zone's bend range (±48), clamped.
+
+**Glide steps** (glide.py, off by default): the glide's pitch, after the in-tune band, goes
+through the touch's `glide.Follower`: snapped to the grid with the magnet's curve, slewed from
+step to step on the events' times; the bend is the result minus the Note On's note. The pads do
+the same with their pitch while a bend is on. C: the same functions on `easempe_table.glide`.
 
 **Y → CC74.** `drag`: 64 at touch-down, ±64 per `y_drag_range` cell heights (clamped).
 `absolute`: the position in the landing cell's row, 0 at the bottom, 127 at the top (clamped

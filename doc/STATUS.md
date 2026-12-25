@@ -10,6 +10,13 @@
   (raw cents or Scala text; saved, state version 9), ctl `tunings` / `tuning`. No C change (the
   tuned pitches go in the table's float notes and the pads' detune); parity variants on every
   surface. Open: playing it; `.kbm` keyboard mappings; zynthian pushing its scales.
+- **Glide steps** (branch `tunings`, after the tunings; README "Glide steps"): `glide_quantize`
+  off / scale / semitone / quarter / sixth / edo:N / tuning / tuning:NAME (built-in `shruti 22`),
+  `glide_magnet` (1 hard .. 0 continuous, a dead zone for vibrato), `glide_slew_ms` (on the event
+  times); the keygrid's glide, the pads' bends, the feathers. C: `easempe_table.glide` in the
+  reserved space (ABI 2, sizes kept), byte parity with explicit times on every surface. State
+  version 10. Open: playing it (which magnet / slew feel right on the Duet; whether a stopped
+  finger mid-slew needs a timer).
 - **Thunder layout** (branch `thunder`, not merged, not played yet): `--mode thunder`, the layout
   of the Buchla Thunder overlay for the Sensel Morph (README "Thunder layout"): 34 polygon keys
   measured from the overlay's "Default Note Numbers" picture, letterboxed (586:340); the feathers

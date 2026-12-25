@@ -138,7 +138,7 @@ size_t easempe_sizeof(const char *name)
         {"stats", sizeof(easempe_stats)}, {"midi_message", sizeof(easempe_midi_message)},
         {"mapping", sizeof(easempe_mapping)}, {"expression", sizeof(easempe_expression)},
         {"touch_input", sizeof(easempe_touch_input)}, {"sample", sizeof(easempe_sample)},
-        {"pad_extra", sizeof(easempe_pad_extra)},
+        {"pad_extra", sizeof(easempe_pad_extra)}, {"glide", sizeof(easempe_glide)},
     };
     for (size_t i = 0; name != NULL && i < sizeof sizes / sizeof sizes[0]; i++)
         if (strcmp(name, sizes[i].name) == 0)

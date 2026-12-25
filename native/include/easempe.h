@@ -255,6 +255,33 @@ typedef struct easempe_expression {
     int32_t reserved[8];
 } easempe_expression;
 
+/* Glide steps (ease_mpe/glide.py; easempe_table.glide, NULL: continuous): a slide's pitch p (the
+ * keygrid's glide after the in-tune band; a pad's pitch while its bend is on: bend_mode, or a
+ * slide pad's slide_bend_range) goes to a grid of steps. The origin o is `reference`, or the
+ * touch-down pitch if `relative`. rel = p - o, k = floor(rel / period), r = rel - k period (r >=
+ * period: r -= period, k++; r < 0: r = 0); i the last step with steps[i] <= r (i >= 0), lo =
+ * steps[i], hi = steps[i + 1] (i the last: period), t = (r - lo) / (hi - lo); the pitch
+ * o + k period + lo + f(t) (hi - lo), the nearest step k n + i + (t >= 0.5). f with the magnet m:
+ * m >= 1: t < 0.5 ? 0 : 1; m <= 0: t; else x = min(t, 1 - t) (t <= 0.5: t), z = 0.2 (1 - m), if
+ * x > z: x = z + (0.5 - z) pow((x - z) / (0.5 - z), 1 / (1 - m)); f = t <= 0.5 ? x : 1 - x.
+ * The slew: at the touch-down out = the pitch, its nearest step, rate 0. At a move (dt the ms
+ * since the touch's previous event): a new nearest step sets rate = |target - out| / slew_ms
+ * (slew_ms 0: rate 0); with rate > 0 out moves towards the target by rate dt (reaching it: out =
+ * target, rate 0), else out = target. The bend is out - note. The touch-down pitch is not moved. */
+#define EASEMPE_GLIDE_MAX_STEPS 128
+typedef struct easempe_glide {
+    uint32_t size;              /* sizeof(easempe_glide) */
+    int32_t step_count;         /* n: 1..EASEMPE_GLIDE_MAX_STEPS */
+    int32_t relative;           /* 1: the origin is the touch-down pitch; 0: reference */
+    int32_t reserved0;
+    double reference;           /* the origin's pitch (MIDI note, float) unless relative */
+    double period;              /* semitones, > 0 */
+    double magnet;              /* 0..1 */
+    double slew_ms;             /* 0..1000 */
+    double steps[EASEMPE_GLIDE_MAX_STEPS];  /* steps[0] = 0, ascending, < period */
+    int32_t reserved[8];
+} easempe_glide;
+
 typedef struct easempe_table {
     uint32_t size;              /* sizeof(easempe_table) */
     int32_t columns;            /* 1..EASEMPE_MAX_COLUMNS */
@@ -273,7 +300,8 @@ typedef struct easempe_table {
     const easempe_expression *expression;  /* NULL: none (took reserved space of ABI 2's first build) */
     const easempe_pad_extra *pad_extras;   /* EASEMPE_SURFACE_PADS: NULL, or pad_count entries (took
                                             * reserved space: the sizes stay per data model) */
-    int32_t reserved[6 - sizeof(void *) / sizeof(int32_t)];
+    const easempe_glide *glide;            /* NULL: no glide steps (took reserved space) */
+    int32_t reserved[6 - 2 * sizeof(void *) / sizeof(int32_t)];
 } easempe_table;
 
 /* ---- Coordinates --------------------------------------------------------------------------- */

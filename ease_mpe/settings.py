@@ -62,15 +62,15 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 9
+STATE_VERSION = 10
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
 "area", z_*); 5: the touches' expression rings (touch_rings, touch_ring_labels); 6: the hands surface
 (hands_*); 7: the hands turned and fanned (hands_rotate, hands_row_fan), hands_spread the gap
 between the hands, the calibration in mm; 8: the thunder layout (thunder_*); 9: the tunings (tuning, tuning_root,
-tuning_reference_hz, tuning_show_cents, host_tuning, host_tuning_name; scale may name a tuning).
-An older state gets the newer keys' defaults."""
+tuning_reference_hz, tuning_show_cents, host_tuning, host_tuning_name; scale may name a tuning); 10: the glide steps (glide_quantize, glide_magnet,
+glide_slew_ms). An older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -294,6 +294,16 @@ class Settings:
     period (as in a Scala file); empty: none. Named host_tuning_name, usable as ``tuning`` (12
     pitches) or ``scale``."""
     host_tuning_name: str = ""
+    glide_quantize: str = "off"
+    """Glide steps (glide.py, README "Glide steps"): a slide's pitch (the keygrid's glide, the
+    pads' bends, the feathers' bend) snaps to a grid: "off" (continuous), "scale" (its degrees),
+    "semitone", "quarter", "sixth", "edo:N" (from the touch-down pitch), "tuning" (the tuning's
+    pitches), "tuning:NAME" (any tuning's, e.g. "tuning:shruti 22")."""
+    glide_magnet: float = 1.0
+    """The grid's pull, 0..1: 1 hard steps (fretted), lower softer (a dead zone around each step
+    lets a small vibrato through), 0 continuous."""
+    glide_slew_ms: float = 10.0
+    """The move from step to step, ms (0..50; 0: a jump), on the events' times."""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -392,6 +402,15 @@ class Settings:
             tn.check_settings(self)
         except (tn.TuningError, ScaleError) as ex:
             raise SettingsError(str(ex)) from None
+        from .glide import GlideError, check as check_glide
+        try:
+            check_glide(self.glide_quantize, self)
+        except GlideError as ex:
+            raise SettingsError(str(ex)) from None
+        if not 0 <= self.glide_magnet <= 1:
+            raise SettingsError("glide_magnet: 0..1")
+        if not 0 <= self.glide_slew_ms <= 50:
+            raise SettingsError("glide_slew_ms: 0..50 ms")
         if self.tuning_root is not None and not 0 <= self.tuning_root <= 127:
             raise SettingsError("tuning_root: a note 0..127, or none (the tonic)")
         if self.tuning_reference_hz is not None and not 300 <= self.tuning_reference_hz <= 600:
@@ -630,6 +649,14 @@ def _convert(key: str, value):
             return int(value)
         if key in ("scale", "tuning"):
             return _tuning_name(value)
+        if key == "glide_quantize":
+            text = str(value).strip()
+            head, sep, rest = text.partition(":")
+            if sep and head.lower() == "tuning":
+                return "tuning:" + _tuning_name(rest)
+            return text.lower().replace(" ", "")
+        if key in ("glide_magnet", "glide_slew_ms"):
+            return float(value)
         if key == "host_tuning_name":
             return str(value).strip()
         if key == "host_tuning":

@@ -321,6 +321,40 @@ The built-in tunings (`--list-tunings` shows each one's cents from 12-TET):
 - A host gives its own tunings as data (doc/EMBEDDING.md "Tunings"); `ease-mpe-ctl tunings`
   lists them, `ease-mpe-ctl set tuning=pythagorean tuning_root=D4` sets one.
 
+### Glide steps
+
+While a finger slides (the keygrid's glide, the pads' bends `--pad-bend`, the thunder feathers'
+bend across), the pitch can **snap to a grid of steps** instead of moving continuously
+(`--glide-quantize`, "Glide steps" in the bar; saved; `ease-mpe-ctl set glide_quantize=quarter`):
+
+| mode | steps | from |
+|---|---|---|
+| `off` | none: continuous (the default) | |
+| `semitone`, `quarter`, `sixth` | 12, 24, 36 per octave | the touch-down pitch |
+| `edo:N` | N equal steps per octave (1..96: `edo:22`, `edo:31`, `edo:53`) | the touch-down pitch |
+| `scale` | the scale's degrees (also 17-TET, Bohlen-Pierce, a Scala scale), tuned as played | the tonic |
+| `tuning` | the tuning's 12 pitches (12-TET: semitones) | the tuning's root |
+| `tuning:NAME` | any tuning's pitches, e.g. `tuning:shruti 22` (the 22 shrutis), `tuning:file:PATH` | the tuning's root |
+
+The equal grids count from the struck note, so a slide steps through its own subdivisions (a
+quarter tone above a just-tuned E is a quarter tone above that E); the scale and the tunings are
+absolute. The note always starts as struck; a note off an absolute grid (an out-of-scale cell
+with `scale`) goes to the grid on its first move.
+
+- **The magnet** (`--glide-magnet`, 0..1, default 1): 1 hard steps, a fretted feel (the pitch
+  jumps at the middle between two steps); lower values snap softly: around each step a dead zone
+  (0.2 × (1 − magnet) of the interval each side) passes the slide unchanged, so a small vibrato
+  on a step comes through; beyond it the pitch is pulled towards the step and crosses quickly
+  in the middle (`u ** (1 / (1 − magnet))`); 0 is continuous.
+- **The slew** (`--glide-slew-ms`, 0..50, default 10): a step change moves there in that time
+  instead of jumping (no clicks). It runs on the touch events' times (as Z's smoothing): a
+  finger that stops within the slew holds the in-between pitch until its next event.
+- **With the in-tune band** (the keygrid's `--in-tune`): the band acts first (a resting finger
+  plays the cell's note), the steps act on its output; with steps finer than the cells (quarter
+  tones on a semitone grid) `--in-tune 0` lets every step through evenly.
+- **On the pads** only while a bend is on (`--pad-bend`, `--thunder-feather-bend`); the hands
+  and drums without a bend are unchanged. Channel mode steps its one bend the same way.
+
 The bar at the top holds the settings: what is played (and per surface its options), scale, tonic, layout (chromatic, or in-key: a column per
 scale degree), the row offset in semitones or scale steps, the Y mode, the octave, the MIDI mode,
 out-of-scale cells shown or hidden, snap. On narrow windows its controls wrap into more rows; on

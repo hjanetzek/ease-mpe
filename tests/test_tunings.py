@@ -16,7 +16,7 @@ from ease_mpe import tunings as tn
 from ease_mpe.instrument import Instrument
 from ease_mpe.mpe_out import bend_value
 from ease_mpe.output import RecordingOut
-from ease_mpe.settings import Settings, SettingsError
+from ease_mpe.settings import STATE_VERSION, Settings, SettingsError
 from ease_mpe.touch import DOWN, MOVE, TouchEvent
 
 JUST_THIRD = 1200 * math.log2(5 / 4)  # 386.31 cents
@@ -89,8 +89,11 @@ class BuiltinTest(unittest.TestCase):
         self.assertEqual(sum(abs(d) for d in dev["maqam rast"]), 100.0)
         self.assertEqual(dev["maqam bayati"][2], -50.0)
         for t in tn.BUILTIN.values():
-            self.assertTrue(t.retuning, t.name)
+            self.assertEqual(t.retuning, t.name != "shruti 22", t.name)
             self.assertAlmostEqual(t.period, 1200.0, places=9)
+        self.assertEqual(tn.BUILTIN["shruti 22"].size, 22)
+        self.assertNotIn("shruti 22", tn.tuning_names())
+        self.assertIn("shruti 22", tn.scale_names())
 
     def test_scales(self):
         from ease_mpe.scaler import SCALES
@@ -281,7 +284,7 @@ class HostTest(unittest.TestCase):
         self.assertEqual(len(s.host_tuning), 12)
         self.assertAlmostEqual(inst.grid.cell(4, 0).cents, 8.0)
         state = inst.to_dict()
-        self.assertEqual(state["version"], 9)
+        self.assertEqual(state["version"], STATE_VERSION)
         other = Instrument(RecordingOut())
         other.from_dict(state)
         self.assertEqual(other.settings, inst.settings)

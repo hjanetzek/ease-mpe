@@ -1316,17 +1316,28 @@ def build_surface(settings, aspect: float, surface_mm: float | None = None) -> P
     """The pads of the settings' surface (None for the keygrid); ``surface_mm``: the surface's
     height in mm (the hands' calibration)."""
     if settings.surface == "drums":
-        return retune_pads(drum_surface(settings, aspect), settings, settings.tonic)
-    if settings.surface == "handpan":
+        surface = drum_surface(settings, aspect)
+    elif settings.surface == "handpan":
         surface = handpan_surface(settings, aspect)
-        ding = next((p.note for p in surface.pads if p.kind == KIND_DING and p.note is not None), None)
-        return retune_pads(surface, settings, settings.tonic if ding is None else ding % 12)
-    if settings.surface == "hands":
+    elif settings.surface == "hands":
         return hands_surface(settings, aspect, surface_mm)  # retuned with its scale (a 12-tone one)
-    if settings.surface == "thunder":
+    elif settings.surface == "thunder":
         surface = thunder_surface(settings, aspect)
-        return retune_pads(surface, settings, surface.fit["tonic"])
-    return None
+    else:
+        return None
+    return retune_pads(surface, settings, tuning_tonic(settings, surface))
+
+
+def tuning_tonic(settings, surface: "PadSurface | None") -> float:
+    """The surface's tonic for the tuning's root (semitones above C): the handpan's ding, the
+    thunder preset's tonic, else ``tonic``."""
+    if surface is not None and surface.kind == "handpan":
+        ding = next((p.note for p in surface.pads if p.kind == KIND_DING and p.note is not None), None)
+        if ding is not None:
+            return float(ding % 12)
+    if surface is not None and surface.kind == "thunder":
+        return float(surface.fit["tonic"])
+    return settings.tonic
 
 
 def retune_pads(surface: PadSurface, settings, tonic: float) -> PadSurface:

@@ -36,6 +36,8 @@ typedef struct model_table {
     easempe_pad_settings pad;
     int32_t has_expr;           /* the table had an expression (else the velocity_source fields) */
     easempe_expression expr;
+    int32_t has_glide;          /* the table had glide steps */
+    easempe_glide glide;
 } model_table;
 
 /* A contact's raw values at an event (-1 unknown) */
@@ -76,6 +78,10 @@ typedef struct model_touch {
     double z_level;             /* Z's smoothed level, -1 none */
     uint64_t z_time;            /* the time of Z's last value */
     uint64_t down_time_us;
+    int32_t glide;              /* the glide steps follow this touch */
+    int64_t q_index;            /* the glide: the nearest step */
+    double q_ref, q_out, q_rate;  /* the origin, the pitch played, the slew's rate (semitones / ms; 0 none) */
+    uint64_t q_time;            /* the touch's previous event */
     int32_t nsent;              /* a controller pad's touch (note EASEMPE_NONE): its values, 0 silent */
     int32_t sent[3];            /* the values it sent last, NONE: none */
 } model_touch;
@@ -103,6 +109,8 @@ typedef struct model {
 long model_round(double v);
 int32_t model_bend_value(double semitones, int32_t bend_range);
 double model_glide(const model_table *t, int32_t row, double v);
+/* Glide steps (easempe_glide): the pitch p on the grid with the origin ref, *index its nearest step */
+double glide_quantize(const easempe_glide *g, double p, double ref, int64_t *index);
 double model_note_at(const model_table *t, int32_t row, int32_t key);
 
 /* Pads (ease_mpe/pads.py) */

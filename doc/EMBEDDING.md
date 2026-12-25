@@ -134,6 +134,10 @@ instrument's `tuning_note` (also in the bridge's `statusText`) says when it isn'
 scale with its own pitches) or can't be (channel mode: one bend). The native engine needs nothing:
 the table carries the tuned pitches (the cells' and rows' float notes, the pads' detune).
 
+Glide steps (`glide_quantize`, `glide_magnet`, `glide_slew_ms`; README "Glide steps") are plain
+settings; `tuning:NAME` may name the host's tuning (`host_tuning_name`), so a host's 22-step
+scale can be both the glide's grid and (with `use="scale"`) the keygrid's scale.
+
 ## Output modes
 
 **`mpe`**: a member channel per note (MPE v1.0).

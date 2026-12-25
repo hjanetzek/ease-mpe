@@ -8,7 +8,8 @@
 // curve and timbre margin); the
 // keygrid's scale, tonic, layout, row offset (and its unit), the Y mode, the octave, the MIDI mode,
 // out-of-scale cells shown or hidden, snap; the tuning (every surface: the retuning of the 12 keys,
-// its root, the cents on the labels); the touches' expression rings and their values. The
+// its root, the cents on the labels); the glide steps (the grid, the magnet, the slew); the
+// touches' expression rings and their values. The
 // controls wrap into more rows on narrow windows; every one is at least theme.touchTarget high. The
 // gear (or key S) folds it to a thin strip (tap it to open); a window too small for the bar and the
 // grid lays it over the grid (Main.qml). "Debug" (key D) shows the touch debug view. A host can
@@ -419,6 +420,40 @@ Rectangle {
                 onToggled: bar.engine.set("tuning_show_cents", checked)
                 palette.windowText: bar.theme.text
                 font.pixelSize: bar.theme.fontSize
+            }
+        }
+        // Glide steps (all surfaces; on the pads while a bend is on): the grid a slide snaps to,
+        // the magnet (1 hard .. 0 continuous) and the slew between steps
+        Group {
+            Label { text: "Glide steps" }
+            Box {
+                objectName: "glideBox"
+                model: bar.engine.glideModes
+                currentIndex: model.indexOf(bar.s.glide_quantize)
+                displayText: currentIndex < 0 ? bar.s.glide_quantize : currentText
+                onActivated: (i) => bar.engine.set("glide_quantize", model[i])
+                width: 150
+            }
+            Label { text: "Magnet"; visible: bar.s.glide_quantize !== "off" }
+            Box {
+                objectName: "glideMagnetBox"
+                visible: bar.s.glide_quantize !== "off"
+                readonly property var values: [0.0, 0.25, 0.5, 0.7, 0.85, 1.0]
+                model: values.map((v) => v.toFixed(2))
+                currentIndex: values.indexOf(bar.s.glide_magnet)
+                displayText: Number(bar.s.glide_magnet).toFixed(2)
+                onActivated: (i) => bar.engine.set("glide_magnet", values[i])
+                width: 90
+            }
+            Box {
+                objectName: "glideSlewBox"
+                visible: bar.s.glide_quantize !== "off"
+                readonly property var values: [0, 5, 10, 20, 35, 50]
+                model: values.map((v) => v + " ms")
+                currentIndex: values.indexOf(bar.s.glide_slew_ms)
+                displayText: Number(bar.s.glide_slew_ms).toFixed(0) + " ms"
+                onActivated: (i) => bar.engine.set("glide_slew_ms", values[i])
+                width: 96
             }
         }
         Group {

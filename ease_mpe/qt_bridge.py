@@ -529,6 +529,16 @@ class EaseBridge(QObject):
         return tn.scale_names(self.instrument.settings)
 
     @Property("QStringList", notify=settingsChanged)
+    def glideModes(self):
+        """The glide steps offered in the settings bar (glide_quantize): the named ones, some EDOs,
+        the tunings' steps."""
+        names = ["off", "scale", "semitone", "quarter", "sixth", "edo:5", "edo:19", "edo:22", "edo:31", "edo:53",
+                 "tuning"]
+        names += [f"tuning:{n}" for n in tn.scale_names(self.instrument.settings) if n not in tn.SCALES]
+        current = self.instrument.settings.glide_quantize
+        return names if current in names else names + [current]
+
+    @Property("QStringList", notify=settingsChanged)
     def tuningNames(self):
         """The retunings of the 12 keys, 12-TET first (tunings.tuning_names)."""
         return tn.tuning_names(self.instrument.settings)

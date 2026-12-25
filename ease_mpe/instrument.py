@@ -49,6 +49,7 @@ from typing import Callable
 
 from . import calibration as cal
 from . import expression as ex
+from . import glide as gl
 from . import pads as pd
 from . import scaler as sc
 from . import tunings as tn
@@ -126,6 +127,8 @@ class ActiveTouch:
     """Pads: the expression's distance now (pads.py e)."""
     zf: ex.ZFollower = field(default_factory=ex.ZFollower)
     """Z (expression.py): the smoothed level and the value sent."""
+    glide: gl.Follower | None = None
+    """The glide steps (glide.py) of a slide, None: continuous."""
     sent: list = field(default_factory=list)
     """A controller pad (pads.py ACTION_XYZ / BUTTON / SLIDER; note -1): the values it sent last
     ([x, y, z], [value]), None: none."""
@@ -191,9 +194,12 @@ class Instrument:
                             retuning.pitch if applied and s.surface == SURFACE_KEYGRID else None)
         self.pads = pd.build_surface(s, self.aspect, self.surface_mm)
         """The pads (pads.PadSurface) on the drums, handpan and hands surfaces, None on the keygrid."""
+        tonic = pd.tuning_tonic(s, self.pads)
+        self.glide = gl.grid(s, scale, tn.retuning(s, tonic), tonic)
+        """The glide steps' grid (glide.py), None: off."""
         self.midi = make_out(self._tap, s)
         if self.native is not None:
-            self.native.set_table(self.grid, s, self.pads)
+            self.native.set_table(self.grid, s, self.pads, self.glide)
 
     def set_aspect(self, aspect: float) -> None:
         """The surface's width / height in pixels (the bridge gives it when the surface's size
@@ -363,7 +369,7 @@ class Instrument:
             self.release_all()
             self.native = engine
             self._native_seq = -1
-            engine.set_table(self.grid, self.settings, self.pads)
+            engine.set_table(self.grid, self.settings, self.pads, self.glide)
             engine.set_sampling(self._sampling or self.calibration is not None)
             if self.calibration is not None:
                 engine.enable(False)
@@ -714,7 +720,9 @@ class Instrument:
             self.touches[stolen].stolen = True
         self.touches[event.id] = ActiveTouch(event.id, cell, channel, note, u0, r0, event.x, event.y,
                                              event.x, event.y, pitch, bend, timbre, pressure or 0, velocity,
-                                             extra=extra, zf=zf)
+                                             extra=extra, zf=zf,
+                                             glide=gl.Follower(self.glide, pitch, event.time)
+                                             if self.glide is not None else None)
         self._changed("touches")
 
     def _pad_down(self, event: TouchEvent) -> None:
@@ -754,7 +762,9 @@ class Instrument:
         self.touches[event.id] = ActiveTouch(event.id, Cell(pad.index, 0, float(note), pad.role), channel, note, lx,
                                              ly, event.x, event.y, event.x, event.y, float(note) + detune, bend, timbre,
                                              pressure or 0, velocity, pad=pad.index, distance0=d, distance=d, angle=a,
-                                             extra=extra, expression0=e, expression=e, zf=zf)
+                                             extra=extra, expression0=e, expression=e, zf=zf,
+                                             glide=gl.Follower(self.glide, float(note) + detune, event.time)
+                                             if self.glide is not None and self._pad_bends(pad) else None)
         self._changed("touches")
 
     def _control_down(self, event: TouchEvent, pad: "pd.Pad", lx: float, ly: float, silent: bool) -> None:
@@ -830,14 +840,24 @@ class Instrument:
         timbre = pd.timbre(s, e)
         semitones = pad.detune / 10000 + pd.bend_semitones(s, pad, t.u0, t.r0, t.expression0, lx, ly, e,
                                                            s.thunder_feather_bend)
-        t.pitch = t.note + semitones
-        t.bend = bend_value(semitones, self.midi.bend_range)
+        if t.glide is not None:
+            t.pitch = t.glide.follow(self.glide, t.note + semitones, event.time)
+            t.bend = bend_value(t.pitch - t.note, self.midi.bend_range)
+        else:
+            t.pitch = t.note + semitones
+            t.bend = bend_value(semitones, self.midi.bend_range)
         extra = pd.angle_value(t.angle) if s.pad_angle_cc is not None else None
         t.timbre, pressure, t.extra = self._z(t.zf, event, False, timbre, extra)
         if pressure is not None:
             t.pressure = pressure
         self.midi.update(t.id, t.bend, t.timbre, pressure, t.extra)
         self._changed("touches")
+
+    def _pad_bends(self, pad: "pd.Pad") -> bool:
+        """The pad's pitch follows the slide (a feather's bend across it, pad_bend on the others):
+        the glide steps apply (model.c pad_bends)."""
+        s = self.settings
+        return s.thunder_feather_bend != 0 if pad.axis is not None else s.pad_bend != "off"
 
     def _velocity(self, event: TouchEvent) -> int:
         """The Note On velocity: fixed, or the event's raw contact value mapped (expression.py)."""
@@ -885,6 +905,8 @@ class Instrument:
             self._pad_move(t, event)
             return
         t.pitch = self._pitch(t.cell, t.u0, self.grid.column_position(event.x))
+        if t.glide is not None:
+            t.pitch = t.glide.follow(self.glide, t.pitch, event.time)
         t.bend = bend_value(t.pitch - t.note, self.midi.bend_range)
         timbre = self._timbre(t.cell, t.r0, self.grid.row_position(event.y))
         t.timbre, pressure, t.extra = self._z(t.zf, event, False, timbre, None)

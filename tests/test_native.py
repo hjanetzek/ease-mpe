@@ -60,6 +60,40 @@ VARIANTS = [
     {"tuning": "kirnberger III", "scale": "31-TET", "layout": "in-key", "row_offset": 13, "row_unit": "steps"},
     {"scale": "24-TET", "layout": "in-key", "row_offset": 10, "row_unit": "steps"},
     {"scale": "harmonics 8-16", "layout": "in-key", "row_offset": 3, "row_unit": "steps"},
+    # Glide steps without the slew (these scripts' events carry no times: each path stamps its own)
+    {"glide_quantize": "semitone", "glide_slew_ms": 0},
+    {"glide_quantize": "quarter", "glide_magnet": 0.5, "glide_slew_ms": 0, "in_tune": 0.0},
+    {"glide_quantize": "scale", "scale": "dorian", "tonic": "D", "glide_slew_ms": 0, "tuning": "just 5-limit"},
+    {"glide_quantize": "tuning:shruti 22", "glide_magnet": 0.8, "glide_slew_ms": 0, "snap": False},
+    {"glide_quantize": "edo:31", "glide_magnet": 0.0, "glide_slew_ms": 0, "mode": "channel", "channel": 3},
+]
+
+# Glide steps with the slew, played with explicit event times (test_glide_timed): every mode on
+# the keygrid, the pads' bends and the thunder feathers
+GLIDE_VARIANTS = [
+    ({"glide_quantize": "semitone"}, None),
+    ({"glide_quantize": "quarter", "glide_magnet": 0.5, "glide_slew_ms": 25, "in_tune": 0.0}, None),
+    ({"glide_quantize": "sixth", "glide_magnet": 0.9, "glide_slew_ms": 3}, None),
+    ({"glide_quantize": "edo:19", "glide_magnet": 0.2, "snap": False}, None),
+    ({"glide_quantize": "scale", "scale": "major pentatonic", "glide_slew_ms": 50}, None),
+    ({"glide_quantize": "scale", "scale": "17-TET", "layout": "in-key", "row_offset": 7, "row_unit": "steps",
+      "glide_magnet": 0.7}, None),
+    ({"glide_quantize": "tuning", "tuning": "pythagorean", "tonic": "E", "glide_slew_ms": 12}, None),
+    ({"glide_quantize": "tuning:shruti 22", "tuning_root": 62, "glide_magnet": 0.6, "mode": "channel",
+      "channel": 0}, None),
+    ({"glide_quantize": "tuning:maqam rast", "tuning_reference_hz": 432, "glide_magnet": 0.0}, None),
+    ({"surface": "drums", "pad_bend": "horizontal", "pad_bend_range": 4, "glide_quantize": "semitone"}, 1.0),
+    ({"surface": "drums", "pad_bend": "radial", "pad_bend_range": -3, "glide_quantize": "quarter",
+      "glide_magnet": 0.4, "tuning": "just 5-limit"}, 1.6),
+    ({"surface": "handpan", "pad_bend": "vertical", "pad_bend_range": 2, "glide_quantize": "scale",
+      "scale": "minor", "tonic": "D", "glide_slew_ms": 30}, 1.6),
+    ({"surface": "hands", "pad_bend": "horizontal", "pad_bend_range": 2, "glide_quantize": "scale",
+      "scale": "19-TET", "glide_magnet": 0.8}, 1280 / 648),
+    ({"surface": "hands", "glide_quantize": "edo:24"}, 1280 / 648),  # no bend: the steps don't apply
+    ({"surface": "thunder", "thunder_feather_bend": 3, "glide_quantize": "semitone", "glide_slew_ms": 20},
+     1280 / 648),
+    ({"surface": "thunder", "thunder_feather_bend": -2, "pad_bend": "radial", "glide_quantize": "tuning",
+      "tuning": "kirnberger III", "glide_magnet": 0.5, "thunder_preset": 3}, 1.76),
 ]
 
 # The expression mapping (expression.py): velocity sources, curves and ranges, Z to each target,
@@ -520,6 +554,46 @@ class ParityTest(unittest.TestCase):
                     self.assertSame(p, f"mapping {changes} step {step}")
             p.both(lambda i: i.reset())
             self.assertSame(p, f"mapping {changes} end")
+
+    def test_glide_timed(self):
+        """The glide steps with the slew on explicit event times: slides and vibrato on every
+        surface, random intervals between the events (also equal times, a pause)."""
+        for seed, (changes, aspect) in enumerate(GLIDE_VARIANTS):
+            rng = random.Random(500 + seed)
+            p = self.pair(**changes) if aspect is None else self.pad_pair(changes, aspect)
+            if aspect is None:
+                p.both(lambda i: i.start())
+            t_us = 5_000_000
+            held: dict[int, tuple[float, float]] = {}
+            for step in range(600):
+                t_us += rng.choice((0, 1000, 4000, 8000, 8000, 16000, 60000))
+                r = rng.random()
+                if r < 0.1 or not held:
+                    tid = rng.randrange(1, 10)
+                    if aspect is not None and p.py.pads is not None and rng.random() < 0.8:
+                        pad = rng.randrange(len(p.py.pads.pads))
+                        x, y = p.py.pads.point(pad, rng.uniform(0.2, 0.8), rng.uniform(0.2, 0.8))
+                    else:
+                        x, y = rng.uniform(0, 1), rng.uniform(0, 1)
+                    p.touch("down", tid, x, y, 60, 20, 10, t_us)
+                    held[tid] = (x, y)
+                elif r < 0.16:
+                    tid = rng.choice(list(held))
+                    p.touch("up", tid, *held.pop(tid), time_us=t_us)
+                else:
+                    tid = rng.choice(list(held))
+                    x, y = held[tid]
+                    if rng.random() < 0.6:  # a slide
+                        x, y = x + rng.uniform(-0.03, 0.03), y + rng.uniform(-0.02, 0.02)
+                    else:  # vibrato
+                        x, y = x + rng.gauss(0, 0.003), y + rng.gauss(0, 0.003)
+                    p.touch("move", tid, x, y, 60, 20, 10, t_us)
+                    held[tid] = (x, y)
+                if step % 100 == 0:
+                    self.assertSame(p, f"glide {changes} step {step}")
+            p.both(lambda i: i.release_all())
+            self.assertSame(p, f"glide {changes} end")
+            self.assertGreater(len(p.rec.messages), 100, changes)
 
     def test_every_variant(self):
         rng = random.Random(99)
@@ -1151,6 +1225,8 @@ _Static_assert(sizeof(easempe_table) == (sizeof(void *) == 8 ? 368 : _Alignof(do
 _Static_assert(offsetof(easempe_table, pad_extras) == offsetof(easempe_table, expression) + sizeof(void *), "x");
 _Static_assert(offsetof(easempe_table, pad_extras) % sizeof(void *) == 0, "aligned");
 _Static_assert(sizeof(easempe_pad_extra) == 232, "pad_extra");
+_Static_assert(offsetof(easempe_table, glide) == offsetof(easempe_table, pad_extras) + sizeof(void *), "glide");
+_Static_assert(sizeof(easempe_glide) == 1104, "glide size");
 _Static_assert(sizeof(easempe_pad) == 64 && sizeof(easempe_pad_settings) == 88, "pad");
 _Static_assert(sizeof(easempe_touch_state) == 144, "touch_state");
 """

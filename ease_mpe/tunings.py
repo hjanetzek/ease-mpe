@@ -227,14 +227,21 @@ BUILTIN_SCL = (
      "Maqam Rast on the 1/1 (Rast on C with the tonic C): the third and seventh half-flat, 24-TET quarter tones "
      "on the E and B keys (E −50 ¢, B −50 ¢; Eb and Bb stay); after maqamworld.com's notation",
      "100.0 200.0 300.0 350.0 500.0 600.0 700.0 800.0 900.0 1000.0 1050.0 2/1"),
+    ("shruti 22",
+     "The 22 shrutis of Indian theory as 5-limit just ratios (22 pitches per octave: a scale, not a retuning of "
+     "the 12 keys); the common table after Danielou, Introduction to the Study of Musical Scales (1943), as in "
+     "Wikipedia's 'Shruti (music)'",
+     "256/243 16/15 10/9 9/8 32/27 6/5 5/4 81/64 4/3 27/20 45/32 729/512 3/2 128/81 8/5 5/3 27/16 16/9 9/5 15/8 "
+     "243/128 2/1"),
     ("maqam bayati",
      "Maqam Bayati on the 1/1 (Bayati on D with the tonic D): the second half-flat, a 24-TET quarter tone on "
      "the key a whole tone above the 1/1 (E −50 ¢ on D); after maqamworld.com's notation",
      "100.0 150.0 300.0 400.0 500.0 600.0 700.0 800.0 900.0 1000.0 1100.0 2/1"),
 )
-"""(name, description, the pitches in Scala syntax): the built-in 12-note retunings. The scales
-with other step counts (24-TET, 31-TET, the harmonics 8-16, 17-TET, 19-TET, Bohlen-Pierce) are in
-scaler.SCALES."""
+"""(name, description, the pitches in Scala syntax): the built-in tunings, the 12-note retunings
+and the 22 shrutis (a scale, and glide steps: glide_quantize "tuning:shruti 22"). The equal
+scales of other step counts (24-TET, 31-TET, the harmonics 8-16, 17-TET, 19-TET, Bohlen-Pierce)
+are in scaler.SCALES."""
 
 
 def _builtin() -> dict[str, Tuning]:

@@ -207,6 +207,15 @@ class SurfaceTest(unittest.TestCase):
             self.assertTrue(self.bridge.set("tuning", "12-TET"))
             QTest.qWait(60)
             self.assertFalse(self.window.findChild(QtQuick.QQuickItem, "tuningRootBox").isVisible())
+            # The glide steps: the grid's box always, the magnet and slew once it is on
+            self.assertIn("tuning:shruti 22", self.bridge.glideModes)
+            self.assertTrue(self.window.findChild(QtQuick.QQuickItem, "glideBox").isVisible())
+            self.assertFalse(self.window.findChild(QtQuick.QQuickItem, "glideMagnetBox").isVisible())
+            self.assertTrue(self.bridge.apply({"glide_quantize": "edo:7", "glide_magnet": 0.6, "glide_slew_ms": 15}))
+            QTest.qWait(60)
+            self.assertIn("edo:7", self.bridge.glideModes)
+            for name in ("glideMagnetBox", "glideSlewBox"):
+                self.assertTrue(self.window.findChild(QtQuick.QQuickItem, name).isVisible(), name)
         finally:
             qInstallMessageHandler(previous)
         self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])
