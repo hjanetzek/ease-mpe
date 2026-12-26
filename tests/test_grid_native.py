@@ -15,6 +15,7 @@ import ctypes
 import os
 import random
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -390,6 +391,23 @@ class HandOverTest(ParityCase):
         h.set_active(False)
         self.assertFalse(h.native_writes)
         engine.touch(DOWN, 4, 0.5, 0.5, time_us=1_003_000)
+        engine.sync()
+        self.assertEqual(c.pop_all(), [])
+
+    def test_exited_client(self):
+        """A client whose process is gone: the engine lets go at the next tick."""
+        cp, hp, c, h, engine = self.pair()
+        c.pop_all()
+        h.touch(DOWN, 1, 0.03, 0.06, 1_000_000)
+        engine.sync()
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        c.s.header.client_pid = gone.pid
+        h.tick()
+        self.assertFalse(h.native_writes)
+        self.assertEqual([e.kind for e in c.pop_all()], [shm.EV_KEY, shm.EV_RESET])
+        self.assertEqual(c.read_held()[1], set())
+        engine.touch(DOWN, 2, 0.5, 0.5, time_us=1_001_000)
         engine.sync()
         self.assertEqual(c.pop_all(), [])
 

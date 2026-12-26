@@ -152,6 +152,40 @@ class DiscoveryTest(GridCase):
         self.assertEqual(h.status, READY)
         self.assertEqual(c.host_flags, shm.GRID_PLUGGED | shm.GRID_VISIBLE)
 
+    def test_exited_client(self):
+        """The client's process is gone (killed without an exit handler: READY and a fresh
+        heartbeat stay in the file): it lapses at the next tick, not 2 s later."""
+        c = self.client()
+        h = self.host()
+        h.set_active(True)
+        h.set_visible(True)
+        h.touch(DOWN, 1, 0.1, 0.1)
+        c.pop_all()
+        c.s.header.client_pid = 0  # unset: not checked
+        h.tick()
+        self.assertEqual(h.status, READY)
+        c.s.header.client_pid = 1  # another user's (EPERM, unless root): alive
+        h.tick()
+        self.assertEqual(h.status, READY)
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        c.s.header.client_pid = gone.pid
+        self.assertTrue(h.tick())
+        self.assertEqual((h.status, h.status_text()), (WAITING, "waiting for demo-0…"))
+        self.assertEqual(h.held(), set())
+        self.assertEqual(c.host_flags, shm.GRID_PLUGGED)
+        self.assertEqual([e.kind for e in c.pop_all()], [shm.EV_RESET])
+        self.assertEqual(c.read_held()[1], set())
+        # The restart's new file (a live pid) is attached again
+        c2 = shm.Client.create(c.path, "demo", 0, features=shm.F_GRID)
+        c2.want(grid=(16, 8))
+        c2.set_state(shm.READY)
+        self.clients.append(c2)
+        self.later(SCAN_MS)
+        h.tick()
+        self.assertEqual(h.status, READY)
+        self.assertEqual(h.client["id"], c2.s.header.client_id)
+
     def test_client_restart(self):
         c = self.client()
         h = self.host()

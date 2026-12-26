@@ -9,8 +9,9 @@ turns touches into key events.
 
 - ``tick()`` at the frame rate (the bridge's 16 ms timer): the scan (once a second while it has
   no client, and to notice a restarted client: the file replaced), the claim, the host's
-  heartbeat (every 250 ms), the client's (a lapse of 2 s: "waiting for <client>…"), the size
-  offer; True when what ``info()`` says changed;
+  heartbeat (every 250 ms), the client's (a lapse of 2 s: "waiting for <client>…"; at once when
+  its process is gone: ``kill(client_pid, 0)`` gives ESRCH), the size offer; True when what
+  ``info()`` says changed;
 - ``frame()``: the grid and labels blocks copied when their seq moved (one load per block
   otherwise); which changed;
 - ``touch(kind, id, x, y, ...)``: a touch in the key area's coordinates (0..1, y from the top) →
@@ -195,7 +196,7 @@ class GridHost:
                 self._last_beat = now
                 self.host.heartbeat()
             self.client = self.host.client
-            alive = self.host.client_alive()
+            alive = self.host.client_alive() and not self._client_exited()
             if alive != self._alive:
                 self._alive = alive
                 if not alive:
@@ -246,7 +247,7 @@ class GridHost:
         self._inode = os.fstat(host._fd).st_ino
         self._grid_seq = self._labels_seq = None
         self.grid = self.labels = None
-        self._alive = host.client_alive()
+        self._alive = host.client_alive() and not self._client_exited()
         self._last_beat = self.clock()
         self.client = host.client
         self.status = READY if self._alive else WAITING
@@ -270,6 +271,22 @@ class GridHost:
         self.client = {}
         self.grid = self.labels = None
         self._grid_seq = self._labels_seq = None
+
+    def _client_exited(self) -> bool:
+        """The client's process is gone (kill(pid, 0): ESRCH), so it lapsed now and not 2 s later
+        (a client killed without an exit handler leaves READY and its last heartbeat). Only
+        this side: a reused pid could make a dead client look alive, so the heartbeat stays
+        what says "alive"; EPERM (another user's process) and pid 0 count as alive."""
+        pid = self.host.s.header.client_pid
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
 
     def _flags(self) -> None:
         if self.host is None:
