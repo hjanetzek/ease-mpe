@@ -12,8 +12,12 @@
   sample ring). `ease-mpe-grid-demo` is a test client (a step sequencer, about 30 LED changes a
   second). Settings `grid_client`, `grid_slide`, `grid_labels`, `grid_size` (state version 11).
   Measured offscreen at 1920 × 1200, 16 × 16 keys changing at 30 Hz: 0.09 ms per UI tick, one
-  redraw per change. **Not yet seen on the Duet** nor with norns (norns-ease's side is the
-  norns-noodles session's, plan §7). Next: phase 3 (the engine writes the ring).
+  redraw per change. **Phase 3** (branch `surface-native`): with the native engine its thread
+  writes the key events (`easempe_set_remote_grid`; byte parity with the Python host, the
+  hand-over with one writer at a time; a fed frame reaches a sleeping client in about 12 µs,
+  median); a client whose process is gone lapses at once (`kill(pid, 0)`). **Not yet seen on
+  the Duet** nor with norns (norns-ease's side is the norns-noodles session's, plan §7). Next:
+  phase 4 (the arc).
 - **Tunings** (branch `tunings`, not merged, not played yet; README "Tunings"): `--tuning`
   retunes the 12 keys on every surface through each note's initial bend (MPE): built-in just
   5-limit, Pythagorean, quarter-comma meantone, Werckmeister III, Kirnberger III, maqam Rast and

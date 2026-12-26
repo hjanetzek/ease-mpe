@@ -362,6 +362,13 @@ release), `set_visible(on)`, `set_choice(choice)`, `set_slide(on)`, `set_size("1
 blocks when their seq moved: `grid`, `labels`), `touch(kind, id, x, y, time_us, pressure, size,
 minor)` (key events), `flush()` (wake the client), `release_all()`, `info()`, `status_text()`,
 `shape`, `held()`, `touches()`, `close()`. `settings`: a `Settings` for z (the Z mapping).
+`set_native(engine)` (a `native.NativeEngine`, None: none): while a client is claimed and
+alive the engine's thread writes the key events and `touch` posts to it (the hand-over:
+doc/CONTROL_SURFACE_PLAN.md §5); `native_writes` says whether it does; `samples(list)` takes the
+engine's touch samples (its markers follow the engine's touches). With an Instrument the app's
+wiring is `Instrument.grid_sink` (touches), `grid_samples` (the samples, from `poll`) and
+`grid_native` (called with `Instrument.grid_engine` whenever it changes, before the engine is
+detached).
 
 In zynthian the grid is a page of its own: a `SurfaceBridge(timer=True)` with its options from
 the page's settings, `RemoteGrid { surface: bridge }`; the Instrument isn't needed (its only part

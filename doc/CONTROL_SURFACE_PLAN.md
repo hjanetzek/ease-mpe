@@ -1,11 +1,12 @@
 # Remote control surfaces: plan
 
-Status 2026-12-26: phases 1 and 2 done. The shared memory header
+Status 2026-12-26: phases 1, 2 and 3 done. The shared memory header
 ([`native/include/easempe_surface.h`](../native/include/easempe_surface.h)), its tests and a
 Python reference of the protocol ([`ease_mpe/surface_shm.py`](../ease_mpe/surface_shm.py)) exist;
 ease-mpe hosts the remote grid (`--mode grid`: `ease_mpe/grid_host.py`, `qt_surface.py`,
-`RemoteGrid.qml`) with a reference client (`ease_mpe/grid_demo.py`). Next: the native ring writer
-(phase 3), the arc (phase 4). The user's decisions on §9 are in §9.
+`RemoteGrid.qml`) with a reference client (`ease_mpe/grid_demo.py`); with the native engine its
+thread writes the key events (phase 3: `easempe_set_remote_grid`, §5 "The hand-over"). Next: the
+arc (phase 4). The user's decisions on §9 are in §9.
 
 ## 1. Goal and roles
 
@@ -146,6 +147,12 @@ bits (never 0), renewed every 250 ms (`EASEMPE_SURFACE_HEARTBEAT_MS`). A heartbe
 - **the client plugs** its virtual grid while the host is alive and `GRID_PLUGGED` is set;
   **the host shows** the grid while the client is alive and has one. Either lapsing unplugs, on
   both sides, with no messages.
+- **A client's process gone** counts at once: the host checks `kill(client_pid, 0)` at every
+  presence tick, and ESRCH is a lapse right away (every key up, `GRID_VISIBLE` cleared, the native
+  engine detached), not 2 s later. norns-run SIGTERMs the whole tree, so norns has no exit handler
+  and its file keeps `READY` and its last heartbeat until the restart replaces it. Only the dead
+  side is shortened: a reused pid can make a dead client look alive, so the heartbeat stays what
+  says "alive"; EPERM (another user's process) and a pid of 0 count as alive.
 - A **new `host_id`** tells the client a host (re)attached: it releases what it holds (the host
   also starts with EV_RESET).
 
@@ -209,9 +216,10 @@ such as a game-loop UI, just pops).
 file): every other offset and the total size are unchanged, and the version stays **1.0**, since
 nothing has been released yet (from the first release on, such an addition counts a minor).
 
-Who writes the ring: exactly one producer per host. With the native engine (phase 3) its thread
-writes every event, also those of Qt touches and scripts (posted to it as commands, as
-`easempe_touch` does today); without it, the Python host does.
+Who writes the ring: exactly one producer at a time. With the native engine and a live client
+its thread writes every event, also those of Qt touches, the mouse and scripts (the host posts
+them to it with `easempe_touch`); without it (or while the client is lapsed) the Python host
+does. The hand-over between the two is §5's.
 
 ### Atomics, C and C++
 
@@ -254,10 +262,12 @@ inline helpers *are* the API.
   for the shared file.
 - **Python:** `surface_shm.Client` / `Host` on a file today; phase 2 adds `from_address(addr)`
   for memory a host hands over (an anonymous `mmap` or a C library's buffer).
-- **libeasempe** (phase 3) exports thin non-inline wrappers of the helpers, so ctypes code gets
-  real fences without libatomic, and `easempe_set_surface(e, surface, layout)`: the engine thread
-  writes the key events of a grid layout (the keys as pad rectangles in its table) straight into
-  the ring.
+- **libeasempe** (phase 3): `easempe_set_remote_grid(e, memory, length, grid)`: the engine thread
+  writes a grid's key events straight into the ring (doc/NATIVE.md "The remote grid"). As built,
+  the grid is its own small struct (cols, rows, slide, z's mapping), not pads in the table: the
+  keys are uniform over the grid rect, so the hit test is two multiplications, and the table
+  (the MIDI model's) stays as it is. Thin exported wrappers of the header's helpers (real fences
+  for ctypes without libatomic) were not needed: the production writer is the engine.
 
 ## 5. Rendering and threads
 
@@ -277,19 +287,35 @@ inline helpers *are* the API.
   redraws once per change (146 redraws for 147 changes), none without one. The labels and groups
   are Repeaters over lists rebuilt only on the labels' frame. (A `Repeater` of key items bound to
   a level model was the alternative: a binding update per changed key per frame through Python.)
-- **Touches, native:** the engine's evdev thread hit-tests and writes EV_KEY to the ring at touch
-  time (~1 ms after the kernel's event, its time in `time_ns`) and wakes the client: a touch
-  reaches a client that sleeps in `easempe_surface_wait` within microseconds of the push, without
-  polling (about 8 µs between threads here; across processes the same futex).
+- **Touches, native (phase 3, as built):** the engine's thread hit-tests the touch frame and
+  writes EV_KEY / EV_KEY_MOVE to the ring (the held block first, the evdev time in `time_ns`),
+  then wakes the client once per frame (`native/src/remote_grid.c`, the rules of `grid_host.py`
+  event for event). Measured on the development machine (`native/tests/test_grid.c`, 400 frames
+  fed to a running engine thread without SCHED_FIFO, a client thread asleep in
+  `easempe_surface_wait`): from the frame's time to the client running again, median 12 µs, p90
+  21 µs, p99 69 µs, max 0.1 ms; no Python on the path.
 - **Touches, Python (the fallback and phase 2):** Qt touch points → the bridge → `Host.key()` and
   `Host.wake()` on the Qt thread. Slower (the Qt event loop, the GIL) but the same events. As
   built: the touches go through the instrument (`Instrument.touch` → `Instrument.grid_sink` →
   `GridHost.touch`), so scripted touches (`--touch`, the control socket) press keys too; nothing
   plays meanwhile. The client is woken once per event-loop pass after the touches (a zero timer),
-  not per touch point. **With the native engine in phase 2**, as during the hands' calibration:
-  the engine is disabled (no MIDI), its sample ring records the device's touches, and
-  `Instrument.poll` (16 ms) hands them to the grid host with their evdev times; phase 3 moves this
-  into the engine's thread.
+  not per touch point. In phase 2 the native engine's device touches came this way too (from its
+  sample ring, at `Instrument.poll`'s 16 ms); phase 3 writes them in the engine's thread.
+- **The hand-over (one producer):** `GridHost.set_native(engine)` (the instrument calls it
+  whenever its engine on the remote grid changes: `Instrument.grid_native`). The engine writes
+  while there is one and a claimed client is alive; to give it the writing, the host releases
+  its own keys (EV_RESET), flushes, and posts `easempe_set_remote_grid(memory, …)`: commands run
+  in order, so the engine's first write comes after the host's last. To take it back (no
+  engine, the client lapsed or its process gone, a restarted client or another one, the grid
+  off) the host posts `easempe_set_remote_grid(NULL)` (the engine's keys up: the held block
+  cleared, EV_RESET if it held any) and waits with `easempe_sync`, the acknowledgement: after it
+  the engine doesn't touch the memory, so the host may write again, or unmap it. A config
+  change (the shape, the slide, z) on the same memory keeps the fingers. Meanwhile the host's
+  own touches (mouse, Qt, scripts) go to the engine (`easempe_touch`), and the samples the
+  engine took (`EASEMPE_SAMPLE_GRID`) only move the host's markers; samples around a hand-over
+  are taken by the side whose flag they carry. `tests/test_grid_native.py` checks it: no host
+  write while the engine has the memory, the engine silent after the sync, a lapse, an exited
+  client, a restart, the grid hidden and off, the engine thread while the host ticks.
 - **Presence:** the host renews its heartbeat from its UI loop (250 ms); it is hidden-tolerant:
   2 s of a stalled UI thread (GC, a page load) don't unplug the client's grid.
 - **The client** sleeps in `easempe_surface_wait` (a thread of its own, e.g. next to matron's
@@ -366,9 +392,16 @@ In norns-ease (the norns-noodles session's work, after phase 2):
    touches, grid_demo as a process with a headless host) and `tests/test_gui_grid.py`
    (offscreen: the window, mouse and touch presses, the redraw count, labels and groups, the
    waiting state, an app run with grid_demo).
-3. **The native ring writer:** libeasempe's exported helpers, `easempe_set_surface`, the grid's
-   keys as rectangles in the engine's table, a key action that writes EV_KEY / EV_KEY_MOVE with
-   the evdev time; the parity of Python's and the engine's events.
+3. **The native ring writer (done 2026-12-26):** `easempe_set_remote_grid` /
+   `easempe_remote_grid_release` (a struct of its own, `easempe_remote_grid`, not the table's
+   pads; ABI 2 kept), `native/src/remote_grid.c` on the engine thread (EV_KEY / EV_KEY_MOVE with
+   the evdev time, the held block, one wake per frame; nothing plays meanwhile),
+   `EASEMPE_SAMPLE_GRID`, the hand-over in `GridHost.set_native` (§5), the exited client's
+   immediate lapse (§3); tests: `native/tests/test_grid.c` (device frames, the hand-over, the
+   arguments, the latency) and `tests/test_grid_native.py` (the parity: the rings' slots and the
+   held blocks byte for byte over scripted and random sequences, 48 random variants of size,
+   slide, events wanted and z, an overflowing ring and the evdev replay with several slots; the
+   hand-over).
 4. **The arc:** `RemoteArc.qml`, the gestures (circular drag, fine, centre key), in Python and in
    the engine.
 5. **zynthian:** the surfaces in zynthian's QML (the norns widget's grid replaced), the in-process

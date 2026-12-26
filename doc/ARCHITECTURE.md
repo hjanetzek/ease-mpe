@@ -329,8 +329,11 @@ twice), and the window must be fullscreen on the touch output.
 (doc/CONTROL_SURFACE_PLAN.md; README "Remote grid"). The instrument plays nothing there: its
 `touch` hands every event to `Instrument.grid_sink` (the bridge's `SurfaceBridge.sink`, or the
 headless run's `HeadlessGrid`), `start` / `reset` send nothing, and with the native engine
-attached the engine is quiet as during the calibration (disabled, sampling) while `poll` passes
-its device's touches from the sample ring on, with their evdev times. `grid_host.GridHost` maps
+attached the engine writes the key events itself on its thread (`easempe_set_remote_grid`,
+`native/src/remote_grid.c`: the same rules): `Instrument.grid_native` tells the host its engine,
+`GridHost.set_native` hands the ring over (one writer at a time, plan §5), the host's own touches
+go to the engine, and `poll` passes the engine's samples (`grid_samples`) for the markers.
+Without the engine `grid_host.GridHost` maps
 a touch (normalised to the key area) to a key (the gaps to the nearest; sliding: a finger entering
 another key releases its key and presses the new one; else it keeps its key) and pushes EV_KEY
 when a key's first finger lands and its last one leaves, after writing the held block; `flush`

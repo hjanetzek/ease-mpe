@@ -457,6 +457,44 @@ sampling off leaves the ring as it is. Python: `NativeEngine.set_sampling(on)`,
 `Instrument.set_sampling` / `read_samples` use them while attached (the Python path keeps its
 own deque of the same dicts).
 
+## The remote grid
+
+```c
+easempe_remote_grid g;
+easempe_remote_grid_init(&g);                     /* 16 x 8, sliding, no z */
+g.cols = 16; g.rows = 8;                          /* what the host shows (GridHost.shape) */
+easempe_set_remote_grid(e, surface, sizeof(easempe_surface), &g);  /* the engine writes */
+...
+easempe_remote_grid_release(e);                   /* hidden: every key up (EV_RESET) */
+easempe_set_remote_grid(e, NULL, 0, NULL);        /* let go of the memory (its keys up) */
+easempe_sync(e);                                  /* the acknowledgement: it no longer writes */
+```
+
+The engine writes a remote grid's key events (doc/CONTROL_SURFACE_PLAN.md, `easempe_surface.h`)
+into the client's shared memory on its own thread (`src/remote_grid.c`): every touch (the
+device's frames and `easempe_touch`) is hit-tested against `cols` x `rows` uniform keys over the
+transform's grid rect and becomes EV_KEY (and, if the client asks, EV_KEY_MOVE) with the held
+block written first, the touch's time (`time_us * 1000`), and one `easempe_surface_wake` per
+touch frame or command batch that pushed. The rules are `ease_mpe/grid_host.py`'s, event for
+event: the first finger down and the last one up, the lowest free finger number, sliding or
+not, the edge key off the edge, a landing outside the rect (or while the client isn't alive:
+`client_state`, its heartbeat) ignored, `events_wanted` read at every event for `fx` / `fy` /
+`z`. `easempe_remote_grid.z` is z's mapping (source, `in_min` / `in_max`, `curve`,
+`smooth_ms`; source NONE: no z); `z` is the smoothed level through the curve, 0..65535.
+
+While a grid is set, the touches go only to it: the held notes are released when it is set and
+nothing plays (no MIDI). The memory is validated with `easempe_surface_valid` (`-EPROTO`); the
+same memory again changes the geometry and options and keeps the fingers; other memory or NULL
+lets go of the old one first (its keys up). **One producer:** the engine is the ring's only
+writer from the command until `set_remote_grid(NULL)` has run (`easempe_sync`); the host keeps
+the memory mapped until then (`easempe_destroy` doesn't touch it). Samples of the touches the
+grid took carry `EASEMPE_SAMPLE_GRID` (Python: `"grid"`), so a host follows them for its markers.
+Python: `NativeEngine.set_remote_grid(address, length, cols, rows, slide, settings)`,
+`remote_grid_release()`; `grid_host.GridHost.set_native(engine)` does the hand-over.
+
+The structs and functions are additions: the ABI stays 2 (`easempe_sizeof("remote_grid")`).
+`easempe_remote_grid` is 112 bytes on every data model.
+
 ## The coordinate transform
 
 `easempe_transform`, applied to each raw position:
@@ -723,6 +761,17 @@ def hide(self, chain):
   A JACK output that can't open (no server): `jack_info`, the dump's `"jack"`, the app's
   "JACK: no output" line, the engine playing on; the status line following the JACK state (a
   client that comes gets `--jack-connect` again).
+
+- `native/tests/test_grid.c`: the remote grid: device frames as key events and the held
+  block, nothing played, the hand-over (EV_RESET, then silence), the arguments, a stopped
+  client, and the latency from a fed frame to a client asleep in `easempe_surface_wait` (printed:
+  median 12 µs, p99 69 µs on the development machine, SCHED_OTHER).
+- `tests/test_grid_native.py`: the remote grid's parity with `grid_host.GridHost`: the rings'
+  slots and held blocks byte for byte (EV_RESET's time aside) over scripted and seeded random
+  touch sequences (sizes 16 x 8 to 32 x 32 and 5 x 3, slide on and off, every `events_wanted`, z
+  off, from pressure and smoothed, from the area), an overflowing ring and a multi-slot evdev
+  replay; the hand-over (one writer at a time, a lapse, an exited client, a restart, the engine
+  thread).
 
 ## Limits and open points
 
