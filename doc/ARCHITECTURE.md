@@ -56,6 +56,7 @@ window drives.
 | `alsa_seq.py` | ctypes ALSA sequencer client: output ports, direct sends, connect, port lookup; `AlsaSeqOut` |
 | `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
 | `native.py` | the ctypes binding of `libeasempe` (doc/NATIVE.md): loading, `NativeEngine`, `build_table`, the transform |
+| `surface_shm.py` | the remote surfaces' shared memory (doc/CONTROL_SURFACE_PLAN.md): the ctypes mirror of `native/include/easempe_surface.h`, the reference client and host (sequence locks, the event ring, presence) |
 | `main.py` | the command line, the GUI and headless runs; the saved settings with the options given on top |
 | `app_settings.py` | the standalone app's saved settings (`~/.config/ease-mpe/settings.json`): load, the atomic write, `AutoSave` (debounced on the settings changes); not used by hosts |
 | `ctl.py` | `ease-mpe-ctl`: one command to a running instance's control socket (`--control auto`) |
@@ -66,7 +67,7 @@ window drives.
 | `qt_debug.py` | `DebugBridge` (the bridge's `debug`), `TracePlot` (a QQuickPaintedItem: the plots), `register_types()` (QML `EaseMpeDebug`) |
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
 | `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
-| `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `tests/` |
+| `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `include/easempe_surface.h` (the remote surfaces' shared memory, header only), `tests/` |
 | `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), ExpressionRings and VelocityFlash (what a touch sends), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,

@@ -1,0 +1,318 @@
+# Remote control surfaces: plan
+
+Status 2026-12-26: design. The shared memory header
+([`native/include/easempe_surface.h`](../native/include/easempe_surface.h)), its tests and a
+Python reference of the protocol ([`ease_mpe/surface_shm.py`](../ease_mpe/surface_shm.py)) exist.
+The surfaces themselves come in the phases below.
+
+## 1. Goal and roles
+
+ease-mpe becomes a **general touch control surface**, with MIDI/MPE as one of its consumers. Next
+to its *model-driven* surfaces (the keygrid, the pads: ease-mpe knows what a touch means and sends
+MIDI), it gets *client-driven* ones:
+
+- **the remote grid**: a monome-like grid of keys with varibright LEDs;
+- **the remote arc**: up to four monome-arc-like rings.
+
+The split of the work:
+
+| | ease-mpe (the host) | the client |
+|---|---|---|
+| draws the surface, labels, groups | yes | — |
+| reads the touches, hit test, gestures | yes | — |
+| what a key or a ring does | — | yes |
+| the LEDs, the labels | shows them | owns them |
+| physical devices (monome over libmonome/serialosc) | — | yes (norns keeps them) |
+
+The first client is **norns** (norns-ease: matron's virtual grid and arc). Later ones: zynseq,
+Anton, anything that can map a file and poll a ring. Later still, ease-mpe runs as a library
+inside zynthian (EMBEDDING.md), and the same surfaces are zynthian's.
+
+## 2. The surfaces
+
+### Remote grid
+
+- **Size:** what the client has (`grid_wanted_cols × rows`), up to 32 × 32 (the header's limit;
+  every monome and norns' virtual grid fit in 16 × 16; the room is for zynseq-like clients). The
+  host's user may ask for a size (`grid_request_cols/rows`: norns' 8×8 / 16×8 / 16×16 switch); the
+  client follows if it can.
+- **Keys:** one EV_KEY down when the first finger lands on a key, up when the last one leaves it
+  (several fingers on several keys at once: real multi-touch; two on one key: one down, one up).
+  `touch` says which finger. **A finger keeps its key** until it lifts (like a pressed button; no
+  accidental steps when the finger rolls). An option per surface, *slide*, makes a moving finger
+  release its key and press the one it enters (painting steps in a sequencer).
+- **Extras per touch** (only if the client sets `events_wanted`): the position inside the key
+  (`fx`, `fy`, 0..65535), the contact (`z`: area or pressure from the expression mapping's source)
+  on EV_KEY (`WANT_KEY_POS`) and while the key is held, EV_KEY_MOVE (`WANT_KEY_MOVE`). norns
+  takes neither.
+- **LEDs:** levels 0–15 per key and the global intensity 0–15, drawn as monome-like varibright
+  pads: a warm white (themeable) whose brightness is `level / 15 × intensity / 15` through a
+  perceptual curve, level 0 still a faint pad outline so the keys are visible on a dark grid.
+- **Labels** (the client's, replacing norns-ease's `.labels` file): a name per key (≤ 8 bytes of
+  UTF-8, drawn small inside the pad, over the LED), a title (the page, focus, held modifiers: a
+  line above the grid), the script's name and where the names come from (the script itself or an
+  overlay), and up to 32 **groups**: named rectangles of keys, drawn as an outline with the name on
+  its border (`OUTLINE`) or as a tinted area (`REGION`). Inside a group a key shows only what
+  differs (the grid_labels convention).
+- **Layout options:** fill the window (keys stretched), square keys (letterboxed, the default),
+  rotate to fit (a 16 × 8 grid on a portrait screen turned by 90°). This rotation is the host's
+  drawing only: the events always carry the client's coordinates (x from the left, y from the top,
+  as its device has them). **The monome rotation** (`grid:rotation()` in norns) is a client
+  concern: libmonome turns the coordinates before the virtual serial device, so the shm carries
+  device coordinates and the host never knows about it.
+- **Hit areas:** the gaps between keys belong to the nearest key (as the pads' `hit_max` does), so
+  a quick finger that lands between two keys still presses one.
+
+### Remote arc
+
+- **Rings:** 1–4 rings of 64 LEDs (0 at the top, clockwise), levels 0–15, intensity, and a **dot**
+  per ring (where the knob points, in turns; the client keeps it, as norns-ease's `sn_arc_follow`
+  does today; < 0: none).
+- **Turning:** a circular drag around a ring's centre turns it: one full turn of the finger around
+  the centre is one turn of the knob, `EASEMPE_SURFACE_TICKS_PER_TURN` = 1024 ticks (norns'
+  SN_ARC_ENC unit, so matron's conversion stays). The host accumulates the angle per touch and
+  emits whole ticks (EV_ENC, value ± ticks, + clockwise), at most one event per touch frame and
+  ring. **Fine:** while a second finger rests anywhere on the arc's background (or an on-screen
+  *fine* key is held), the ticks are 1/8, flagged `EV_F_FINE`. A vertical drag over the ring (for
+  small rings) turns too: one ring height = 1/4 turn, up clockwise.
+- **Key per ring:** a tap in the ring's centre disc (inside 45 % of its radius): EV_ENC_KEY down /
+  up. A touch that starts in the centre stays the key and doesn't turn.
+- **Labels:** a name per ring (≤ 16 bytes), drawn under it.
+
+### Both on one screen
+
+One host page per client, showing what the client offers (`features`, `grid_wanted_*`,
+`arc_wanted_rings`): the grid, the arc, or both. With both: the arc's rings in a column right of
+the grid in landscape when the width left over is at least a quarter of the screen, otherwise in
+a row under it; a switch shows either one full size. Separate pages (a grid page, an arc page) are
+the same components placed by a host (zynthian's own layout); the QML items are independent:
+`RemoteGrid` and `RemoteArc` take a surface object each.
+
+### What is reused
+
+- the touch pipeline (Qt touch points, or the evdev engine), the coordinate transform and the
+  screen fit;
+- the pads' hit test ideas (the nearest key in the gaps) and the expression mapping (`z_source`,
+  ranges, curves) for `z`;
+- not the hands calibration, the voices or the MIDI paths.
+
+## 3. The shared memory (the main deliverable)
+
+[`native/include/easempe_surface.h`](../native/include/easempe_surface.h) is the contract; this
+section explains it. It is C11 and C++11 (`extern "C"`), header-only, and has a ctypes mirror in
+`ease_mpe/surface_shm.py`.
+
+### The file, naming, discovery
+
+- **One file per client instance:** `<dir>/surface-<client>-<instance>.shm`, e.g.
+  `surface-norns-0.shm`, where `<dir>` is `$EASEMPE_SURFACE_DIR`, else `$XDG_RUNTIME_DIR/ease-mpe`
+  (mode 0700), else `/tmp/ease-mpe-<uid>`. The file is 0600 and 17472 bytes.
+- **The client creates it:** `easempe_surface_create()` writes `<path>.tmp`, initialises it (the
+  magic last) and renames it into place, so nobody maps a half-made file. A restarted client makes
+  a new file (a new inode and `client_id`); the client removes it when it ends.
+- **The host discovers by scanning** the directory for `surface-*.shm` (once a second, or on
+  inotify) and keeps those with the right magic, major version and a fresh client heartbeat
+  (`surface_shm.scan()`). No registry file: one would need its own locking and go stale when a
+  client dies; the directory *is* the registry.
+- **One host per file:** the host claims it with `flock(LOCK_EX | LOCK_NB)` on the file
+  (`easempe_surface_attach()`); a second ease-mpe gets `EWOULDBLOCK` and shows the surface as
+  taken. The kernel releases the claim when the host dies.
+
+### Presence (replaces "plug by repeating")
+
+Today a host keeps norns' virtual grid plugged by repeating SN_GRID_PLUG about every second, and
+it lapses after 3 s. Now each side writes a **heartbeat** word: CLOCK_MONOTONIC in ms, the low 32
+bits (never 0), renewed every 250 ms (`EASEMPE_SURFACE_HEARTBEAT_MS`). A heartbeat older than
+`EASEMPE_SURFACE_LAPSE_MS` (2000 ms) or 0 means that side is gone; the comparison is wrap-safe.
+
+- the client writes `client_heartbeat_ms`, `client_state` (starting, ready, stopped), what it has
+  (`grid_wanted_cols/rows`, `arc_wanted_rings`) and what it takes (`events_wanted`);
+- the host writes `host_pid`, `host_id` (new at every attach), `host_heartbeat_ms` and
+  `host_flags`: `GRID_PLUGGED` (it offers the grid: the client plugs its virtual device),
+  `GRID_VISIBLE` (and shows it now), the same for the arc; and the size requests;
+- **the client plugs** its virtual grid while the host is alive and `GRID_PLUGGED` is set;
+  **the host shows** the grid while the client is alive and has one. Either lapsing unplugs, on
+  both sides, with no messages.
+- A **new `host_id`** tells the client a host (re)attached: it releases what it holds (the host
+  also starts with EV_RESET).
+
+The heartbeats are 32-bit ms, not 64-bit ns, on purpose: a single aligned 32-bit store is one
+access on every target and from Python, where a 64-bit word may tear on armv7. The events carry
+full 64-bit ns times; they are protected by the ring.
+
+### The blocks
+
+Every block starts with `{magic, size, seq, reserved}`. **seq is a sequence lock:** the writer makes
+it odd, writes, makes it even; a reader copies and keeps the copy only if seq was even and
+unchanged. **seq moves only on a change** (`easempe_surface_update` compares first), so seq / 2 is
+the block's frame: a reader polls one word per display frame and copies only when it moved.
+
+| Offset | Block | Size | Writer | Contents |
+|---:|---|---:|---|---|
+| 0 | header | 256 | client 0–127, host 128–255 | magic "ESRF", version major/minor, size, features, client pid/id/instance/name/title, heartbeats, state, wanted/requested sizes, host flags |
+| 256 | grid | 1088 | client | cols, rows, intensity, flags, `level[32][32]` [y][x] |
+| 1344 | arc | 384 | client | rings, intensity, flags, `level[4][64]`, `dot[4]` (float turns) |
+| 1728 | labels | 9216 | client | cols, rows, group count, script kind, script[32], title[64], ring names [4][16], 32 groups {x1 y1 x2 y2 style name[16]}, `key[32][32][8]` |
+| 10944 | held | 192 | host | the held keys (a bit per key per row), the held ring keys |
+| 11136 | ring | 192 | host: dropped, head; client: tail | magic, size, capacity, slot size, dropped, head (own cache line), tail (own cache line) |
+| 11328 | events | 256 × 24 | host | the slots |
+| **17472** | | | | total |
+
+The event (24 bytes): `u64 time_ns` (CLOCK_MONOTONIC: the evdev time of the touch), `u8 kind`,
+`u8 touch` (the finger, 0xff none), `u8 x, y` (key; the ring in x), `i32 value`, `u16 fx, fy, z`,
+`u16 flags` (`POS`, `Z`, `FINE`). Kinds: `KEY` (1 down, 0 up), `KEY_MOVE`, `ENC` (ticks), `ENC_KEY`,
+`RESET` (every key and ring key up).
+
+### The event ring
+
+Single producer (the host), single consumer (the client), lock-free, as `native/src/ring.h`: a
+power-of-two slot array (256), `head` (the host's) and `tail` (the client's) run freely as
+32-bit counters and are masked; each side reads the other's word with acquire and publishes its
+own with release. **Overflow:** a full ring drops the new event and counts it in `dropped`. The
+**held block** is written before every key event, so it is right even when the event was dropped:
+a client that sees `dropped` move makes its keys match `held` (a lost key-up can't leave a stuck
+key). 256 slots are some seconds of frantic playing at a client that polls every 10 ms, so this is
+the exception.
+
+Who writes the ring: exactly one producer per host. With the native engine (phase 3) its thread
+writes every event, also those of Qt touches and scripts (posted to it as commands, as
+`easempe_touch` does today); without it, the Python host does.
+
+### Atomics, C and C++
+
+The words are plain `uint32_t` fields accessed with the GCC/Clang `__atomic` builtins
+(`easempe_surface_load/store`, the fences inside the helpers), as norns-ease's `noodles_shm.h`
+does. They work alike in C and C++ on the same memory and keep the layout a plain struct.
+`<stdatomic.h>`'s `_Atomic` isn't C++ before C++23 and `std::atomic<uint32_t>` isn't a layout
+contract with C, so neither is used in the structs.
+
+**Python** reads and writes the words with ctypes (one aligned load or store each) and gets the
+fences from libatomic's `atomic_thread_fence` (`surface_shm.FENCE == "libatomic"`). Without
+libatomic the protocol is right on x86 and between threads of one process, not across processes
+on ARM: the production writer on the Duet is the engine's (phase 3) or uses libatomic.
+
+### Versioning and layout rules
+
+- `version_major` (1) changes with any incompatible change; a host and a client of different
+  majors don't talk (the user's no-compatibility rule: no translation code). `version_minor`
+  counts additions: new fields in reserved space (zero = not set) or new blocks at the end (a
+  feature bit, a larger `size`). Each block carries its size; the ring its capacity and slot size.
+- Fixed-width fields only, no pointers, natural alignment, the 64-bit field only at 8-byte
+  offsets, every offset explicit: the file is identical on x86_64, i686, aarch64 and armv7. The
+  header `_Static_assert`s every block's size and offset (in C and C++); `native/tests/` checks
+  them on the build machine and `tests/test_surface_shm.py` with clang's four cross targets and
+  against the ctypes mirror field by field.
+- Native byte order: both sides are on one computer.
+
+## 4. The in-process API
+
+**One code path: the same layout in any memory.** A client in the same process (zynseq inside
+zynthian, with ease-mpe as zynthian's library) uses the same struct in an anonymous mapping or a
+memfd instead of a file; the protocol (seqlocks, the ring, presence) is identical, so there's one
+implementation and one set of tests. A separate C API (`easempe_surface_set_levels`,
+`…_poll_events`) would be a second protocol to keep equal to the shm one for no gain: the header's
+inline helpers *are* the API.
+
+- **C/C++:** the header's helpers: `easempe_surface_init` (on any zeroed memory),
+  `easempe_surface_update` / `_read` / `_seq` (blocks), `_push` / `_pop` / `_flush` (events),
+  `_alive` / `_heartbeat` (presence); the file helpers `_create` / `_attach` / `_detach` are only
+  for the shared file.
+- **Python:** `surface_shm.Client` / `Host` on a file today; phase 2 adds `from_address(addr)`
+  for memory a host hands over (an anonymous `mmap` or a C library's buffer).
+- **libeasempe** (phase 3) exports thin non-inline wrappers of the helpers, so ctypes code gets
+  real fences without libatomic, and `easempe_set_surface(e, surface, layout)`: the engine thread
+  writes the key events of a grid layout (the keys as pad rectangles in its table) straight into
+  the ring.
+
+## 5. Rendering and threads
+
+- **Drawing:** the QML items (`RemoteGrid`, `RemoteArc`) poll the blocks' `seq` once per display
+  frame (a `FrameAnimation`, Qt 6.4+, or the window's `afterAnimating`) and copy and redraw only
+  when it moved. No fixed timer: norns scripts redraw at 0–33 ms intervals and zynthian's canvas
+  ticks at 50 ms (measured by the norns-noodles session), and a 16 ms tick would add up to a frame
+  of latency to every LED change. One atomic load per block per frame when nothing changes. The
+  pads are a `Repeater` of simple items whose colour binds to a level array, the labels a text
+  layer redrawn only on the labels' frame.
+- **Touches, native:** the engine's evdev thread hit-tests and writes EV_KEY to the ring at touch
+  time (~1 ms after the kernel's event, its time in `time_ns`); the client takes it at its next
+  poll.
+- **Touches, Python (the fallback and phase 2):** Qt touch points → the bridge → `Host.key()` on
+  the Qt thread. Slower (the Qt event loop, the GIL) but the same events.
+- **Presence:** the host renews its heartbeat from its UI loop (250 ms); it is hidden-tolerant:
+  2 s of a stalled UI thread (GC, a page load) don't unplug the client's grid.
+- **The client** polls the ring as often as it likes (norns: matron's event loop, a few ms) and
+  writes the blocks whenever its LEDs or labels change; it never waits for the host.
+
+## 6. Sync with norns-ease
+
+The header lives in ease-mpe (`native/include/easempe_surface.h`) and is installed with the
+library (`meson install`: `includedir/easempe_surface.h`; `pkg-config --cflags easempe` finds
+it). norns-ease uses it in one of two ways:
+
+1. **Copy and test:** norns-ease keeps a copy at `plugin/easempe_surface.h` and a ctest compares it
+   byte for byte with ease-mpe's when the repository is next to it (`../ease-mpe` or
+   `EASEMPE_DIR`), skipping otherwise; its CI builds without ease-mpe. This is the zyncoder /
+   zynthian-ui pattern (a master copy and a byte-identical copy checked by a test).
+2. **Installed header (recommended):** norns-ease's `linux/CMakeLists.txt` finds `easempe` with
+   `pkg_check_modules` and includes `<easempe_surface.h>`; no copy. ease-mpe is packaged for Arch
+   and Nura (Nura's `-dev` subpackage has the headers), so the norns-ease builds on those systems
+   and the Duet get the header the running ease-mpe was built with. Its CI installs ease-mpe's
+   header (a `meson setup -Djack=disabled -Dtests=false` and `meson install` of the checkout,
+   seconds), or builds the surface code only when `easempe_surface.h` is found
+   (`check_include_file`); the former keeps the code always compiled.
+
+Recommendation: **2**. There is no second copy to drift, the version that matters is the one
+installed next to the running ease-mpe, and the layout asserts in the header itself fail the
+norns-ease build if anything were off. Copy-and-test only adds a check whose failure means
+"copy it again".
+
+## 7. Migration for norns
+
+In norns-ease (the norns-noodles session's work, after phase 2):
+
+- **stays:** the virtual grid and arc behind a pty speaking the monome serial protocol
+  (`vgrid_device.c`, `vgrid_proto.c`), so libmonome, matron and the scripts see real devices; the
+  physical monome devices (libmonome/serialosc).
+- **new in `headless_devices.cc`:** create `surface-norns-<NORNS_INSTANCE>.shm` at start
+  (features grid, arc, labels), renew the heartbeat from the lapse thread, plug the virtual grid
+  while the host is alive with `GRID_PLUGGED` (size: `grid_request_*` if set, else the current
+  one; `grid_wanted_*` says it back), the same for the arc; poll the ring (EV_KEY → `vgrid_key`,
+  EV_ENC → `vgrid_enc` and the dot, EV_ENC_KEY → `vgrid_enc_key`, EV_RESET and a new `host_id` →
+  every key up, `dropped` moved → match `held`); `grid_changed` / `arc_changed` write the grid
+  and arc blocks instead of the noodles shm's.
+- **the grid_labels mod** writes the labels block (through a small Lua binding in matron) instead
+  of the `.labels` file; groups become 0-based.
+- **removed (no compatibility):** SN_GRID_PLUG, SN_GRID_KEY, SN_ARC_PLUG, SN_ARC_ENC, SN_ARC_KEY
+  in `remote_protocol.h` and their UDP handling; the GRID and ARC blocks of `noodles_shm.h` and
+  their feature bits (a new NSHM version, since the later blocks move); the `.labels` file.
+  The Noodles window (`sdl_window.cc`, `vpanes.cc`) keeps its own panes.
+- zynthian's norns widget stops drawing the grid itself: ease-mpe's surface shows it.
+
+## 8. Phases
+
+1. **The header and its tests** (this round): `easempe_surface.h`, `native/tests/test_surface.c`
+   (layout, seqlocks, the ring, two threads, the file's creation, claim and presence; meson),
+   `ease_mpe/surface_shm.py` (the ctypes mirror and the reference client and host) with
+   `tests/test_surface_shm.py` (the mirror against the C offsets, the clang cross targets in C and
+   C++, the protocol in one process and in threads, a C client against the Python host).
+2. **ease-mpe's remote grid:** `RemoteGrid.qml` (varibright pads, labels, groups, title, the layout
+   options), a `SurfaceBridge` (the scan, the claim, presence, the blocks per frame, Qt touches →
+   `Host.key`), a host page in the standalone app (`--surface norns-0`, or a chooser of the
+   scanned ones), a test client in Python (`ease-mpe-surface-demo`: a grid that lights what is
+   pressed, labels, groups), tests offscreen.
+3. **The native ring writer:** libeasempe's exported helpers, `easempe_set_surface`, the grid's
+   keys as rectangles in the engine's table, a key action that writes EV_KEY / EV_KEY_MOVE with
+   the evdev time; the parity of Python's and the engine's events.
+4. **The arc:** `RemoteArc.qml`, the gestures (circular drag, fine, centre key), in Python and in
+   the engine.
+5. **zynthian:** the surfaces in zynthian's QML (the norns widget's grid replaced), the in-process
+   memory (`from_address`) for zynseq and others.
+
+## 9. Open questions for the user
+
+1. **A finger keeps its key** by default, *slide* as an option: right for norns scripts, or should
+   sliding be the default (step painting)?
+2. **Fine turning on the arc:** a second finger resting on the arc's background (proposed), or an
+   on-screen *fine* key only?
+3. **Several hosts:** one ease-mpe per client file (the `flock`); a second screen showing the same
+   norns would need a second ring (or a read-only viewer without keys). Enough for now?
