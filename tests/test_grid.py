@@ -467,8 +467,9 @@ class InstrumentGridTest(GridCase):
 @unittest.skipUnless(native.available(), "libeasempe not available")
 class NativeGridTest(GridCase):
     def test_device_touches_to_the_grid(self):
-        """With the native engine: in grid mode it plays nothing; its device's touches (from the
-        sample ring) press the keys; back on the keygrid it plays again."""
+        """With the native engine: in grid mode it plays nothing; it writes its device's touches
+        as key events itself (the host writes none, it follows them from the sample ring); back on
+        the keygrid it plays again and the host writes."""
         EV_SYN, EV_ABS = 0, 3
         SLOT, X, Y, TID = 0x2F, 0x35, 0x36, 0x39
         c = self.client()
@@ -478,10 +479,14 @@ class NativeGridTest(GridCase):
             inst = Instrument(None, Settings().updated(surface="grid"))
             h = self.host()
             inst.grid_sink = lambda e: (h.touch(e.kind, e.id, e.x, e.y, e.time, e.pressure, e.size, e.minor))
+            inst.grid_samples = h.samples
+            inst.grid_native = h.set_native
             h.set_active(True)
             h.set_visible(True)
             c.pop_all()
             inst.attach_native(engine, send_config=True)
+            self.assertTrue(h.native_writes)
+            pushed = h.events_pushed
             engine.set_device_info(native.device_info(1600, 800, slots=10))
             engine.set_transform(native.make_transform())
             inst.set_native_enabled(True)
@@ -491,15 +496,30 @@ class NativeGridTest(GridCase):
                                 (10, 20_000, EV_ABS, X, 250), (10, 20_000, EV_SYN, 0, 0),
                                 (10, 40_000, EV_ABS, TID, -1), (10, 40_000, EV_SYN, 0, 0)])
             engine.sync()
-            inst.poll()
-            h.flush()
-            events = c.pop_all()
+            events = c.pop_all()  # written by the engine, before any poll
             self.assertEqual(self.keys(events), [(shm.EV_KEY, 1, 0, 1), (shm.EV_KEY, 1, 0, 0), (shm.EV_KEY, 2, 0, 1),
                                                  (shm.EV_KEY, 2, 0, 0)])
             self.assertEqual(events[0].time_ns, 10_000_000_000)  # the evdev time
             self.assertEqual(got, [])
             self.assertEqual(inst.native.state()["touches"], [])
+            # A finger held: the host follows it from the samples (the markers), writes nothing
+            engine.feed_events([(10, 60_000, EV_ABS, TID, 9), (10, 60_000, EV_ABS, X, 350), (10, 60_000, EV_SYN, 0, 0)])
+            engine.sync()
+            inst.poll()
+            self.assertEqual(h.held(), {(3, 0)})
+            self.assertEqual([(t["kx"], t["ky"], t["finger"]) for t in h.touches()], [(3, 0, 0)])
+            self.assertEqual(h.events_pushed, pushed)
+            # A mouse touch goes to the engine too
+            inst.touch(TouchEvent(DOWN, 1, 4.5 / 16, 6.5 / 8, time=10_070_000))
+            engine.sync()
+            self.assertEqual(self.keys(c.pop_all()), [(shm.EV_KEY, 3, 0, 1), (shm.EV_KEY, 4, 6, 1)])
+            inst.poll()
+            self.assertEqual(h.held(), {(3, 0), (4, 6)})
+            # Back on the keygrid: the engine lets go (its keys up), the host writes again
             inst.apply_settings(surface="keygrid")
+            self.assertFalse(h.native_writes)
+            self.assertEqual([e.kind for e in c.pop_all()], [shm.EV_RESET])
+            self.assertEqual(c.read_held()[1], set())
             engine.feed_events([(11, 0, EV_ABS, TID, 6), (11, 0, EV_ABS, X, 150), (11, 0, EV_ABS, Y, 50),
                                 (11, 0, EV_SYN, 0, 0)])
             engine.sync()

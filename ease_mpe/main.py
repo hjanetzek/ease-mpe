@@ -628,6 +628,9 @@ class HeadlessGrid:
         self._status = None
         self._dirty = True
         instrument.grid_sink = self.sink
+        instrument.grid_samples = self.host.samples
+        instrument.grid_native = self.host.set_native
+        self.host.set_native(instrument.grid_engine)
         instrument.add_listener(self._changed)
 
     def _changed(self, what: str) -> None:
@@ -657,7 +660,10 @@ class HeadlessGrid:
 
     def close(self) -> None:
         self.instrument.remove_listener(self._changed)
+        for hook in ("grid_sink", "grid_samples", "grid_native"):
+            setattr(self.instrument, hook, None)
         self.host.close()
+        self.host.set_native(None)
 
 
 def native_status(engine, args, connected: str = "") -> str:

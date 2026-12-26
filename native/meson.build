@@ -21,7 +21,8 @@ if jack.found()
 endif
 
 inc = include_directories('include', 'src')
-sources = files('src/engine.c', 'src/evdev.c', 'src/jack_out.c', 'src/model.c', 'src/transform.c')
+sources = files('src/engine.c', 'src/evdev.c', 'src/jack_out.c', 'src/model.c', 'src/remote_grid.c',
+  'src/transform.c')
 deps = [threads, libm, jack]
 
 lib = library('easempe', sources,
@@ -55,6 +56,10 @@ if get_option('tests')
   surface = executable('test_surface', 'tests/test_surface.c',
     include_directories: inc, dependencies: threads)
   test('surface', surface)
+  # the engine's remote grid (the public API, the latency printed)
+  grid = executable('test_grid', 'tests/test_grid.c',
+    include_directories: inc, link_with: lib, dependencies: threads)
+  test('grid', grid, timeout: 60)
   if jack.found()
     jtest = executable('test_jack', 'tests/test_jack.c',
       include_directories: inc, link_with: lib, dependencies: [threads, jack])

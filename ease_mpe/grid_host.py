@@ -21,9 +21,20 @@ Sliding (``slide``, the default): a finger that moves onto another key releases 
 and presses the one it entered (painting steps, runs). Without it a finger keeps its key until it
 lifts (no accidental steps when it rolls; may suit small screens). Either way a key is down while
 at least one finger holds it: one down for the first, one up for the last.
+
+The native engine (phase 3, ``set_native``): while a client is claimed and alive, the engine's
+thread writes the key events (``easempe_set_remote_grid``: the same rules in C, at the touch's
+time, no Python on the path) and this host writes none: the ring has one producer. The hand-over:
+this host's keys go up (EV_RESET) and the engine gets the memory; back (no engine, the client
+lapsed or gone, another client, the grid off) the engine lets go of the memory (its keys up) and
+``sync`` waits for that before this host writes again. Meanwhile ``touch`` (mouse, Qt touches,
+scripts) posts the touches to the engine, and ``samples`` (the engine's touch samples, the
+instrument's ``grid_samples``) follows the touches the engine took, for the markers
+(``touches()``) and ``held()``.
 """
 
 import errno
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -111,6 +122,11 @@ class GridHost:
         self._wake = False
         self.events_pushed = 0
         self.touch_revision = 0
+        self.native = None
+        """The native engine (native.NativeEngine) the event writing goes to (set_native)."""
+        self._owner = False
+        self._native_sent = None
+        self._native_pos: dict[tuple[bool, int], tuple[float, float]] = {}
 
     # -- the client
 
@@ -142,10 +158,12 @@ class GridHost:
 
     def set_slide(self, on: bool) -> None:
         self.slide = bool(on)
+        self._sync_native()
 
     def set_size(self, size: str) -> None:
         self.size = parse_size(size)
         self._offer()
+        self._sync_native()
 
     def set_visible(self, on: bool) -> None:
         """The grid is shown now (GRID_VISIBLE); hidden: every key up."""
@@ -186,6 +204,7 @@ class GridHost:
                 self._flags()
             self.status = READY if alive else WAITING
             self._offer()
+        self._sync_native()
         return before != (self.status, self.clients, self.client.get("id"), self.client.get("title"),
                           self.client.get("grid"))
 
@@ -241,6 +260,8 @@ class GridHost:
         if self.host is None:
             return
         self.release_all()
+        if self._owner:
+            self._take_back()  # before the memory goes
         self.flush()
         self.host.detach()
         self.host = None
@@ -325,7 +346,86 @@ class GridHost:
                 self._labels_seq = lb.seq
                 self.labels = lb
                 labels = True
+        if grid:
+            self._sync_native()  # the shape
         return grid, labels
+
+    # -- the native engine
+
+    def set_native(self, engine) -> None:
+        """Hand the event writing to a native engine (None: this host writes). It takes it while
+        a client is claimed and alive (the module's doc: the hand-over)."""
+        if engine is not self.native and self._owner:
+            self._take_back()
+        self.native = engine
+        self._sync_native()
+
+    @property
+    def native_writes(self) -> bool:
+        """The native engine writes the key events now (this host writes none)."""
+        return self._owner
+
+    def _native_config(self) -> tuple:
+        cols, rows = self.shape
+        s = self.settings
+        z = None if s is None or not ex.z_enabled(s) else (s.z_source, s.z_in_min, s.z_in_max, s.z_curve,
+                                                           s.z_smooth)
+        return self.host.addr, cols, rows, self.slide, z
+
+    def _sync_native(self) -> None:
+        """The engine writes while there is one and a live client; its config follows the shape,
+        the slide and z."""
+        engine = self.native
+        if engine is None or engine.closed or self.host is None or not self._alive:
+            if self._owner:
+                self._take_back()
+            return
+        config = self._native_config()
+        if self._owner and config == self._native_sent:
+            return
+        if not self._owner:
+            self.release_all()  # this host's keys up: it writes until the engine has the memory
+            self.flush()
+        _, cols, rows, slide, z = config
+        engine.set_remote_grid(self.host.addr, shm.SIZE, cols, rows, slide, self.settings if z else None)
+        self._owner = True
+        self._native_sent = config
+
+    def _take_back(self) -> None:
+        """The engine lets go of the memory (its keys up); after the sync it writes nothing and
+        this host is the only writer again."""
+        engine = self.native
+        self._owner = False
+        self._native_sent = None
+        if engine is not None and not engine.closed:
+            engine.set_remote_grid(None)
+            engine.sync()  # the acknowledgement
+        elif self.host is not None:
+            self.host.reset()  # the engine went without letting go: its keys up here
+            self.host.wake()
+        if self._touches or self._count:
+            self._touches.clear()
+            self._count.clear()
+            self.touch_revision += 1
+        self._native_pos.clear()
+
+    def samples(self, samples: list[dict]) -> None:
+        """The native engine's touch samples (native.sample_dict; Instrument.grid_samples): those
+        it took (``grid``) are followed without writing (the markers, ``held()``) while it writes;
+        the others are touches for this host while it writes (the engine without a grid: phase 2's
+        way)."""
+        for smp in samples:
+            key = (smp["device"], smp["id"])
+            touch_id = smp["id"] + (1 << 20 if smp["device"] else 0)
+            if smp["x"] is not None:
+                self._native_pos[key] = (smp["x"], smp["y"])
+            x, y = self._native_pos.get(key, (None, None))
+            if smp["kind"] in (UP, CANCEL):
+                self._native_pos.pop(key, None)
+            if x is None or bool(smp.get("grid")) != self._owner:
+                continue  # taken by the other writer (around a hand-over)
+            self._touch(smp["kind"], touch_id, x, y, smp["time"], smp["pressure"], smp["touch_major"],
+                        smp["touch_minor"])
 
     # -- the touches
 
@@ -337,7 +437,19 @@ class GridHost:
 
     def touch(self, kind: str, touch_id: int, x: float | None, y: float | None, time_us: int | None = None,
               pressure=None, size=None, minor=None) -> None:
-        """A touch (kind touch.DOWN / MOVE / UP / CANCEL) in the key area's coordinates."""
+        """A touch (kind touch.DOWN / MOVE / UP / CANCEL) in the key area's coordinates; to the
+        native engine while it writes."""
+        if self._owner:
+            if x is None and kind == MOVE:
+                return
+            self.native.touch(kind, touch_id, math.nan if x is None else x, math.nan if y is None else y,
+                              pressure, size, minor, time_us)
+            return
+        self._touch(kind, touch_id, x, y, time_us, pressure, size, minor)
+
+    def _touch(self, kind, touch_id, x, y, time_us, pressure, size, minor) -> None:
+        """The rules (native/src/remote_grid.c has them too); writes only while the engine
+        doesn't (else this follows the touches it took)."""
         if kind == DOWN:
             if touch_id in self._touches:
                 self._lift(touch_id, time_us)
@@ -360,7 +472,7 @@ class GridHost:
             if key != t.key and self.slide:
                 self._release(t, time_us)
                 self._press(t, key, time_us)
-            elif self.client.get("events", 0) & shm.WANT_KEY_MOVE and t.key is not None:
+            elif self.client.get("events", 0) & shm.WANT_KEY_MOVE and t.key is not None and not self._owner:
                 fx, fy, z, flags = self._extra(t, t.key)
                 self.host.push(shm.EV_KEY_MOVE, t.key[0], t.key[1], 0, touch=t.finger, fx=fx, fy=fy, z=z,
                                flags=flags, time_ns=_ns(time_us))
@@ -403,7 +515,7 @@ class GridHost:
         t.key = key
         n = self._count.get(key, 0) + 1
         self._count[key] = n
-        if n == 1:
+        if n == 1 and not self._owner:
             fx, fy, z, flags = self._extra(t, key)
             self.host.key(key[0], key[1], True, touch=t.finger, fx=fx, fy=fy, z=z, flags=flags,
                           time_ns=_ns(time_us))
@@ -419,6 +531,8 @@ class GridHost:
             self._count[key] = n
             return
         self._count.pop(key, None)
+        if self._owner:
+            return
         fx, fy, z, flags = self._extra(t, key)
         self.host.key(key[0], key[1], False, touch=t.finger, fx=fx, fy=fy, z=z, flags=flags, time_ns=_ns(time_us))
         self.events_pushed += 1
@@ -429,7 +543,9 @@ class GridHost:
         had = bool(self._touches or self._count)
         self._touches.clear()
         self._count.clear()
-        if self.host is not None and had:
+        if self._owner:
+            self.native.remote_grid_release()  # the engine's keys (it decides about EV_RESET)
+        elif self.host is not None and had:
             self.host.reset()
             self.events_pushed += 1
             self._wake = True

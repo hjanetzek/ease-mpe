@@ -187,7 +187,7 @@ class TouchInput(ctypes.Structure):
 
 SAMPLE_PRESSURE, SAMPLE_MAJOR, SAMPLE_MINOR, SAMPLE_WIDTH_MAJOR, SAMPLE_WIDTH_MINOR, SAMPLE_ORIENTATION = \
     1, 2, 4, 8, 16, 32
-SAMPLE_DEVICE, SAMPLE_PLAYING, SAMPLE_POSITION = 64, 128, 256
+SAMPLE_DEVICE, SAMPLE_PLAYING, SAMPLE_POSITION, SAMPLE_GRID = 64, 128, 256, 512
 SAMPLE_RING = 2048
 
 
@@ -219,7 +219,7 @@ def sample_dict(smp: Sample) -> dict:
     def play(value):
         return value if playing else None
     return {"time": smp.time_us, "kind": KIND_NAMES.get(smp.kind, "move"), "id": smp.id, "slot": smp.slot,
-            "device": device, "pressure": opt(SAMPLE_PRESSURE, smp.pressure),
+            "device": device, "grid": bool(f & SAMPLE_GRID), "pressure": opt(SAMPLE_PRESSURE, smp.pressure),
             "touch_major": opt(SAMPLE_MAJOR, smp.touch_major), "touch_minor": opt(SAMPLE_MINOR, smp.touch_minor),
             "width_major": opt(SAMPLE_WIDTH_MAJOR, smp.width_major),
             "width_minor": opt(SAMPLE_WIDTH_MINOR, smp.width_minor),
@@ -236,6 +236,11 @@ def sample_dict(smp: Sample) -> dict:
             "z_level": play(None if smp.z_level < 0 else smp.z_level)}
 
 
+class RemoteGrid(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("cols", ctypes.c_int32), ("rows", ctypes.c_int32),
+                ("slide", ctypes.c_int32), ("z", Mapping), ("reserved", ctypes.c_int32 * 8)]
+
+
 class MidiMessage(ctypes.Structure):
     _fields_ = [("time_us", ctypes.c_uint64), ("len", ctypes.c_uint32), ("data", ctypes.c_uint8 * 4)]
 
@@ -244,7 +249,8 @@ STRUCTS = {"settings": Settings, "cell": Cell, "pad": Pad, "pad_settings": PadSe
            "device_info": DeviceInfo, "device_entry": DeviceEntry, "input_event": InputEvent, "config": Config,
            "touch_state": TouchState, "state": State, "stats": Stats, "midi_message": MidiMessage,
            "mapping": Mapping, "expression": Expression, "touch_input": TouchInput, "sample": Sample,
-           "pad_extra": PadExtra, "glide": Glide}
+           "pad_extra": PadExtra, "glide": Glide,
+           "remote_grid": RemoteGrid}
 
 
 # ---- Loading -------------------------------------------------------------------------------
@@ -309,6 +315,9 @@ def _bind(lib) -> None:
                                         c.POINTER(c.c_double), c.POINTER(c.c_double)]),
         "easempe_find_device": (c.c_int, [c.c_char_p, c.c_size_t]),
         "easempe_list_devices": (c.c_int, [c.POINTER(DeviceEntry), c.c_size_t]),
+        "easempe_remote_grid_init": (None, [c.POINTER(RemoteGrid)]),
+        "easempe_set_remote_grid": (c.c_int, [eng, c.c_void_p, c.c_size_t, c.POINTER(RemoteGrid)]),
+        "easempe_remote_grid_release": (c.c_int, [eng]),
     }
     for name, (restype, argtypes) in sigs.items():
         fn = getattr(lib, name)
@@ -794,6 +803,28 @@ class NativeEngine:
         if self._lib.easempe_get_device_info(self.handle, ctypes.byref(d)) != 0:
             return None
         return _info_dict(d)
+
+    def set_remote_grid(self, address: int | None, length: int = 0, cols: int = 16, rows: int = 8,
+                        slide: bool = True, settings=None) -> None:
+        """Write a remote grid's key events into the surface memory at ``address`` (``length``
+        bytes, a mapped easempe_surface; doc/NATIVE.md "The remote grid"): the touches press
+        cols x rows keys over the grid rect, sliding or not; ``settings``: z's source, range,
+        curve and smoothing (None: no z). The same address again changes the geometry and the
+        options; None lets go of the memory (its held keys up). The engine is the ring's only
+        writer from the command on; after ``set_remote_grid(None)`` and ``sync()`` it no longer
+        touches the memory."""
+        g = RemoteGrid()
+        self._lib.easempe_remote_grid_init(ctypes.byref(g))
+        g.cols, g.rows, g.slide = int(cols), int(rows), int(bool(slide))
+        if settings is not None:
+            _mapping(g.z, settings.z_source, settings.z_in_min, settings.z_in_max, settings.z_curve,
+                     settings.z_out_min, settings.z_out_max, settings.z_smooth)
+        _check(self._lib.easempe_set_remote_grid(self.handle, address or None, int(length) if address else 0,
+                                                 ctypes.byref(g) if address else None), "set_remote_grid")
+
+    def remote_grid_release(self) -> None:
+        """Every key of the remote grid up (EV_RESET if any was held), its touches forgotten."""
+        self._lib.easempe_remote_grid_release(self.handle)
 
     def connect(self, port: str) -> None:
         _check(self._lib.easempe_connect(self.handle, port.encode()), f"connect to {port}")

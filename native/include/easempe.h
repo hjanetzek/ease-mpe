@@ -487,6 +487,8 @@ enum easempe_sample_flags {
     EASEMPE_SAMPLE_DEVICE = 1 << 6,       /* from the evdev device (slot, raw_x, raw_y valid) */
     EASEMPE_SAMPLE_PLAYING = 1 << 7,      /* the model holds the touch: the fields below are valid */
     EASEMPE_SAMPLE_POSITION = 1 << 8,     /* x, y valid (the transform had a device range) */
+    EASEMPE_SAMPLE_GRID = 1 << 9,         /* the remote grid took it (easempe_set_remote_grid): the
+                                           * engine, not the host, wrote its key events */
 };
 typedef struct easempe_sample {
     uint64_t time_us;
@@ -611,6 +613,52 @@ size_t easempe_jack_error_text(int32_t error, uint32_t status, char *buf, size_t
 /* Connect our JACK port to a destination port (the standalone use; zynthian's autoconnect does
  * its own). -ENOTCONN without a JACK client. */
 int easempe_connect(easempe *engine, const char *destination_port);
+
+/* ---- The remote grid (doc/CONTROL_SURFACE_PLAN.md, phase 3) -----------------------------------
+ * The engine writes a remote grid's key events (easempe_surface.h) straight into its shared
+ * memory, on the engine thread, at the time of the touch: the touches (the device's and
+ * easempe_touch's) hit-test the keys, cols x rows uniform keys over the grid rect (the
+ * transform's), key (floor(x * cols), floor(y * rows)) clamped to the edge keys, y from the top.
+ * The rules are ease_mpe/grid_host.py's, event for event (the parity tests):
+ * - a key goes down when the first finger lands on it, up when the last one leaves it; a touch
+ *   gets the lowest finger number not in use (event.touch); a touch landing outside the grid
+ *   rect (or while the client isn't alive) is ignored, and so are its moves;
+ * - slide: a finger moving onto another key releases its key and presses the new one; without it
+ *   a finger keeps its key until it lifts; a finger off the rect's edge keeps the edge key;
+ * - the client's header.events_wanted, read at every event: WANT_KEY_POS / WANT_KEY_MOVE give
+ *   fx, fy (the finger in the key, clamped) and z (EV_F_Z: z's level through its curve, 0..65535,
+ *   once its source had a value; smoothed as easempe_mapping) on EV_KEY; WANT_KEY_MOVE an
+ *   EV_KEY_MOVE per move of a finger that keeps its key;
+ * - the held block before every key event; the event's time the touch's (us * 1000); one
+ *   easempe_surface_wake per touch frame (a SYN_REPORT) or command batch that pushed.
+ * While a grid is set, the touches go only to it: nothing plays (the held notes are released
+ * when it is set), no MIDI is produced.
+ *
+ * One producer: the event ring has exactly one writer. While the engine has a grid, it is the
+ * only one: the host stops writing before it sets the grid, and writes again only after
+ * easempe_set_remote_grid(engine, NULL, 0, NULL) followed by easempe_sync (the acknowledgement:
+ * after it the engine doesn't touch the memory). The host's own touch input (mouse, Qt touches,
+ * scripts) goes to easempe_touch meanwhile. The memory must stay mapped until then. */
+typedef struct easempe_remote_grid {
+    uint32_t size;              /* sizeof(easempe_remote_grid); easempe_remote_grid_init sets it */
+    int32_t cols, rows;         /* 1..32: the keys shown (the grid block's size, grid_host's shape) */
+    int32_t slide;              /* 1: sliding (the default), 0: a finger keeps its key */
+    easempe_mapping z;          /* z's source, range, curve and smoothing (out_min / out_max unused;
+                                 * source NONE: no z) */
+    int32_t reserved[8];
+} easempe_remote_grid;
+
+void easempe_remote_grid_init(easempe_remote_grid *grid);  /* 16 x 8, sliding, no z */
+/* Write a grid's key events into the surface memory at `surface` (`length` bytes, a mapping of
+ * easempe_surface; easempe_surface_valid, else -EPROTO; -EINVAL for a wrong grid). The same
+ * memory again: the grid's geometry and options change, the fingers keep their keys. Other
+ * memory (or NULL: none): the engine lets go of the old one first: the held keys up (the held
+ * block cleared, an EV_RESET if it held any, a wake), its touches forgotten; touches down at the
+ * change are ignored until they lift. */
+int easempe_set_remote_grid(easempe *engine, void *surface, size_t length, const easempe_remote_grid *grid);
+/* Every key up (the held block cleared, EV_RESET if any was held), the touches forgotten: the
+ * host hid the grid or lost its client. */
+int easempe_remote_grid_release(easempe *engine);
 
 /* Pure helpers (no engine). */
 /* The grid position of a raw device position: 0, or -EINVAL for a degenerate range. */

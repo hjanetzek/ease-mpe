@@ -139,6 +139,9 @@ class EaseBridge(QObject):
         register_surface_types()
         self._grid = SurfaceBridge(route=self.source.emit, parent=self)
         instrument.grid_sink = self._grid.sink
+        instrument.grid_samples = self._grid.host.samples
+        instrument.grid_native = self._grid.host.set_native
+        self._grid.host.set_native(instrument.grid_engine)
         self._grid.infoChanged.connect(self.statusChanged)
         self._grid_options()
         instrument.add_listener(self._on_change)
@@ -164,6 +167,11 @@ class EaseBridge(QObject):
         self._grid.close()
         if self.instrument.grid_sink == self._grid.sink:
             self.instrument.grid_sink = None
+        if self.instrument.grid_samples == self._grid.host.samples:
+            self.instrument.grid_samples = None
+        if self.instrument.grid_native == self._grid.host.set_native:
+            self.instrument.grid_native = None
+        self._grid.host.set_native(None)
         self.instrument.remove_listener(self._on_change)
         if self.instrument.monitor == self._on_midi:
             self.instrument.monitor = None

@@ -22,6 +22,7 @@
 #include "evdev.h"
 #include "jack_out.h"
 #include "model.h"
+#include "remote_grid.h"
 #include "ring.h"
 
 #ifndef EASEMPE_VERSION_STRING
@@ -37,7 +38,7 @@
 
 enum {
     CMD_TOUCH, CMD_EVENT, CMD_DEVINFO, CMD_TABLE, CMD_TRANSFORM, CMD_ENABLE, CMD_CONFIG, CMD_RELEASE,
-    CMD_RESET, CMD_DEVICE_INPUT,
+    CMD_RESET, CMD_DEVICE_INPUT, CMD_GRID, CMD_GRID_RELEASE,
 };
 
 typedef struct command {
@@ -50,6 +51,7 @@ typedef struct command {
         model_table *table;
         easempe_transform transform;
         int enabled;
+        struct { easempe_surface *surface; easempe_remote_grid cfg; } grid;
     } u;
 } command;
 
@@ -88,6 +90,7 @@ struct easempe {
     int32_t ignored[MAX_IGNORED];
     int nignored;
     uint64_t now_us;
+    remote_grid grid;           /* the remote grid's key events (easempe_set_remote_grid) */
 
     /* Outputs */
     spsc_ring monitor;
@@ -139,6 +142,7 @@ size_t easempe_sizeof(const char *name)
         {"mapping", sizeof(easempe_mapping)}, {"expression", sizeof(easempe_expression)},
         {"touch_input", sizeof(easempe_touch_input)}, {"sample", sizeof(easempe_sample)},
         {"pad_extra", sizeof(easempe_pad_extra)}, {"glide", sizeof(easempe_glide)},
+        {"remote_grid", sizeof(easempe_remote_grid)},
     };
     for (size_t i = 0; name != NULL && i < sizeof sizes / sizeof sizes[0]; i++)
         if (strcmp(name, sizes[i].name) == 0)
@@ -245,7 +249,7 @@ static void emit(void *user, const uint8_t *data, uint32_t len)
 /* A sample of a touch event: the raw values (slot NULL: injected, raw the contact), the model's
  * touch after it. Only while sampling; never waits (a full ring drops it). */
 static void record(easempe *e, int kind, int32_t id, int slot_index, const mt_slot *slot, const model_raw *raw,
-                   int has_pos, double x, double y)
+                   int has_pos, double x, double y, int grid)
 {
     if (!atomic_load_explicit(&e->sampling, memory_order_relaxed))
         return;
@@ -311,6 +315,8 @@ static void record(easempe *e, int kind, int32_t id, int slot_index, const mt_sl
             break;
         }
     }
+    if (grid)
+        f |= EASEMPE_SAMPLE_GRID;
     smp.flags = f;
     if (!spsc_push(&e->samples, &smp))
         atomic_fetch_add_explicit(&e->samples_dropped, 1, memory_order_relaxed);
@@ -341,12 +347,22 @@ static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_
     double x = 0, y = 0;
     int has_pos = easempe_map_point(&e->tf, &e->dev, slot->x, slot->y, &x, &y) == 0;
     int i = ignored_index(e, id);
+    if (e->grid.s != NULL) {
+        /* The remote grid takes the device's touches (nothing plays) */
+        if (kind == EASEMPE_UP && i >= 0)
+            e->ignored[i] = e->ignored[--e->nignored];
+        int grid = e->device_input != 0;
+        if (grid)
+            rg_input(&e->grid, kind, id, 1, has_pos, x, y, &raw, time_us);
+        record(e, kind, id, slot_index, slot, &raw, has_pos, x, y, grid);
+        return;
+    }
     if (kind == EASEMPE_UP) {
         if (i >= 0)
             e->ignored[i] = e->ignored[--e->nignored];
         else if (model_input_ex(&e->m, EASEMPE_UP, id, 0, 0, 1, time_us, &raw))
             publish(e);
-        record(e, kind, id, slot_index, slot, &raw, has_pos, x, y);
+        record(e, kind, id, slot_index, slot, &raw, has_pos, x, y, 0);
         return;
     }
     int plays = i < 0;
@@ -357,7 +373,7 @@ static void on_mt(void *user, int kind, int32_t id, const mt_slot *slot, uint64_
     }
     if (plays && has_pos && model_input_ex(&e->m, kind, id, x, y, 1, time_us, &raw))
         publish(e);
-    record(e, kind, id, slot_index, slot, &raw, has_pos, x, y);
+    record(e, kind, id, slot_index, slot, &raw, has_pos, x, y, 0);
 }
 
 static void set_device(easempe *e, const easempe_device_info *info, int fd)
@@ -377,6 +393,17 @@ static void set_device(easempe *e, const easempe_device_info *info, int fd)
 /* The device's touches end (unplugged, replaced): UPs for them. */
 static void drop_device_touches(easempe *e)
 {
+    /* The grid's: UPs, also as samples (the host follows the grid's touches by them) */
+    model_raw none = {-1, -1, -1};
+    mt_slot gone = {.tid = -1, .pressure = -1, .major = -1, .minor = -1, .wmajor = -1, .wminor = -1,
+                    .orientation = MT_UNKNOWN, .reported = -1};
+    for (int i = e->grid.ntouches - 1; i >= 0; i--)
+        if (e->grid.touches[i].from_device) {
+            int32_t id = e->grid.touches[i].id;
+            rg_input(&e->grid, EASEMPE_UP, id, 1, 0, 0, 0, &none, e->now_us);
+            record(e, EASEMPE_UP, id, -1, &gone, &none, 0, 0, 0, 1);
+        }
+    rg_wake(&e->grid);
     int changed = 0;
     for (int i = e->m.ntouches - 1; i >= 0; i--)
         if (e->m.touches[i].from_device)
@@ -452,6 +479,8 @@ static void read_device(easempe *e)
             easempe_input_event ev = {evs[i].input_event_sec, evs[i].input_event_usec, evs[i].type,
                                       evs[i].code, evs[i].value};
             mt_feed(&e->parser, &ev);
+            if (ev.type == EV_SYN && ev.code == SYN_REPORT)
+                rg_wake(&e->grid);  /* one wake per touch frame */
         }
         if (count < sizeof evs / sizeof evs[0])
             return;
@@ -466,16 +495,21 @@ static void execute(easempe *e, command *c)
     switch (c->type) {
     case CMD_TOUCH: {
         model_raw raw = {c->u.touch.pressure, c->u.touch.size, c->u.touch.minor};
-        if (e->enabled && model_input_ex(&e->m, c->u.touch.kind, c->u.touch.id, c->u.touch.x, c->u.touch.y, 0,
-                                         c->time_us, &raw))
+        int grid = e->grid.s != NULL;
+        if (grid)
+            rg_input(&e->grid, c->u.touch.kind, c->u.touch.id, 0, 1, c->u.touch.x, c->u.touch.y, &raw, c->time_us);
+        else if (e->enabled && model_input_ex(&e->m, c->u.touch.kind, c->u.touch.id, c->u.touch.x, c->u.touch.y,
+                                              0, c->time_us, &raw))
             publish(e);
-        record(e, c->u.touch.kind, c->u.touch.id, -1, NULL, &raw, 1, c->u.touch.x, c->u.touch.y);
+        record(e, c->u.touch.kind, c->u.touch.id, -1, NULL, &raw, 1, c->u.touch.x, c->u.touch.y, grid);
         break;
     }
     case CMD_EVENT:
         if (e->have_dev && e->fd < 0) {
             atomic_fetch_add_explicit(&e->events_read, 1, memory_order_relaxed);
             mt_feed(&e->parser, &c->u.event);
+            if (c->u.event.type == EV_SYN && c->u.event.code == SYN_REPORT)
+                rg_wake(&e->grid);  /* one wake per touch frame */
         }
         break;
     case CMD_DEVINFO:
@@ -534,6 +568,16 @@ static void execute(easempe *e, command *c)
         model_reset(&e->m);
         publish(e);
         break;
+    case CMD_GRID:
+        if (c->u.grid.surface != NULL && e->grid.s == NULL) {
+            model_release_all(&e->m);  /* the touches go to the grid from now: nothing plays */
+            publish(e);
+        }
+        rg_set(&e->grid, c->u.grid.surface, &c->u.grid.cfg);
+        break;
+    case CMD_GRID_RELEASE:
+        rg_release(&e->grid);
+        break;
     }
 }
 
@@ -550,6 +594,7 @@ static void drain(easempe *e)
         pthread_cond_broadcast(&e->qcond);
     }
     pthread_mutex_unlock(&e->qlock);
+    rg_wake(&e->grid);  /* the batch's injected touches, a release */
 }
 
 static void drain_here(easempe *e)
@@ -765,6 +810,7 @@ easempe *easempe_create(const easempe_config *config)
     model_init(&e->m, emit, e);
     easempe_transform_init(&e->tf);
     mt_init(&e->parser, MT_MAX_SLOTS, -1, on_mt, e);
+    rg_init(&e->grid);
     publish(e);
     return e;
 }
@@ -962,6 +1008,29 @@ int easempe_touch_ex(easempe *e, const easempe_touch_input *t)
     c.u.touch.pressure = t->pressure < 0 ? -1 : t->pressure;
     c.u.touch.size = t->major < 0 ? -1 : t->major;
     c.u.touch.minor = t->minor < 0 ? -1 : t->minor;
+    return post(e, &c);
+}
+
+int easempe_set_remote_grid(easempe *e, void *surface, size_t length, const easempe_remote_grid *grid)
+{
+    command c = {.type = CMD_GRID};
+    if (surface != NULL) {
+        if (!easempe_surface_valid((const easempe_surface *)surface, length))
+            return -EPROTO;
+        int err = rg_check(grid);
+        if (err != 0)
+            return err;
+        c.u.grid.cfg = *grid;
+    } else {
+        easempe_remote_grid_init(&c.u.grid.cfg);
+    }
+    c.u.grid.surface = surface;
+    return post(e, &c);
+}
+
+int easempe_remote_grid_release(easempe *e)
+{
+    command c = {.type = CMD_GRID_RELEASE};
     return post(e, &c);
 }
 

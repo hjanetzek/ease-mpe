@@ -179,9 +179,13 @@ class Instrument:
         self._native_selects: set[int] = set()
         self.grid_sink: Callable[[TouchEvent], None] | None = None
         """On the remote grid (settings.surface "grid"): the touches go here and nothing plays
-        (no MIDI; grid_host.GridHost.touch_event). With the native engine its device's touches
-        come here too (from its sample ring, through ``poll``)."""
-        self._native_ids: dict[tuple[bool, int], tuple[float, float]] = {}
+        (no MIDI; grid_host.GridHost.touch)."""
+        self.grid_samples: Callable[[list[dict]], None] | None = None
+        """On the remote grid with the native engine: its touch samples (``poll``;
+        grid_host.GridHost.samples)."""
+        self.grid_native: Callable[[object], None] | None = None
+        """Told the engine the remote grid's events go to (``grid_engine``) whenever it changes
+        (grid_host.GridHost.set_native): before it is detached, it's None."""
         self._engine_quiet = False
         self._build()
 
@@ -218,8 +222,9 @@ class Instrument:
 
     def _engine_state(self, force: bool = False) -> None:
         """The native engine is quiet while a calibration runs or the remote grid is shown (it
-        only records its touches, for those); after that, or with ``force``
-        (set_native_enabled), it plays as the screen says."""
+        only records its touches, for those; on the remote grid it writes the key events itself,
+        ``grid_engine``); after that, or with ``force`` (set_native_enabled), it plays as the
+        screen says."""
         quiet = self.calibration is not None or self.remote_grid
         self.native.set_sampling(self._sampling or quiet)
         if quiet:
@@ -227,6 +232,17 @@ class Instrument:
         elif force or self._engine_quiet:
             self.native.enable(self._native_enabled)
         self._engine_quiet = quiet
+        self._grid_native()
+
+    @property
+    def grid_engine(self):
+        """The native engine the remote grid's key events go to (its host hands the writing to
+        it), None: the Python host writes them."""
+        return self.native if self.remote_grid and self.calibration is None else None
+
+    def _grid_native(self) -> None:
+        if self.grid_native is not None:
+            self.grid_native(self.grid_engine)
 
     def set_aspect(self, aspect: float) -> None:
         """The surface's width / height in pixels (the bridge gives it when the surface's size
@@ -373,19 +389,9 @@ class Instrument:
             self._samples.extend(samples)
 
     def _grid_samples(self, samples: list[dict]) -> None:
-        """The native engine's device touches as touch events to the remote grid (grid_sink)."""
-        sink = self.grid_sink
-        for smp in samples:
-            key = (smp["device"], smp["id"])
-            touch_id = smp["id"] + (1 << 20 if smp["device"] else 0)
-            if smp["x"] is not None:
-                self._native_ids[key] = (smp["x"], smp["y"])
-            x, y = self._native_ids.get(key, (None, None))
-            if smp["kind"] in (UP, CANCEL):
-                self._native_ids.pop(key, None)
-            if sink is not None and x is not None:
-                sink(TouchEvent(smp["kind"], touch_id, x, y, smp["pressure"], smp["touch_major"],
-                                smp["touch_minor"], smp["time"]))
+        """The native engine's touches to the remote grid's host (grid_samples)."""
+        if self.grid_samples is not None and samples:
+            self.grid_samples(samples)
 
     def start(self) -> None:
         """The MPE zone configuration (at the start, after the zone changed, and for a synth
@@ -431,6 +437,7 @@ class Instrument:
             engine.sync()
             self.poll()
             self.native = None
+            self._grid_native()  # the remote grid's host writes again
             self._changed("touches")
             self._changed("output")
             return engine

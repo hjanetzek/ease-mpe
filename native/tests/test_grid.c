@@ -1,0 +1,275 @@
+/* The engine's remote grid (easempe_set_remote_grid): a device's touch frames as key events in
+ * the surface memory, the held block, the hand-over (the engine lets go: EV_RESET, then it doesn't
+ * write), the checks of the arguments, and the latency from a fed touch frame to a client asleep
+ * in easempe_surface_wait (printed; the engine thread running).
+ *
+ * The event rules themselves are checked against Python's GridHost, event for event, by
+ * tests/test_grid_native.py.
+ *
+ * Copyright (c) 2026 Hannes Janetzek
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/input.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "easempe.h"
+#include "easempe_surface.h"
+
+static int checks, failures;
+
+#define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
+    fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, __func__, #cond); } } while (0)
+#define CHECK_EQ(a, b) do { long long _a = (long long)(a), _b = (long long)(b); checks++; if (_a != _b) { \
+    failures++; fprintf(stderr, "%s:%d: %s: %s == %lld, expected %lld\n", __FILE__, __LINE__, __func__, \
+    #a, _a, _b); } } while (0)
+
+/* A client's surface in shared anonymous memory: ready, alive */
+static easempe_surface *client(void)
+{
+    void *m = mmap(NULL, sizeof(easempe_surface), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) {
+        perror("mmap");
+        exit(1);
+    }
+    easempe_surface *s = m;
+    easempe_surface_init(s, "test", 0, 7, (uint32_t)getpid(), EASEMPE_SURFACE_F_GRID);
+    easempe_surface_heartbeat(&s->header.client_heartbeat_ms);
+    easempe_surface_store(&s->header.client_state, EASEMPE_SURFACE_READY);
+    return s;
+}
+
+/* An engine without a device thread: a 1600 x 800 replay device over the whole grid rect */
+static easempe *engine(void)
+{
+    easempe_config cfg;
+    easempe_config_init(&cfg);
+    cfg.rt_priority = 0;
+    easempe *e = easempe_create(&cfg);
+    easempe_device_info info;
+    memset(&info, 0, sizeof info);
+    info.x_max = 1600;
+    info.y_max = 800;
+    info.slots = 10;
+    easempe_set_device_info(e, &info);
+    easempe_transform t;
+    easempe_transform_init(&t);
+    easempe_set_transform(e, &t);
+    return e;
+}
+
+static size_t ev(easempe_input_event *out, size_t n, uint64_t time_us, uint16_t type, uint16_t code, int32_t value)
+{
+    out[n].sec = (int64_t)(time_us / 1000000u);
+    out[n].usec = (int64_t)(time_us % 1000000u);
+    out[n].type = type;
+    out[n].code = code;
+    out[n].value = value;
+    return n + 1;
+}
+
+/* A frame of slot 0: a landing (tid >= 0 new), a move (tid -2: keep), a lift (tid -1) */
+static void frame(easempe *e, uint64_t time_us, int32_t tid, int32_t x, int32_t y)
+{
+    easempe_input_event evs[6];
+    size_t n = ev(evs, 0, time_us, EV_ABS, ABS_MT_SLOT, 0);
+    if (tid != -2)
+        n = ev(evs, n, time_us, EV_ABS, ABS_MT_TRACKING_ID, tid);
+    if (tid != -1) {
+        n = ev(evs, n, time_us, EV_ABS, ABS_MT_POSITION_X, x);
+        n = ev(evs, n, time_us, EV_ABS, ABS_MT_POSITION_Y, y);
+    }
+    n = ev(evs, n, time_us, EV_SYN, SYN_REPORT, 0);
+    easempe_feed_events(e, evs, n);
+}
+
+static int pop(easempe_surface *s, easempe_surface_event *out, int max)
+{
+    int n = 0;
+    while (n < max && easempe_surface_pop(s, &out[n]))
+        n++;
+    return n;
+}
+
+static void test_device_keys(void)
+{
+    easempe_surface *s = client();
+    easempe *e = engine();
+    easempe_remote_grid g;
+    easempe_remote_grid_init(&g);
+    CHECK_EQ(g.cols, 16);
+    CHECK_EQ(g.rows, 8);
+    CHECK_EQ(g.slide, 1);
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), 0);
+    /* key (1, 0) of 16 x 8 (100 x 100 device units a key), a slide to (2, 0), the lift */
+    frame(e, 10000000, 5, 150, 50);
+    frame(e, 10020000, -2, 250, 50);
+    easempe_sync(e);
+    CHECK_EQ(s->held.key[0], 1u << 2);
+    frame(e, 10040000, -1, 0, 0);
+    easempe_sync(e);
+    easempe_surface_event evs[16];
+    int n = pop(s, evs, 16);
+    CHECK_EQ(n, 4);
+    int want[4][3] = {{1, 0, 1}, {1, 0, 0}, {2, 0, 1}, {2, 0, 0}};
+    for (int i = 0; i < n && i < 4; i++) {
+        CHECK_EQ(evs[i].kind, EASEMPE_EV_KEY);
+        CHECK_EQ(evs[i].x, want[i][0]);
+        CHECK_EQ(evs[i].y, want[i][1]);
+        CHECK_EQ(evs[i].value, want[i][2]);
+        CHECK_EQ(evs[i].touch, 0);
+        CHECK_EQ(evs[i].flags, 0);  /* no POS, MOVE wanted */
+    }
+    CHECK_EQ(evs[0].time_ns, 10000000000ull);
+    CHECK_EQ(evs[1].time_ns, 10020000000ull);
+    CHECK_EQ(s->held.key[0], 0);
+    CHECK_EQ(s->held.h.seq, 8);  /* four changes of the held block: (1, 0), none, (2, 0), none */
+
+    /* No MIDI: nothing plays, also when enabled */
+    easempe_enable(e, 1);
+    frame(e, 11000000, 6, 50, 750);
+    easempe_sync(e);
+    easempe_state st;
+    easempe_get_state(e, &st);
+    CHECK_EQ(st.touch_count, 0);
+    easempe_midi_message msgs[8];
+    CHECK_EQ(easempe_read_monitor(e, msgs, 8), 0);
+    CHECK_EQ(pop(s, evs, 16), 1);
+    CHECK_EQ(s->held.key[7], 1);
+
+    /* The hand-over: the engine lets go (the key up as EV_RESET), then writes nothing */
+    CHECK_EQ(easempe_set_remote_grid(e, NULL, 0, NULL), 0);
+    easempe_sync(e);
+    n = pop(s, evs, 16);
+    CHECK_EQ(n, 1);
+    CHECK_EQ(evs[0].kind, EASEMPE_EV_RESET);
+    CHECK_EQ(s->held.key[7], 0);
+    uint32_t head = s->ring.head;
+    frame(e, 11020000, -2, 450, 450);
+    frame(e, 11040000, -1, 0, 0);
+    frame(e, 11060000, 7, 450, 450);
+    easempe_sync(e);
+    CHECK_EQ(s->ring.head, head);
+    easempe_destroy(e);
+    munmap(s, sizeof *s);
+}
+
+static void test_arguments(void)
+{
+    easempe_surface *s = client();
+    easempe *e = engine();
+    easempe_remote_grid g;
+    easempe_remote_grid_init(&g);
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s - 1, &g), -EPROTO);
+    s->header.version_major = 99;
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), -EPROTO);
+    s->header.version_major = EASEMPE_SURFACE_VERSION_MAJOR;
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, NULL), -EINVAL);
+    g.cols = 33;
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), -EINVAL);
+    easempe_remote_grid_init(&g);
+    g.z.source = EASEMPE_SOURCE_PRESSURE;
+    g.z.in_max = g.z.in_min;
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), -EINVAL);
+    g.z.in_max = 100;
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), 0);
+    g.size = 0;
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), -EINVAL);
+    CHECK_EQ(easempe_sizeof("remote_grid"), sizeof(easempe_remote_grid));
+    /* A client that stopped: its keys aren't pressed */
+    easempe_surface_store(&s->header.client_state, EASEMPE_SURFACE_STOPPED);
+    frame(e, 1000000, 1, 50, 50);
+    easempe_sync(e);
+    CHECK_EQ(s->ring.head, 0);
+    easempe_destroy(e);
+    munmap(s, sizeof *s);
+}
+
+/* ---- The latency: a fed frame to the client's wake --------------------------------------- */
+
+#define ROUNDS 400
+
+typedef struct {
+    easempe_surface *s;
+    uint64_t woke[ROUNDS];
+    int n;
+} waiter;
+
+static void *wait_loop(void *arg)
+{
+    waiter *w = arg;
+    while (w->n < ROUNDS) {
+        int r = easempe_surface_wait(w->s, 2000);
+        uint64_t now = easempe_surface_now_ns();
+        if (r <= 0)
+            break;
+        easempe_surface_event evs[8];
+        int got = pop(w->s, evs, 8);
+        for (int i = 0; i < got && w->n < ROUNDS; i++)
+            w->woke[w->n++] = now - evs[i].time_ns;  /* from the frame's (evdev) time */
+    }
+    return NULL;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void test_latency(void)
+{
+    easempe_surface *s = client();
+    easempe *e = engine();
+    easempe_remote_grid g;
+    easempe_remote_grid_init(&g);
+    easempe_set_remote_grid(e, s, sizeof *s, &g);
+    CHECK_EQ(easempe_start(e), 0);
+    static waiter w;
+    w.s = s;
+    w.n = 0;
+    pthread_t th;
+    pthread_create(&th, NULL, wait_loop, &w);
+    for (int i = 0; i < ROUNDS; i++) {
+        /* the client asleep before the frame comes */
+        for (int spin = 0; spin < 2000 && !easempe_surface_load(&s->ring.waiting); spin++)
+            usleep(50);
+        usleep(200);
+        easempe_surface_heartbeat(&s->header.client_heartbeat_ms);
+        uint64_t t = easempe_surface_now_ns() / 1000u;
+        if (i % 2 == 0)
+            frame(e, t, 100 + i, 50 + (i % 16) * 100, 50);
+        else
+            frame(e, t, -1, 0, 0);
+    }
+    pthread_join(th, NULL);
+    CHECK_EQ(w.n, ROUNDS);
+    easempe_stats stats;
+    easempe_get_stats(e, &stats);
+    qsort(w.woke, (size_t)w.n, sizeof w.woke[0], cmp_u64);
+    if (w.n > 0)
+        printf("remote grid latency (a fed frame to the client's wake, %d frames, engine thread %s): "
+               "median %.1f us, p90 %.1f us, p99 %.1f us, max %.1f us\n",
+               w.n, stats.realtime ? "SCHED_FIFO" : "SCHED_OTHER", w.woke[w.n / 2] / 1000.0,
+               w.woke[w.n * 9 / 10] / 1000.0, w.woke[w.n * 99 / 100] / 1000.0, w.woke[w.n - 1] / 1000.0);
+    if (w.n > 0)
+        CHECK(w.woke[w.n / 2] < 1000000u);  /* the median well under 1 ms */
+    easempe_stop(e);
+    easempe_destroy(e);
+    munmap(s, sizeof *s);
+}
+
+int main(void)
+{
+    test_device_keys();
+    test_arguments();
+    test_latency();
+    printf("%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
