@@ -57,7 +57,8 @@ from .mapper import Cell, Keygrid
 from .midi import describe
 from .mpe_out import bend_semitones, bend_value, make_out
 from .output import MidiOut, TapOut, as_output
-from .settings import IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_KEYGRID, Settings, SettingsError, Y_ABSOLUTE
+from .settings import (IN_KEY, MODE_CHANNEL, PAD_VELOCITY_DISTANCE, SURFACE_GRID, SURFACE_KEYGRID, Settings,
+                       SettingsError, Y_ABSOLUTE)
 from .touch import CANCEL, DOWN, MOVE, UP, TouchEvent
 
 MIDI_LOG = 64
@@ -66,8 +67,10 @@ SAMPLES = 4096
 # A cell counts as sounding (lit) while a touch's pitch is this close to its note (semitones)
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
-DISPLAY_KEYS = ("touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents")
-"""Settings only the surfaces' drawing reads: changing them keeps the held notes."""
+DISPLAY_KEYS = ("touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents", "grid_client",
+                "grid_slide", "grid_labels", "grid_size")
+"""Settings only the surfaces' drawing (and the remote grid's host) reads: changing them keeps
+the held notes."""
 CHANNEL_KEYS = ("mode", "master", "member_count", "member_channels", "exclude_channels", "channel",
                 "send_config", "bend_range", "master_bend_range", "channel_bend_range")
 
@@ -174,6 +177,12 @@ class Instrument:
         self._tap = TapOut(self._output, self._sent)
         self._pending_preset = 0
         self._native_selects: set[int] = set()
+        self.grid_sink: Callable[[TouchEvent], None] | None = None
+        """On the remote grid (settings.surface "grid"): the touches go here and nothing plays
+        (no MIDI; grid_host.GridHost.touch_event). With the native engine its device's touches
+        come here too (from its sample ring, through ``poll``)."""
+        self._native_ids: dict[tuple[bool, int], tuple[float, float]] = {}
+        self._engine_quiet = False
         self._build()
 
     # Setup
@@ -200,6 +209,24 @@ class Instrument:
         self.midi = make_out(self._tap, s)
         if self.native is not None:
             self.native.set_table(self.grid, s, self.pads, self.glide)
+            self._engine_state()
+
+    @property
+    def remote_grid(self) -> bool:
+        """The remote grid is shown: the touches go to grid_sink, nothing plays."""
+        return self.settings.surface == SURFACE_GRID
+
+    def _engine_state(self, force: bool = False) -> None:
+        """The native engine is quiet while a calibration runs or the remote grid is shown (it
+        only records its touches, for those); after that, or with ``force``
+        (set_native_enabled), it plays as the screen says."""
+        quiet = self.calibration is not None or self.remote_grid
+        self.native.set_sampling(self._sampling or quiet)
+        if quiet:
+            self.native.enable(False)
+        elif force or self._engine_quiet:
+            self.native.enable(self._native_enabled)
+        self._engine_quiet = quiet
 
     def set_aspect(self, aspect: float) -> None:
         """The surface's width / height in pixels (the bridge gives it when the surface's size
@@ -209,7 +236,7 @@ class Instrument:
             if not aspect > 0 or abs(aspect - self.aspect) <= 1e-3 * self.aspect:
                 return
             self.aspect = float(aspect)
-            if self.settings.surface == SURFACE_KEYGRID:
+            if self.settings.surface in (SURFACE_KEYGRID, SURFACE_GRID):
                 return
             self.release_all()
             self._build()
@@ -259,8 +286,7 @@ class Instrument:
                                                    mm_source=self.mm_source)
             self.calibration_note = ""
             if self.native is not None:
-                self.native.enable(False)
-                self.native.set_sampling(True)
+                self._engine_state()
                 self.native.read_samples()  # what came before
             self._changed("calibration")
 
@@ -310,8 +336,7 @@ class Instrument:
         self.calibration = None
         if self.native is not None:
             self._drain_native()
-            self.native.set_sampling(self._sampling)
-            self.native.enable(self._native_enabled)
+            self._engine_state()
         if c.phase == cal.DONE and c.result is not None:
             hand, values = c.result
             g = pd.calibration_geometry(values, self.settings.hands_arc)
@@ -330,13 +355,15 @@ class Instrument:
         and takes this when the calibration ends."""
         with self.lock:
             self._native_enabled = bool(enabled)
-            if self.native is not None and self.calibration is None:
-                self.native.enable(self._native_enabled)
+            if self.native is not None:
+                self._engine_state(force=True)
 
     def _drain_native(self) -> None:
         """The native engine's samples: to the calibration (while it runs) and, while sampling, kept
         for read_samples (one reader of the engine's ring: this)."""
         samples = self.native.read_samples()
+        if self.remote_grid:
+            self._grid_samples(samples)
         if self.calibration is not None:
             for smp in samples:
                 if smp["kind"] in (UP, CANCEL) or smp["x"] is not None:
@@ -345,11 +372,28 @@ class Instrument:
         if self._sampling:
             self._samples.extend(samples)
 
+    def _grid_samples(self, samples: list[dict]) -> None:
+        """The native engine's device touches as touch events to the remote grid (grid_sink)."""
+        sink = self.grid_sink
+        for smp in samples:
+            key = (smp["device"], smp["id"])
+            touch_id = smp["id"] + (1 << 20 if smp["device"] else 0)
+            if smp["x"] is not None:
+                self._native_ids[key] = (smp["x"], smp["y"])
+            x, y = self._native_ids.get(key, (None, None))
+            if smp["kind"] in (UP, CANCEL):
+                self._native_ids.pop(key, None)
+            if sink is not None and x is not None:
+                sink(TouchEvent(smp["kind"], touch_id, x, y, smp["pressure"], smp["touch_major"],
+                                smp["touch_minor"], smp["time"]))
+
     def start(self) -> None:
         """The MPE zone configuration (at the start, after the zone changed, and for a synth
-        connected later); nothing if ``send_config`` is off. With the native engine attached it
-        goes out there."""
+        connected later); nothing if ``send_config`` is off or on the remote grid (no MIDI there).
+        With the native engine attached it goes out there."""
         with self.lock:
+            if self.remote_grid:
+                return
             if self.native is not None:
                 self.native.send_config()
                 self.native.sync()
@@ -369,10 +413,9 @@ class Instrument:
             self.release_all()
             self.native = engine
             self._native_seq = -1
+            self._engine_quiet = False
             engine.set_table(self.grid, self.settings, self.pads, self.glide)
-            engine.set_sampling(self._sampling or self.calibration is not None)
-            if self.calibration is not None:
-                engine.enable(False)
+            self._engine_state()
             if send_config:
                 self.start()
             engine.sync()
@@ -400,6 +443,8 @@ class Instrument:
             self._calibration_tick()
             if self.native is None:
                 return False
+            if self.remote_grid and self.calibration is None:
+                self._drain_native()
             for _, data in self.native.read_monitor():
                 self._sent(data)
             seq = self.native.seq
@@ -482,7 +527,8 @@ class Instrument:
             self.release_all()
             self.settings = new
             self._build()
-            if any(getattr(old, k) != getattr(new, k) for k in CHANNEL_KEYS):
+            if any(getattr(old, k) != getattr(new, k) for k in CHANNEL_KEYS) or \
+                    (old.surface == SURFACE_GRID) != (new.surface == SURFACE_GRID) and not self.remote_grid:
                 self.start()
             self._changed("cells")
             self._changed("settings")
@@ -618,6 +664,16 @@ class Instrument:
 
     def touch(self, event: TouchEvent) -> None:
         with self.lock:
+            if self.remote_grid:
+                # The remote grid: its host takes the touches (key events), nothing plays
+                if self.grid_sink is not None:
+                    if event.time is None:
+                        event = TouchEvent(event.kind, event.id, event.x, event.y, event.pressure, event.size,
+                                           event.minor, time.monotonic_ns() // 1000)
+                    self.grid_sink(event)
+                if self._sampling:
+                    self._samples.append(self._sample(event))
+                return
             if self.calibration is not None and self.native is None:
                 # Calibrating: the touches go to it, nothing plays
                 self._calibration_touch(event.kind, event.id, event.x, event.y)
@@ -663,7 +719,7 @@ class Instrument:
             if not on:
                 self._samples.clear()
             if self.native is not None:
-                self.native.set_sampling(self._sampling or self.calibration is not None)
+                self._engine_state()
 
     @property
     def sampling(self) -> bool:
@@ -945,8 +1001,11 @@ class Instrument:
 
     def reset(self) -> None:
         """release_all, then CC123 (All Notes Off) on every channel notes play on (the MPE
-        members, or the channel)."""
+        members, or the channel); on the remote grid (no MIDI there) only release_all."""
         with self.lock:
+            if self.remote_grid:
+                self.release_all()
+                return
             if self.native is not None:
                 self.native.reset()
                 self.native.sync()

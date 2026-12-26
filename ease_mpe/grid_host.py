@@ -1,0 +1,456 @@
+# Copyright (c) 2026 Hannes Janetzek
+# Licensed under GPLv3 or later - see COPYING
+
+"""The remote grid's host side (doc/CONTROL_SURFACE_PLAN.md, phase 2), Qt-free: finds a client's
+surface file, claims it, keeps the presence, reads the LED and label blocks when they change and
+turns touches into key events.
+
+``GridHost`` is driven from one thread (the UI's, or the headless loop's):
+
+- ``tick()`` at the frame rate (the bridge's 16 ms timer): the scan (once a second while it has
+  no client, and to notice a restarted client: the file replaced), the claim, the host's
+  heartbeat (every 250 ms), the client's (a lapse of 2 s: "waiting for <client>…"), the size
+  offer; True when what ``info()`` says changed;
+- ``frame()``: the grid and labels blocks copied when their seq moved (one load per block
+  otherwise); which changed;
+- ``touch(kind, id, x, y, ...)``: a touch in the key area's coordinates (0..1, y from the top) →
+  EV_KEY down / up (and EV_KEY_MOVE when the client asks), the held block before each event;
+  ``flush()`` wakes the client after a frame's touches.
+
+Sliding (``slide``, the default): a finger that moves onto another key releases the one it held
+and presses the one it entered (painting steps, runs). Without it a finger keeps its key until it
+lifts (no accidental steps when it rolls; may suit small screens). Either way a key is down while
+at least one finger holds it: one down for the first, one up for the last.
+"""
+
+import errno
+import os
+from dataclasses import dataclass, field
+
+from . import expression as ex
+from . import surface_shm as shm
+from .touch import CANCEL, DOWN, MOVE, UP
+
+SCAN_MS = 1000
+"""The surface directory scanned this often (no client, or watching for a restarted one)."""
+DEFAULT_SIZE = (16, 8)
+"""Shown before the client says anything."""
+
+# The host's state (info()["status"])
+OFF = "off"            # not active (another surface is shown)
+SEARCHING = "searching"  # no client file (or none that matches the choice)
+TAKEN = "taken"        # the chosen client has another host
+WAITING = "waiting"    # claimed, but its heartbeat lapsed (the client stopped or hangs)
+READY = "ready"        # claimed and alive
+
+
+def parse_size(text: str) -> tuple[int, int] | None:
+    """"16x8" as (16, 8); "auto" (or empty) None."""
+    text = str(text).strip().lower()
+    if text in ("", "auto"):
+        return None
+    cols, sep, rows = text.partition("x")
+    if not sep:
+        raise ValueError(f"grid size {text!r}: COLSxROWS or auto")
+    cols, rows = int(cols), int(rows)
+    if not (1 <= cols <= shm.GRID_COLS and 1 <= rows <= shm.GRID_ROWS):
+        raise ValueError(f"grid size {text!r}: at most {shm.GRID_COLS}x{shm.GRID_ROWS}")
+    return cols, rows
+
+
+def client_label(name: str, instance: int) -> str:
+    return f"{name}-{instance}"
+
+
+def matches(choice: str, name: str, instance: int) -> bool:
+    """A --grid-client choice: auto (any), NAME (any instance) or NAME-N."""
+    if choice in ("", "auto"):
+        return True
+    return choice == name or choice == client_label(name, instance)
+
+
+@dataclass
+class _Touch:
+    finger: int
+    key: tuple[int, int] | None
+    x: float
+    y: float
+    zf: ex.ZFollower = field(default_factory=ex.ZFollower)
+
+
+class GridHost:
+    def __init__(self, directory: str | None = None, choice: str = "auto", slide: bool = True,
+                 size: str = "auto", name: str = "ease-mpe", clock=shm.now_ms):
+        self.directory = directory
+        """The surface directory (None: surface_shm.surface_dir(), $EASEMPE_SURFACE_DIR or
+        $XDG_RUNTIME_DIR/ease-mpe)."""
+        self.choice = choice
+        self.slide = slide
+        self.size = parse_size(size)
+        self.name = name
+        self.clock = clock
+        self.settings = None
+        """The instrument's settings for z (the Z mapping's source, range and curve; None: no z)."""
+        self.host: shm.Host | None = None
+        self.active = False
+        self.visible = False
+        self.status = OFF
+        self.clients: list[str] = []
+        """The scanned clients' labels (name-instance), alive ones."""
+        self.client: dict = {}
+        self.grid: shm.Grid | None = None
+        self.labels: shm.Labels | None = None
+        self._grid_seq = None
+        self._labels_seq = None
+        self._inode = None
+        self._alive = False
+        self._last_scan = None
+        self._last_beat = None
+        self._touches: dict[int, _Touch] = {}
+        self._count: dict[tuple[int, int], int] = {}
+        self._wake = False
+        self.events_pushed = 0
+        self.touch_revision = 0
+
+    # -- the client
+
+    def set_active(self, on: bool) -> bool:
+        """Look for a client and claim it (on), or release the claim (off). True: changed."""
+        on = bool(on)
+        if on == self.active:
+            return False
+        self.active = on
+        if on:
+            self.status = SEARCHING
+            self._last_scan = None
+            self.tick()
+        else:
+            self._detach()
+            self.status = OFF
+        return True
+
+    def set_choice(self, choice: str) -> None:
+        choice = choice or "auto"
+        if choice == self.choice:
+            return
+        self.choice = choice
+        if self.host is not None and not matches(choice, self.client.get("name", ""),
+                                                 self.client.get("instance", -1)):
+            self._detach()
+            self.status = SEARCHING
+        self._last_scan = None
+
+    def set_slide(self, on: bool) -> None:
+        self.slide = bool(on)
+
+    def set_size(self, size: str) -> None:
+        self.size = parse_size(size)
+        self._offer()
+
+    def set_visible(self, on: bool) -> None:
+        """The grid is shown now (GRID_VISIBLE); hidden: every key up."""
+        on = bool(on)
+        if on == self.visible:
+            return
+        self.visible = on
+        if not on:
+            self.release_all()
+            self.flush()
+        self._flags()
+
+    def close(self) -> None:
+        self.set_active(False)
+
+    def tick(self) -> bool:
+        """Presence and discovery (call it at the frame rate). True when info() changed."""
+        if not self.active:
+            return False
+        now = self.clock()
+        before = (self.status, self.clients, self.client.get("id"), self.client.get("title"),
+                  self.client.get("grid"))
+        scan_due = self._last_scan is None or now - self._last_scan >= SCAN_MS
+        if scan_due:
+            self._last_scan = now
+            self._scan()
+        if self.host is not None:
+            if self._last_beat is None or now - self._last_beat >= shm.HEARTBEAT_MS:
+                self._last_beat = now
+                self.host.heartbeat()
+            self.client = self.host.client
+            alive = self.host.client_alive()
+            if alive != self._alive:
+                self._alive = alive
+                if not alive:
+                    self.release_all()  # the client is gone: nothing stays held
+                    self.flush()
+                self._flags()
+            self.status = READY if alive else WAITING
+            self._offer()
+        return before != (self.status, self.clients, self.client.get("id"), self.client.get("title"),
+                          self.client.get("grid"))
+
+    def _scan(self) -> None:
+        found = shm.scan(self.directory)
+        self.clients = [client_label(name, instance) for _, name, instance, _ in found]
+        if self.host is not None:
+            if not self._replaced():
+                if self._alive or self.choice not in ("", "auto"):
+                    return
+                # auto: a lapsed client gives way to another one that is alive
+                if not any(path != self.host.path for path, *_ in found):
+                    return
+            self._detach()
+        taken = False
+        for path, name, instance, _ in found:
+            if not matches(self.choice, name, instance):
+                continue
+            try:
+                self._attach(path)
+                return
+            except OSError as e:
+                if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    taken = True
+                continue
+        self.status = TAKEN if taken else SEARCHING
+
+    def _replaced(self) -> bool:
+        """The client's file is gone or another one (a restarted client renamed a new one into
+        place)."""
+        try:
+            return os.stat(self.host.path).st_ino != self._inode
+        except OSError:
+            return True
+
+    def _attach(self, path: str) -> None:
+        host = shm.Host.attach(path, self.name)
+        self.host = host
+        self._inode = os.fstat(host._fd).st_ino
+        self._grid_seq = self._labels_seq = None
+        self.grid = self.labels = None
+        self._alive = host.client_alive()
+        self._last_beat = self.clock()
+        self.client = host.client
+        self.status = READY if self._alive else WAITING
+        self._touches.clear()
+        self._count.clear()
+        self._flags()
+        self._offer()
+        host.wake()
+
+    def _detach(self) -> None:
+        if self.host is None:
+            return
+        self.release_all()
+        self.flush()
+        self.host.detach()
+        self.host = None
+        self._inode = None
+        self._alive = False
+        self.client = {}
+        self.grid = self.labels = None
+        self._grid_seq = self._labels_seq = None
+
+    def _flags(self) -> None:
+        if self.host is None:
+            return
+        flags = shm.GRID_PLUGGED if self.active else 0
+        if self.visible and self._alive:
+            flags |= shm.GRID_VISIBLE
+        self.host.set_flags(flags)
+
+    def _offer(self) -> None:
+        """The size the host shows: the user's (grid_size) or, auto, what the client wants."""
+        if self.host is None:
+            return
+        size = self.size or self.wanted()
+        if size is not None:
+            h = self.host.s.header
+            if (h.grid_request_cols, h.grid_request_rows) != size:
+                self.host.request(grid=size)
+
+    def wanted(self) -> tuple[int, int] | None:
+        cols, rows = self.client.get("grid", (0, 0)) if self.client else (0, 0)
+        if 1 <= cols <= shm.GRID_COLS and 1 <= rows <= shm.GRID_ROWS:
+            return cols, rows
+        return None
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """The grid shown (cols, rows): the grid block's size (what the client draws), else what
+        it wants, else the user's size, else 16 x 8."""
+        g = self.grid
+        if g is not None and 1 <= g.cols <= shm.GRID_COLS and 1 <= g.rows <= shm.GRID_ROWS:
+            return g.cols, g.rows
+        return self.wanted() or self.size or DEFAULT_SIZE
+
+    def info(self) -> dict:
+        c = self.client
+        return {"status": self.status, "clients": list(self.clients), "client": c.get("name", ""),
+                "instance": c.get("instance", 0), "title": c.get("title", ""),
+                "label": client_label(c["name"], c["instance"]) if c else "", "choice": self.choice,
+                "shape": self.shape, "request": self.size or self.wanted()}
+
+    def status_text(self) -> str:
+        """For people: "norns-0: ready", "waiting for norns-0…"."""
+        label = self.info()["label"]
+        if self.status == OFF:
+            return "grid: off"
+        if self.status == READY:
+            return f"grid: {label}"
+        if self.status == WAITING:
+            return f"waiting for {label}…"
+        if self.status == TAKEN:
+            return f"{self.choice if self.choice != 'auto' else 'every client'}: taken by another host"
+        return f"waiting for {'a client' if self.choice in ('', 'auto') else self.choice}…"
+
+    # -- the blocks
+
+    def frame(self) -> tuple[bool, bool]:
+        """(grid changed, labels changed): the blocks copied when their seq moved."""
+        h = self.host
+        if h is None:
+            return False, False
+        grid = labels = False
+        seq = h.seq("grid")
+        if seq != self._grid_seq and not seq & 1:
+            g = h.read_grid()
+            if g is not None:
+                self._grid_seq = g.seq
+                self.grid = g
+                grid = True
+        seq = h.seq("labels")
+        if seq != self._labels_seq and not seq & 1:
+            lb = h.read_labels()
+            if lb is not None:
+                self._labels_seq = lb.seq
+                self.labels = lb
+                labels = True
+        return grid, labels
+
+    # -- the touches
+
+    def key_at(self, x: float, y: float) -> tuple[int, int]:
+        """The key under a point of the key area (0..1; the gaps belong to the nearest key; outside
+        the area: the nearest edge key)."""
+        cols, rows = self.shape
+        return (min(cols - 1, max(0, int(x * cols))), min(rows - 1, max(0, int(y * rows))))
+
+    def touch(self, kind: str, touch_id: int, x: float | None, y: float | None, time_us: int | None = None,
+              pressure=None, size=None, minor=None) -> None:
+        """A touch (kind touch.DOWN / MOVE / UP / CANCEL) in the key area's coordinates."""
+        if kind == DOWN:
+            if touch_id in self._touches:
+                self._lift(touch_id, time_us)
+            if self.host is None or not self._alive or x is None or not (0 <= x <= 1 and 0 <= y <= 1):
+                return
+            used = {t.finger for t in self._touches.values()}
+            finger = next(i for i in range(len(used) + 1) if i not in used)
+            t = _Touch(min(finger, 254), None, x, y)
+            self._touches[touch_id] = t
+            self._z(t, pressure, size, minor, time_us)
+            self._press(t, self.key_at(x, y), time_us)
+            self.touch_revision += 1
+        elif kind == MOVE:
+            t = self._touches.get(touch_id)
+            if t is None or x is None:
+                return
+            t.x, t.y = x, y
+            self._z(t, pressure, size, minor, time_us)
+            key = self.key_at(x, y)
+            if key != t.key and self.slide:
+                self._release(t, time_us)
+                self._press(t, key, time_us)
+            elif self.client.get("events", 0) & shm.WANT_KEY_MOVE and t.key is not None:
+                fx, fy, z, flags = self._extra(t, t.key)
+                self.host.push(shm.EV_KEY_MOVE, t.key[0], t.key[1], 0, touch=t.finger, fx=fx, fy=fy, z=z,
+                               flags=flags, time_ns=_ns(time_us))
+                self.events_pushed += 1
+                self._wake = True
+            self.touch_revision += 1
+        elif kind in (UP, CANCEL):
+            if touch_id in self._touches:
+                t = self._touches[touch_id]
+                if x is not None:
+                    t.x, t.y = x, y
+                self._lift(touch_id, time_us)
+                self.touch_revision += 1
+
+    def _lift(self, touch_id: int, time_us) -> None:
+        t = self._touches.pop(touch_id)
+        self._release(t, time_us)
+
+    def _z(self, t: _Touch, pressure, size, minor, time_us) -> None:
+        s = self.settings
+        if s is not None and ex.z_enabled(s):
+            t.zf.follow(s, pressure, size, minor, time_us if time_us is not None else shm.now_ns() // 1000)
+
+    def _extra(self, t: _Touch, key) -> tuple[int, int, int, int]:
+        """fx, fy (the position in the key, 0..65535 from its left / top), z (the Z mapping's
+        level through its curve, 0..65535) and the flags."""
+        flags = 0
+        fx = fy = z = 0
+        if self.client.get("events", 0) & (shm.WANT_KEY_POS | shm.WANT_KEY_MOVE):
+            cols, rows = self.shape
+            fx = round(min(1.0, max(0.0, t.x * cols - key[0])) * 65535)
+            fy = round(min(1.0, max(0.0, t.y * rows - key[1])) * 65535)
+            flags |= shm.EV_F_POS
+            if t.zf.level is not None:
+                z = round(t.zf.level ** self.settings.z_curve * 65535)
+                flags |= shm.EV_F_Z
+        return fx, fy, z, flags
+
+    def _press(self, t: _Touch, key, time_us) -> None:
+        t.key = key
+        n = self._count.get(key, 0) + 1
+        self._count[key] = n
+        if n == 1:
+            fx, fy, z, flags = self._extra(t, key)
+            self.host.key(key[0], key[1], True, touch=t.finger, fx=fx, fy=fy, z=z, flags=flags,
+                          time_ns=_ns(time_us))
+            self.events_pushed += 1
+            self._wake = True
+
+    def _release(self, t: _Touch, time_us) -> None:
+        key, t.key = t.key, None
+        if key is None or self.host is None:
+            return
+        n = self._count.get(key, 0) - 1
+        if n > 0:
+            self._count[key] = n
+            return
+        self._count.pop(key, None)
+        fx, fy, z, flags = self._extra(t, key)
+        self.host.key(key[0], key[1], False, touch=t.finger, fx=fx, fy=fy, z=z, flags=flags, time_ns=_ns(time_us))
+        self.events_pushed += 1
+        self._wake = True
+
+    def release_all(self) -> None:
+        """Every key up (EV_RESET and the held block cleared), the touches forgotten."""
+        had = bool(self._touches or self._count)
+        self._touches.clear()
+        self._count.clear()
+        if self.host is not None and had:
+            self.host.reset()
+            self.events_pushed += 1
+            self._wake = True
+        if had:
+            self.touch_revision += 1
+
+    def flush(self) -> None:
+        """Wake the client after the pushes of a frame of touches."""
+        if self._wake and self.host is not None:
+            self.host.wake()
+        self._wake = False
+
+    def touches(self) -> list[dict]:
+        """The fingers on the grid: id, x, y (the key area's), the key they hold."""
+        return [{"id": tid, "x": t.x, "y": t.y, "finger": t.finger,
+                 "kx": t.key[0] if t.key else -1, "ky": t.key[1] if t.key else -1}
+                for tid, t in self._touches.items()]
+
+    def held(self) -> set[tuple[int, int]]:
+        return set(self._count)
+
+
+def _ns(time_us):
+    return None if time_us is None else int(time_us) * 1000

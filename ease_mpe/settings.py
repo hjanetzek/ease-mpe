@@ -53,7 +53,9 @@ SURFACE_DRUMS = "drums"
 SURFACE_HANDPAN = "handpan"
 SURFACE_HANDS = "hands"
 SURFACE_THUNDER = "thunder"
-SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN, SURFACE_HANDS, SURFACE_THUNDER)
+SURFACE_GRID = "grid"
+SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN, SURFACE_HANDS, SURFACE_THUNDER, SURFACE_GRID)
+GRID_SIZES = ("auto", "8x8", "16x8", "16x16")
 HANDS_ASSIGNS = ("consecutive", "mirror", "mirror-symmetric")
 HANDS_ROW_OFFSETS = ("octave", "fifth", "fourth")
 DRUM_SHAPES = ("rounded", "round", "square")
@@ -62,7 +64,7 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 10
+STATE_VERSION = 11
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
@@ -70,7 +72,8 @@ expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "
 (hands_*); 7: the hands turned and fanned (hands_rotate, hands_row_fan), hands_spread the gap
 between the hands, the calibration in mm; 8: the thunder layout (thunder_*); 9: the tunings (tuning, tuning_root,
 tuning_reference_hz, tuning_show_cents, host_tuning, host_tuning_name; scale may name a tuning); 10: the glide steps (glide_quantize, glide_magnet,
-glide_slew_ms). An older state gets the newer keys' defaults."""
+glide_slew_ms); 11: the remote grid (grid_client, grid_slide, grid_labels, grid_size). An older state
+gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -163,7 +166,9 @@ class Settings:
 
     # The surfaces (pads.py, doc/ARCHITECTURE.md "Pads")
     surface: str = SURFACE_KEYGRID
-    """What is played: SURFACE_KEYGRID, SURFACE_DRUMS (a grid of pads) or SURFACE_HANDPAN."""
+    """What is played: SURFACE_KEYGRID, SURFACE_DRUMS (a grid of pads), SURFACE_HANDPAN,
+    SURFACE_HANDS, SURFACE_THUNDER, or SURFACE_GRID (the remote grid: a client's keys and LEDs,
+    no MIDI; grid_host.py)."""
     drum_columns: int = 4
     drum_rows: int = 4
     drum_gap: float = 0.08
@@ -304,6 +309,18 @@ class Settings:
     lets a small vibrato through), 0 continuous."""
     glide_slew_ms: float = 10.0
     """The move from step to step, ms (0..50; 0: a jump), on the events' times."""
+    grid_client: str = "auto"
+    """The remote grid's client (README "Remote grid"): auto (the first alive), NAME (any
+    instance) or NAME-N (surface-NAME-N.shm)."""
+    grid_slide: bool = True
+    """The remote grid: a finger sliding onto another key releases the old one and presses the
+    new one (step painting, runs); off: a finger keeps its key until it lifts (may suit small
+    screens)."""
+    grid_labels: bool = True
+    """The remote grid: the client's key labels drawn on the keys (where there is room)."""
+    grid_size: str = "auto"
+    """The remote grid's size the host asks the client for (grid_request_*): auto (what the
+    client wants), 8x8, 16x8 or 16x16."""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -474,6 +491,10 @@ class Settings:
             raise SettingsError("y_drag_range: > 0")
         if self.surface not in SURFACES:
             raise SettingsError(f"surface: {', '.join(SURFACES)}")
+        if self.grid_size not in GRID_SIZES:
+            raise SettingsError(f"grid_size: {', '.join(GRID_SIZES)}")
+        if not self.grid_client or any(c.isspace() or c == "/" for c in self.grid_client):
+            raise SettingsError("grid_client: auto, NAME or NAME-N")
         if not 1 <= self.drum_columns <= 16 or not 1 <= self.drum_rows <= 16:
             raise SettingsError("drum_columns, drum_rows: 1..16")
         if not 0 <= self.drum_gap <= 0.5:
@@ -698,8 +719,12 @@ def _convert(key: str, value):
                    "thunder_feather_bend", "thunder_hit_scale"):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
-                   "touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents"):
+                   "touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents", "grid_slide",
+                   "grid_labels"):
             return _bool(value)
+        if key in ("grid_client", "grid_size"):
+            text = str(value).strip()
+            return (text.lower() or "auto") if key == "grid_size" or text.lower() == "auto" else text
         if key == "hands_row_offset":
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 if value != int(value):

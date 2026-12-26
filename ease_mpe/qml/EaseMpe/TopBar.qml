@@ -2,7 +2,8 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
-// drums, handpan, hands, thunder; per surface its own settings, the thunder's preset, feather bend
+// drums, handpan, hands, thunder, the remote grid: its client, state, title, slide, labels and
+// size; per surface its own settings, the thunder's preset, feather bend
 // and hit areas, the handpan's and the hands' hit areas, the
 // hands' notes, rows, row spacing, size, rotation, gap and fan, their calibration, the pads'
 // curve and timbre margin); the
@@ -28,6 +29,7 @@ Rectangle {
     readonly property bool handpan: s.surface === "handpan"
     readonly property bool hands: s.surface === "hands"
     readonly property bool thunder: s.surface === "thunder"
+    readonly property bool grid: s.surface === "grid"
     readonly property bool open: engine.settingsVisible
     readonly property real target: theme.touchTarget
     readonly property real openHeight: flow.implicitHeight + 8
@@ -90,6 +92,63 @@ Rectangle {
                 currentIndex: model.indexOf(bar.s.surface)
                 onActivated: (i) => bar.engine.set("surface", model[i])
                 width: 120
+            }
+        }
+        // The remote grid: the client (auto: the first alive; the ones found), its state and
+        // title, sliding (a finger moving onto another key presses it), the labels, the size
+        // asked of the client
+        Group {
+            visible: bar.grid
+            Label { text: "Client" }
+            Box {
+                objectName: "gridClientBox"
+                model: ["auto"].concat(bar.engine.grid.clients.filter((c) => c !== "auto"))
+                currentIndex: model.indexOf(bar.s.grid_client)
+                displayText: bar.s.grid_client
+                onActivated: (i) => bar.engine.set("grid_client", model[i])
+                width: 140
+            }
+            Label {
+                objectName: "gridStatus"
+                text: bar.engine.grid.status === "ready"
+                      ? bar.engine.grid.clientLabel + (bar.engine.grid.clientTitle !== "" ? " (" + bar.engine.grid.clientTitle + ")" : "")
+                      : bar.engine.grid.statusText
+                color: bar.engine.grid.status === "ready" ? bar.theme.text : bar.theme.textDim
+            }
+            Label {
+                objectName: "gridTitle"
+                visible: bar.engine.grid.title !== ""
+                text: "· " + bar.engine.grid.title
+                color: bar.theme.text
+            }
+        }
+        Group {
+            visible: bar.grid
+            CheckBox {
+                objectName: "gridSlideBox"
+                text: "Slide"
+                height: bar.target
+                checked: bar.s.grid_slide
+                onToggled: bar.engine.set("grid_slide", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            CheckBox {
+                objectName: "gridLabelsBox"
+                text: "Labels"
+                height: bar.target
+                checked: bar.s.grid_labels
+                onToggled: bar.engine.set("grid_labels", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            Label { text: "Size" }
+            Box {
+                objectName: "gridSizeBox"
+                model: bar.engine.grid.sizes
+                currentIndex: model.indexOf(bar.s.grid_size)
+                onActivated: (i) => bar.engine.set("grid_size", model[i])
+                width: 100
             }
         }
         // The drums: the grid's size and the pads' shape
@@ -334,7 +393,7 @@ Rectangle {
         }
         // The pad surfaces: the velocity from the distance, the bend
         Group {
-            visible: !bar.keygrid
+            visible: !bar.keygrid && !bar.grid
             Label { text: "Velocity" }
             Box {
                 model: bar.engine.padVelocityNames
@@ -353,7 +412,7 @@ Rectangle {
         // Both pad surfaces: CC74's (and the velocity's) curve from the centre to the edge, and the
         // margin outside the drawn fields where the edge's value is reached (of the shorter side)
         Group {
-            visible: !bar.keygrid
+            visible: !bar.keygrid && !bar.grid
             Label { text: "Curve" }
             Box {
                 readonly property var values: [0.5, 0.75, 1.0, 1.5, 2.0]
@@ -393,6 +452,7 @@ Rectangle {
         // The tuning (all surfaces): the retuning of the 12 keys, its 1/1 (the tonic or a key),
         // the cents on the labels
         Group {
+            visible: !bar.grid
             Label { text: "Tuning" }
             Box {
                 objectName: "tuningBox"
@@ -425,6 +485,7 @@ Rectangle {
         // Glide steps (all surfaces; on the pads while a bend is on): the grid a slide snaps to,
         // the magnet (1 hard .. 0 continuous) and the slew between steps
         Group {
+            visible: !bar.grid
             Label { text: "Glide steps" }
             Box {
                 objectName: "glideBox"
@@ -504,6 +565,7 @@ Rectangle {
             Btn { text: "+"; onClicked: bar.engine.set("octave", bar.s.octave + 1) }
         }
         Group {
+            visible: !bar.grid
             Label { text: "MIDI" }
             Box {
                 model: bar.engine.modeNames
@@ -534,6 +596,7 @@ Rectangle {
         }
         // The expression rings around the touches, their values
         Group {
+            visible: !bar.grid
             CheckBox {
                 objectName: "ringsBox"
                 text: "Rings"

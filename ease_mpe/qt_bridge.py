@@ -135,6 +135,12 @@ class EaseBridge(QObject):
         from .qt_debug import DebugBridge, register_types
         register_types()
         self._debug = DebugBridge(self, self)
+        from .qt_surface import SurfaceBridge, register_types as register_surface_types
+        register_surface_types()
+        self._grid = SurfaceBridge(route=self.source.emit, parent=self)
+        instrument.grid_sink = self._grid.sink
+        self._grid.infoChanged.connect(self.statusChanged)
+        self._grid_options()
         instrument.add_listener(self._on_change)
         instrument.monitor = self._on_midi
         self._rebuild_cells()
@@ -155,6 +161,9 @@ class EaseBridge(QObject):
         """Stop following the instrument (a host dropping the bridge before the instrument)."""
         self._timer.stop()
         self._debug.visible = False
+        self._grid.close()
+        if self.instrument.grid_sink == self._grid.sink:
+            self.instrument.grid_sink = None
         self.instrument.remove_listener(self._on_change)
         if self.instrument.monitor == self._on_midi:
             self.instrument.monitor = None
@@ -215,6 +224,7 @@ class EaseBridge(QObject):
             self._rebuild_cells()
             self.layoutChanged.emit()
         if "settings" in dirty:
+            self._grid_options()
             self.settingsChanged.emit()
             self.statusChanged.emit()
         if "calibration" in dirty:
@@ -231,6 +241,11 @@ class EaseBridge(QObject):
             self._log_dirty = False
             self.logChanged.emit()
         self._debug.tick()
+        self._grid.tick()
+
+    def _grid_options(self) -> None:
+        s = self.instrument.settings
+        self._grid.set_options(s.surface == "grid", s.grid_client, s.grid_slide, s.grid_labels, s.grid_size, s)
 
     def log(self, line: str) -> None:
         with self._dirty_lock:
@@ -384,6 +399,12 @@ class EaseBridge(QObject):
         p = round(pressure * 127) if 0 < pressure < 1 else None
         major, minor = max(width, height), min(width, height)
         self._contact[touch_id] = (p, round(major) if major > 0 else None, round(minor) if minor > 0 else None)
+
+    @Property(QObject, constant=True)
+    def grid(self):
+        """The remote grid (qt_surface.SurfaceBridge; RemoteGrid.qml's surface): claimed while
+        the surface is "grid"."""
+        return self._grid
 
     @Property(QObject, constant=True)
     def debug(self):
@@ -636,6 +657,8 @@ class EaseBridge(QObject):
     @Property(str, notify=statusChanged)
     def statusText(self):
         parts = [self._midi_status, self.zoneText]
+        if self.instrument.settings.surface == "grid":
+            parts = [self._midi_status, f"Remote grid (no MIDI): {self._grid.statusText}"]
         if self._fit_note:
             parts.append(self._fit_note)
         note = self._calibration.get("note")

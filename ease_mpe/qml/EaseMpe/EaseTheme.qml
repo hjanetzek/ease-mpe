@@ -61,6 +61,19 @@ QtObject {
     property color thunderBar: "#00b2a2"
     property color thunderHatch: "#e6fffb"
     property color thunderText: "#ffffff"
+    // The remote grid (RemoteGrid): the LED at full level (a warm white), a key at level 0, the
+    // keys' faint edge, the brightness curve (level / 15 * intensity / 15) ** gridCurve, the
+    // labels and their outline, a group's outline, a region's tint, a group's name
+    property color gridLed: "#fff1d6"
+    property color gridKeyOff: "#26272d"
+    property color gridKeyEdge: "#3a3c45"
+    property real gridCurve: 0.8
+    property color gridLabel: "#f4f4f8"
+    property color gridLabelOutline: "#000000"
+    property color gridGroup: "#b0f2c14e"
+    property color gridRegion: "#283f8fd8"
+    property color gridGroupText: "#f2c14e"
+    property color gridGap: "#121316"          // between the keys where background is transparent
     // The bars around the grid (settings, status)
     property color bar: "#1b1c20"
 
@@ -80,6 +93,11 @@ QtObject {
     property real cellRadius: 0.08
     property real touchTarget: 44
     property real markerMin: 28
+    // The remote grid: the gap between keys and the corner radius as parts of a key's pitch, the
+    // least key size (px) that shows labels
+    property real gridGapScale: 0.08
+    property real gridKeyRadius: 0.12
+    property real gridLabelMinKey: 36
 
     function cellColor(role, lit) {
         if (lit === "held") return held

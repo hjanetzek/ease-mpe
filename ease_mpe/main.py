@@ -25,8 +25,8 @@ from .instrument import Instrument
 from . import tunings as tn
 from .scaler import SCALES
 from .pads import HANDPAN_SCALES
-from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, LAYOUTS, MODES, PAD_BENDS, PAD_VELOCITIES, SURFACES, Settings,
-                       SettingsError, Y_MODES, parse_channels)
+from .settings import (DRUM_SHAPES, GRID_SIZES, HANDS_ASSIGNS, LAYOUTS, MODES, PAD_BENDS, PAD_VELOCITIES,
+                       SURFACES, Settings, SettingsError, Y_MODES, parse_channels)
 from .touch import ScriptError, parse_touch
 
 DEFAULT_CLIENT = "ease-mpe"
@@ -64,7 +64,8 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "hands_assign", "hands_row_offset", "hands_rows", "hands_size", "hands_spread", "hands_arc",
                 "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan",
                 "thunder_preset", "thunder_hex_cc", "thunder_button_cc", "thunder_feather_bend", "thunder_hit_scale",
-                "tuning", "tuning_root", "tuning_reference_hz", "glide_quantize", "glide_magnet", "glide_slew_ms")
+                "tuning", "tuning_root", "tuning_reference_hz", "glide_quantize", "glide_magnet", "glide_slew_ms",
+                "grid_client", "grid_slide", "grid_labels", "grid_size")
 
 
 NO_CHANNEL = -1
@@ -121,7 +122,19 @@ def build_parser() -> argparse.ArgumentParser:
                     help="keygrid: the isomorphic grid; drums: a grid of pads, CC74 from the distance to the pad "
                          "centre; handpan: a ding and a ring of tone fields; hands: rows of two five-finger "
                          "clusters in key (--scale, --tonic, --octave); thunder: the layout after the Buchla Thunder "
-                         "overlay for the Sensel Morph (README \"Thunder layout\")")
+                         "overlay for the Sensel Morph (README \"Thunder layout\"); grid: the remote grid, a "
+                         "client's keys and LEDs (ease-mpe-grid-demo, norns; README \"Remote grid\"), no MIDI")
+    sf.add_argument("--grid-client", default=d.grid_client, metavar="NAME[-N]",
+                    help="grid: the client (its file surface-NAME-N.shm in $EASEMPE_SURFACE_DIR or "
+                         "$XDG_RUNTIME_DIR/ease-mpe); auto: the first alive")
+    sf.add_argument("--grid-slide", action=argparse.BooleanOptionalAction, default=d.grid_slide,
+                    help="grid: a finger sliding onto another key releases the old one and presses the new one "
+                         "(step painting, runs); --no-grid-slide: a finger keeps its key until it lifts (may suit "
+                         "small screens)")
+    sf.add_argument("--grid-labels", action=argparse.BooleanOptionalAction, default=d.grid_labels,
+                    help="grid: the client's key labels on the keys (where there is room)")
+    sf.add_argument("--grid-size", default=d.grid_size, choices=GRID_SIZES,
+                    help="grid: the size asked of the client (auto: what it wants)")
     sf.add_argument("--drum-columns", type=int, default=d.drum_columns, help="drums: pads per row")
     sf.add_argument("--drum-rows", type=int, default=d.drum_rows, help="drums: rows of pads")
     sf.add_argument("--drum-gap", type=float, default=d.drum_gap, help="drums: the gap, a part of a pad cell's side")
@@ -571,15 +584,22 @@ def main(argv=None) -> int:
             post(native_status(engine, args))
         if args.no_gui:
             instrument.set_native_enabled(True)
+    grid = None
     if args.no_gui:
-        # The native engine's touches and MIDI, the hands' calibration (the GUI's bridge polls there)
+        grid = HeadlessGrid(instrument, log)
+
+        # The native engine's touches and MIDI, the hands' calibration, the remote grid's presence
+        # (the GUI's bridge polls there)
         def poll() -> None:
             instrument.poll()
+            grid.tick()
             loop.call_later(0.016, poll)
         loop.call_later(0.016, poll)
     instrument.start()
 
     def cleanup() -> None:
+        if grid is not None:
+            grid.close()
         if autosave is not None:
             autosave.close()
         instrument.stop()
@@ -594,6 +614,50 @@ def main(argv=None) -> int:
     if args.no_gui:
         return run_headless(loop, args, session, cleanup)
     return run_gui(app, loop, bridge, controller, session, args, cleanup)
+
+
+class HeadlessGrid:
+    """The remote grid without a window (--no-gui --mode grid): claimed and plugged but not
+    visible; the scripted touches (--touch, the control socket) press its keys."""
+
+    def __init__(self, instrument, log):
+        from .grid_host import GridHost
+        self.instrument = instrument
+        self.log = log
+        self.host = GridHost()
+        self._status = None
+        self._dirty = True
+        instrument.grid_sink = self.sink
+        instrument.add_listener(self._changed)
+
+    def _changed(self, what: str) -> None:
+        if what == "settings":
+            self._dirty = True
+
+    def sink(self, event) -> None:
+        self.host.touch(event.kind, event.id, event.x, event.y, event.time, event.pressure, event.size, event.minor)
+        self.host.flush()
+
+    def tick(self) -> None:
+        if self._dirty:
+            self._dirty = False
+            s = self.instrument.settings
+            self.host.settings = s
+            self.host.set_slide(s.grid_slide)
+            self.host.set_choice(s.grid_client)
+            self.host.set_size(s.grid_size)
+            self.host.set_active(s.surface == "grid")
+        self.host.tick()
+        self.host.frame()
+        self.host.flush()
+        status = self.host.status_text()
+        if status != self._status and self.host.active:
+            self._status = status
+            self.log(status)
+
+    def close(self) -> None:
+        self.instrument.remove_listener(self._changed)
+        self.host.close()
 
 
 def native_status(engine, args, connected: str = "") -> str:

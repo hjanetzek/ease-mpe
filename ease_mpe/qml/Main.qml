@@ -28,15 +28,20 @@ ApplicationWindow {
     // rect on the screen (fullscreen: window coordinates are screen coordinates)
     readonly property bool playing: visible && (active || !ease.nativeInput) && !(ease.debug.visible && ease.debug.panel)
     onPlayingChanged: ease.setScreenActive(playing)
-    // The playing surface: the keygrid, or the pads (drums, handpan, hands, thunder)
-    readonly property bool pads: ease.surface !== "keygrid"
-    readonly property Item playing_surface: pads ? padSurface : keyGrid
+    // The playing surface: the keygrid, the pads (drums, handpan, hands, thunder) or the remote
+    // grid (a client's keys: its key area)
+    readonly property bool remote: ease.surface === "grid"
+    readonly property bool pads: ease.surface !== "keygrid" && !remote
+    readonly property Item playing_surface: remote ? remoteGrid.keyArea : pads ? padSurface : keyGrid
+    // The remote grid is shown (its client sees GRID_VISIBLE; hidden: every key up)
+    Binding { target: ease.grid; property: "visible"; value: window.playing && window.remote }
     function pushGeometry() {
         var item = playing_surface
         var p = item.mapToItem(null, 0, 0)
         ease.setGridGeometry(p.x, p.y, item.width, item.height, window.width, window.height)
     }
     onPadsChanged: pushGeometry()
+    onRemoteChanged: pushGeometry()
     onWidthChanged: pushGeometry()
     onHeightChanged: pushGeometry()
     Component.onCompleted: { ease.setScreenActive(playing); pushGeometry() }
@@ -56,7 +61,7 @@ ApplicationWindow {
 
     // The settings bar lies over the grid while open when pushing the grid down would leave its
     // rows lower than a touch target (small windows, e.g. 480 x 320)
-    readonly property int surfaceRows: !pads ? ease.rows : ease.surface === "drums" ? ease.settings.drum_rows
+    readonly property int surfaceRows: remote ? ease.grid.rows : !pads ? ease.rows : ease.surface === "drums" ? ease.settings.drum_rows
                                        : ease.surface === "hands" ? 2 * ease.settings.hands_rows
                                        : ease.surface === "thunder" ? 6 : 3
     readonly property bool overlaySettings: (height - topBar.openHeight - statusBar.height) / Math.max(1, surfaceRows)
@@ -77,7 +82,7 @@ ApplicationWindow {
         objectName: "keyGrid"
         showRings: ease.settings.touch_rings !== false
         showRingLabels: ease.settings.touch_ring_labels !== false
-        visible: !window.pads
+        visible: !window.pads && !window.remote
         engine: ease
         theme: easeTheme
         inputEnabled: !ease.nativeInput && visible
@@ -101,6 +106,23 @@ ApplicationWindow {
         engine: ease
         theme: easeTheme
         inputEnabled: !ease.nativeInput && visible
+        onXChanged: window.pushGeometry()
+        onYChanged: window.pushGeometry()
+        onWidthChanged: window.pushGeometry()
+        onHeightChanged: window.pushGeometry()
+        anchors.fill: keyGrid
+    }
+
+    RemoteGrid {
+        id: remoteGrid
+        objectName: "remoteGrid"
+        visible: window.remote
+        surface: ease.grid
+        theme: easeTheme
+        inputEnabled: !ease.nativeInput && visible
+        onKeySizeChanged: window.pushGeometry()
+        onColumnsChanged: window.pushGeometry()
+        onRowsChanged: window.pushGeometry()
         onXChanged: window.pushGeometry()
         onYChanged: window.pushGeometry()
         onWidthChanged: window.pushGeometry()

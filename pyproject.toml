@@ -30,6 +30,7 @@ ease-mpe = "ease_mpe.main:main"
 ease-mpe-touch-probe = "ease_mpe.touch_probe:main"
 ease-mpe-session = "ease_mpe.session:main"
 ease-mpe-ctl = "ease_mpe.ctl:main"
+ease-mpe-grid-demo = "ease_mpe.grid_demo:main"
 
 [project.urls]
 Source = "https://github.com/hjanetzek/ease-mpe"
