@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 project('easempe', 'c',
-  version: '0.6.0',
+  version: '0.7.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.60',
   default_options: ['c_std=gnu11', 'warning_level=3', 'buildtype=debugoptimized'])
@@ -30,7 +30,7 @@ lib = library('easempe', sources,
   c_args: cargs,
   dependencies: deps,
   gnu_symbol_visibility: 'hidden',
-  version: '2.0.0',
+  version: '2.1.0',
   soversion: '2',
   install: true)
 
@@ -60,6 +60,11 @@ if get_option('tests')
   grid = executable('test_grid', 'tests/test_grid.c',
     include_directories: inc, link_with: lib, dependencies: threads)
   test('grid', grid, timeout: 60)
+  # both public headers in one C++ unit (when a C++ compiler is there)
+  if add_languages('cpp', required: false, native: false)
+    headers = executable('test_headers', 'tests/test_headers.cpp', include_directories: inc)
+    test('headers', headers)
+  endif
   if jack.found()
     jtest = executable('test_jack', 'tests/test_jack.c',
       include_directories: inc, link_with: lib, dependencies: [threads, jack])

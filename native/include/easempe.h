@@ -64,7 +64,7 @@ enum easempe_touch_kind { EASEMPE_DOWN = 0, EASEMPE_MOVE = 1, EASEMPE_UP = 2, EA
  * (the fixed velocity when the touch has no such value). */
 enum easempe_velocity_source { EASEMPE_VELOCITY_FIXED = 0, EASEMPE_VELOCITY_PRESSURE = 1, EASEMPE_VELOCITY_SIZE = 2 };
 /* What the table plays: the keygrid (cells, row notes) or pads (drums, the handpan). */
-enum easempe_surface { EASEMPE_SURFACE_KEYGRID = 0, EASEMPE_SURFACE_PADS = 1 };
+enum easempe_surface_kind { EASEMPE_SURFACE_KEYGRID = 0, EASEMPE_SURFACE_PADS = 1 };
 /* EASEMPE_PAD_POLYGON: the corners in the pad's easempe_pad_extra (the table's pad_extras) */
 enum easempe_pad_shape { EASEMPE_PAD_RECT = 0, EASEMPE_PAD_ELLIPSE = 1, EASEMPE_PAD_ROUNDED = 2, EASEMPE_PAD_POLYGON = 3 };
 /* What a touch on a pad does (easempe_pad_extra.action; without pad_extras: a note) */
@@ -293,7 +293,7 @@ typedef struct easempe_table {
     const easempe_cell *cells;  /* columns * rows, row-major, row 0 at the bottom */
     const double *row_notes;    /* rows * key_count */
     easempe_settings settings;
-    int32_t surface;            /* enum easempe_surface; the keygrid's fields are checked either way */
+    int32_t surface;            /* enum easempe_surface_kind; the keygrid's fields are checked either way */
     int32_t pad_count;          /* EASEMPE_SURFACE_PADS: 1..EASEMPE_MAX_PADS */
     const easempe_pad *pads;    /* hit-tested in this order: the first pad containing the point */
     easempe_pad_settings pad;
