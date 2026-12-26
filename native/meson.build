@@ -33,7 +33,7 @@ lib = library('easempe', sources,
   soversion: '2',
   install: true)
 
-install_headers('include/easempe.h')
+install_headers('include/easempe.h', 'include/easempe_surface.h')
 
 pkg = import('pkgconfig')
 pkg.generate(lib,
@@ -51,6 +51,10 @@ if get_option('tests')
   unit = executable('test_unit', ['tests/test_unit.c', sources],
     include_directories: inc, c_args: cargs, dependencies: deps)
   test('unit', unit)
+  # the remote surfaces' shared memory (header only)
+  surface = executable('test_surface', 'tests/test_surface.c',
+    include_directories: inc, dependencies: threads)
+  test('surface', surface)
   if jack.found()
     jtest = executable('test_jack', 'tests/test_jack.c',
       include_directories: inc, link_with: lib, dependencies: [threads, jack])

@@ -38,10 +38,10 @@ Dependencies: libc, pthreads, and libjack (pkg-config `jack`) for the JACK outpu
 
 ```sh
 meson setup native/build native        # from the repository root
-ninja -C native/build                  # libeasempe.so.2.0.0, test_unit, test_jack
+ninja -C native/build                  # libeasempe.so.2.0.0, test_unit, test_surface, test_jack
 meson test -C native/build             # the C tests (test_jack skips without a JACK server)
 meson install -C native/build          # libdir/libeasempe.so.2 (soname), includedir/easempe.h,
-                                       # libdir/pkgconfig/easempe.pc
+                                       # includedir/easempe_surface.h, libdir/pkgconfig/easempe.pc
 ```
 
 Options (`native/meson_options.txt`): `jack` (feature, default auto), `tests` (default true),

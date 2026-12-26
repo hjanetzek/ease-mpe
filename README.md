@@ -39,7 +39,7 @@ names, permissions and the zynthian integration: [doc/NATIVE.md](doc/NATIVE.md).
 
     meson setup native/build native && ninja -C native/build    # libeasempe.so.2
     meson test -C native/build                                   # the C tests
-    meson install -C native/build                                # lib, easempe.h, easempe.pc
+    meson install -C native/build                                # lib, easempe.h, easempe_surface.h, easempe.pc
 
 It needs libc, pthreads and libjack (pkg-config `jack`; Arch: `jack2` or `pipewire-jack`;
 Alpine / Nura: `jack-dev` or `pipewire-jack`; Debian: `libjack-jackd2-dev`); `-Djack=disabled`
