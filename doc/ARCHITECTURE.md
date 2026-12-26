@@ -57,6 +57,9 @@ window drives.
 | `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
 | `native.py` | the ctypes binding of `libeasempe` (doc/NATIVE.md): loading, `NativeEngine`, `build_table`, the transform |
 | `surface_shm.py` | the remote surfaces' shared memory (doc/CONTROL_SURFACE_PLAN.md): the ctypes mirror of `native/include/easempe_surface.h`, the reference client and host (sequence locks, the event ring, presence) |
+| `grid_host.py` | the remote grid's host (Qt-free): `GridHost` scans the surface directory, claims a client's file, keeps the presence (heartbeats, the lapse, a restarted client), offers the size, copies the LED and label blocks when their seq moved, turns touches into key events (sliding or not; the held block first) |
+| `qt_surface.py` | `SurfaceBridge` (RemoteGrid.qml's object: the client, its state, the LEDs, labels, groups, touches; the app's `ease.grid`), `GridLevels` (the LEDs as one texture), `register_types()` (QML `EaseMpeSurface`) |
+| `grid_demo.py` | `ease-mpe-grid-demo`: the reference client of the remote grid (a step sequencer with a running playhead, labels, groups) |
 | `main.py` | the command line, the GUI and headless runs; the saved settings with the options given on top |
 | `app_settings.py` | the standalone app's saved settings (`~/.config/ease-mpe/settings.json`): load, the atomic write, `AutoSave` (debounced on the settings changes); not used by hosts |
 | `ctl.py` | `ease-mpe-ctl`: one command to a running instance's control socket (`--control auto`) |
@@ -68,7 +71,7 @@ window drives.
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
 | `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
 | `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `include/easempe_surface.h` (the remote surfaces' shared memory, header only), `tests/` |
-| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), ExpressionRings and VelocityFlash (what a touch sends), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
+| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), RemoteGrid (a client's grid), ExpressionRings and VelocityFlash (what a touch sends), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
 `qt_bridge.py`, StatusBar and MidiMonitor are adapted from drivenbymoss-rust
@@ -319,6 +322,22 @@ there through a `TouchSource` into `Instrument.touch`, the same entry the script
 The evdev reader is the native library's (doc/NATIVE.md): while it reads a device the QML
 touch area is off over the playing surface (`KeyGrid.inputEnabled`, else every contact arrives
 twice), and the window must be fullscreen on the touch output.
+
+## The remote grid
+
+`--mode grid` (`Settings.surface` "grid") hosts a client's monome-like grid
+(doc/CONTROL_SURFACE_PLAN.md; README "Remote grid"). The instrument plays nothing there: its
+`touch` hands every event to `Instrument.grid_sink` (the bridge's `SurfaceBridge.sink`, or the
+headless run's `HeadlessGrid`), `start` / `reset` send nothing, and with the native engine
+attached the engine is quiet as during the calibration (disabled, sampling) while `poll` passes
+its device's touches from the sample ring on, with their evdev times. `grid_host.GridHost` maps
+a touch (normalised to the key area) to a key (the gaps to the nearest; sliding: a finger entering
+another key releases its key and presses the new one; else it keeps its key) and pushes EV_KEY
+when a key's first finger lands and its last one leaves, after writing the held block; `flush`
+wakes the client once per event-loop pass. The bridge's 16 ms tick runs the presence and copies
+the blocks only when their seq moved; `RemoteGrid.qml` draws the LEDs as one texture
+(`GridLevels`) under a static mask of the keys, the labels and groups from lists that change only
+with the labels block (plan §5 "Drawing").
 
 ## Embedding
 

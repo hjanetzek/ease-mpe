@@ -1,9 +1,11 @@
 # Remote control surfaces: plan
 
-Status 2026-12-26: design. The shared memory header
+Status 2026-12-26: phases 1 and 2 done. The shared memory header
 ([`native/include/easempe_surface.h`](../native/include/easempe_surface.h)), its tests and a
-Python reference of the protocol ([`ease_mpe/surface_shm.py`](../ease_mpe/surface_shm.py)) exist.
-The surfaces themselves come in the phases below.
+Python reference of the protocol ([`ease_mpe/surface_shm.py`](../ease_mpe/surface_shm.py)) exist;
+ease-mpe hosts the remote grid (`--mode grid`: `ease_mpe/grid_host.py`, `qt_surface.py`,
+`RemoteGrid.qml`) with a reference client (`ease_mpe/grid_demo.py`). Next: the native ring writer
+(phase 3), the arc (phase 4). The user's decisions on §9 are in §9.
 
 ## 1. Goal and roles
 
@@ -35,16 +37,27 @@ inside zynthian (EMBEDDING.md), and the same surfaces are zynthian's.
 - **Size:** what the client has (`grid_wanted_cols × rows`), up to 32 × 32 (the header's limit;
   every monome and norns' virtual grid fit in 16 × 16; the room is for zynseq-like clients). The
   host's user may ask for a size (`grid_request_cols/rows`: norns' 8×8 / 16×8 / 16×16 switch); the
-  client follows if it can.
+  client follows if it can. **The negotiation as built (phase 2):** the host always writes its
+  offer in `grid_request_*`: the user's size (`grid_size` 8x8, 16x8, 16x16) or, with `auto`, the
+  client's `grid_wanted_*` echoed back (so a client sees "the host shows what I want"). The host
+  shows the grid block's `cols × rows` (what the client actually draws), before the first block
+  `grid_wanted_*`, else the request, else 16 × 8. A client that follows a request updates
+  `grid_wanted_*` and its block; one that can't keeps its size and the host shows that.
 - **Keys:** one EV_KEY down when the first finger lands on a key, up when the last one leaves it
   (several fingers on several keys at once: real multi-touch; two on one key: one down, one up).
-  `touch` says which finger. **A finger keeps its key** until it lifts (like a pressed button; no
-  accidental steps when the finger rolls). An option per surface, *slide*, makes a moving finger
-  release its key and press the one it enters (painting steps in a sequencer).
+  `touch` says which finger (0 for the first finger down, the lowest free number for the next).
+  **Sliding is the default** (the user's decision, §9): a moving finger releases its key and
+  presses the one it enters (painting steps in a sequencer, runs). The option *no sliding*
+  (`grid_slide` off) makes a finger keep its key until it lifts (like a pressed button; no
+  accidental steps when the finger rolls); it may suit small screens. A finger that slides off
+  the grid's edge keeps the edge key; a touch that lands outside the key area is ignored.
 - **Extras per touch** (only if the client sets `events_wanted`): the position inside the key
   (`fx`, `fy`, 0..65535), the contact (`z`: area or pressure from the expression mapping's source)
   on EV_KEY (`WANT_KEY_POS`) and while the key is held, EV_KEY_MOVE (`WANT_KEY_MOVE`). norns
-  takes neither.
+  takes neither. EV_KEY_MOVE (phase 2's decision): only when asked, at most one per touch event,
+  for a finger's moves within the key it holds; without sliding also when it has left the key
+  (still that key, `fx`/`fy` clamped to it). `z` is the Z mapping's level through its curve
+  (`z_source`, `z_in_*`, `z_curve`; `EV_F_Z` only when the source has a value), 0..65535.
 - **LEDs:** levels 0–15 per key and the global intensity 0–15, drawn as monome-like varibright
   pads: a warm white (themeable) whose brightness is `level / 15 × intensity / 15` through a
   perceptual curve, level 0 still a faint pad outline so the keys are visible on a dark grid.
@@ -248,19 +261,35 @@ inline helpers *are* the API.
 
 ## 5. Rendering and threads
 
-- **Drawing:** the QML items (`RemoteGrid`, `RemoteArc`) poll the blocks' `seq` once per display
-  frame (a `FrameAnimation`, Qt 6.4+, or the window's `afterAnimating`) and copy and redraw only
-  when it moved. No fixed timer: norns scripts redraw at 0–33 ms intervals and zynthian's canvas
-  ticks at 50 ms (measured by the norns-noodles session), and a 16 ms tick would add up to a frame
-  of latency to every LED change. One atomic load per block per frame when nothing changes. The
-  pads are a `Repeater` of simple items whose colour binds to a level array, the labels a text
-  layer redrawn only on the labels' frame.
+- **Drawing:** the QML items (`RemoteGrid`, `RemoteArc`) poll the blocks' `seq` and copy and
+  redraw only when it moved. One atomic load per block per poll when nothing changes. **As built
+  (phase 2):** the poll is the bridge's 16 ms timer (`SurfaceBridge.tick`), not a
+  `FrameAnimation`: a running FrameAnimation makes the scene graph render every frame whether or
+  not anything changed (a full-screen redraw at 60 Hz on the Duet's Mali); the timer costs one
+  load per block and redraws only on a change, at most once per tick, for up to 16 ms of added
+  latency (about what a vsync-aligned poll would add too). The LEDs are **one texture**
+  (`qt_surface.GridLevels`: a texel per key, an indexed image whose colour table is the
+  varibright ramp at the block's intensity, scaled with nearest filtering) under a static mask
+  (`RemoteGrid.qml`: the gaps and rounded corners in the background colour, a faint edge per key;
+  a cached layer, rebuilt only on a resize). A change of all 256 keys is one copy of the block,
+  one 16 × 16 texture upload and one redraw: measured offscreen at 1920 × 1200 with a 16 × 16
+  grid changing at 30 Hz, the UI thread's tick takes 0.09 ms (median; 0.17 ms p95) and the window
+  redraws once per change (146 redraws for 147 changes), none without one. The labels and groups
+  are Repeaters over lists rebuilt only on the labels' frame. (A `Repeater` of key items bound to
+  a level model was the alternative: a binding update per changed key per frame through Python.)
 - **Touches, native:** the engine's evdev thread hit-tests and writes EV_KEY to the ring at touch
   time (~1 ms after the kernel's event, its time in `time_ns`) and wakes the client: a touch
   reaches a client that sleeps in `easempe_surface_wait` within microseconds of the push, without
   polling (about 8 µs between threads here; across processes the same futex).
 - **Touches, Python (the fallback and phase 2):** Qt touch points → the bridge → `Host.key()` and
-  `Host.wake()` on the Qt thread. Slower (the Qt event loop, the GIL) but the same events.
+  `Host.wake()` on the Qt thread. Slower (the Qt event loop, the GIL) but the same events. As
+  built: the touches go through the instrument (`Instrument.touch` → `Instrument.grid_sink` →
+  `GridHost.touch`), so scripted touches (`--touch`, the control socket) press keys too; nothing
+  plays meanwhile. The client is woken once per event-loop pass after the touches (a zero timer),
+  not per touch point. **With the native engine in phase 2**, as during the hands' calibration:
+  the engine is disabled (no MIDI), its sample ring records the device's touches, and
+  `Instrument.poll` (16 ms) hands them to the grid host with their evdev times; phase 3 moves this
+  into the engine's thread.
 - **Presence:** the host renews its heartbeat from its UI loop (250 ms); it is hidden-tolerant:
   2 s of a stalled UI thread (GC, a page load) don't unplug the client's grid.
 - **The client** sleeps in `easempe_surface_wait` (a thread of its own, e.g. next to matron's
@@ -322,11 +351,21 @@ In norns-ease (the norns-noodles session's work, after phase 2):
    `tests/test_surface_shm.py` (the mirror against the C offsets, the clang cross targets in C and
    C++, the protocol in one process and in threads, a C client against the Python host, the wake
    of a Python and of a C client by the Python host).
-2. **ease-mpe's remote grid:** `RemoteGrid.qml` (varibright pads, labels, groups, title, the layout
-   options), a `SurfaceBridge` (the scan, the claim, presence, the blocks per frame, Qt touches →
-   `Host.key`), a host page in the standalone app (`--surface norns-0`, or a chooser of the
-   scanned ones), a test client in Python (`ease-mpe-surface-demo`: a grid that lights what is
-   pressed, labels, groups), tests offscreen.
+2. **ease-mpe's remote grid (done 2026-12-26):** `RemoteGrid.qml` (varibright pads, labels,
+   groups, the waiting state; square keys letterboxed: the other layout options, stretched and
+   rotated, are left for later), `grid_host.GridHost` (Qt-free: the scan, the claim, presence,
+   the size offer, the blocks when their seq moved, touches → key events with and without
+   sliding, the held block), `qt_surface.SurfaceBridge` and `GridLevels` (the LED texture), the
+   app's `--mode grid` with `--grid-client NAME[-N]|auto`, `--grid-slide/--no-grid-slide`,
+   `--grid-labels/--no-grid-labels`, `--grid-size` (saved; state version 11) and the bar's
+   client chooser, status, title, Slide, Labels and Size; headless too (`--no-gui --mode grid`:
+   plugged, not visible, scripted touches); the test client `ease-mpe-grid-demo` (a step
+   sequencer with a running playhead, labels, groups, `wait()`); tests: `tests/test_grid.py`
+   (host and client in one process and in threads, a restarted client, the lapse, the size,
+   touches with and without sliding against the held block, no MIDI, the native engine's device
+   touches, grid_demo as a process with a headless host) and `tests/test_gui_grid.py`
+   (offscreen: the window, mouse and touch presses, the redraw count, labels and groups, the
+   waiting state, an app run with grid_demo).
 3. **The native ring writer:** libeasempe's exported helpers, `easempe_set_surface`, the grid's
    keys as rectangles in the engine's table, a key action that writes EV_KEY / EV_KEY_MOVE with
    the evdev time; the parity of Python's and the engine's events.
@@ -335,11 +374,12 @@ In norns-ease (the norns-noodles session's work, after phase 2):
 5. **zynthian:** the surfaces in zynthian's QML (the norns widget's grid replaced), the in-process
    memory (`from_address`) for zynseq and others.
 
-## 9. Open questions for the user
+## 9. Decisions (the user's, 2026-12-26)
 
-1. **A finger keeps its key** by default, *slide* as an option: right for norns scripts, or should
-   sliding be the default (step painting)?
-2. **Fine turning on the arc:** a second finger resting on the arc's background (proposed), or an
-   on-screen *fine* key only?
-3. **Several hosts:** one ease-mpe per client file (the `flock`); a second screen showing the same
-   norns would need a second ring (or a read-only viewer without keys). Enough for now?
+1. **Sliding is the default** (step painting, runs): a finger sliding onto another key releases
+   the old one and presses the new one. "No sliding" (a finger keeps its key until it lifts) is
+   an option (`grid_slide`, `--no-grid-slide`, the bar's "Slide"), perhaps for small screens.
+   Done in phase 2.
+2. **Fine turning on the arc:** a second finger resting on the arc's background, as proposed
+   (phase 4).
+3. **Several hosts:** one ease-mpe per client file (the `flock`), as designed.

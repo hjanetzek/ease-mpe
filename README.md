@@ -2,7 +2,8 @@
 
 A touchscreen MPE instrument and touch controller for Linux (PySide6/QML): isomorphic grids,
 keyboards and drum pads with visual feedback and Erae-like modes, a handpan, two-hand layouts,
-the thunder layout (after the Buchla Thunder overlay for the Sensel Morph), and touch versions of
+the thunder layout (after the Buchla Thunder overlay for the Sensel Morph), a remote
+monome-like grid for other programs (norns, sequencers; "Remote grid"), and touch versions of
 the controllers DrivenByMoss supports.
 
 It is also a library: the Qt-free core (instrument, settings, MIDI output interface) and the QML
@@ -362,6 +363,50 @@ small ones (480×320) it lies over the grid while open. Key **S** (or the gear) 
 **F11** toggles fullscreen, **Ctrl+M** sends the MPE configuration again. The mouse plays as one
 finger.
 
+### Remote grid
+
+`--mode grid` ("grid" in the bar's "Play") turns the screen into a **monome-like grid of keys
+with varibright LEDs for another program**, the *client* (norns, a sequencer, a script): the
+client says how many keys it has and what they show (LED levels 0–15, labels, a title, groups),
+ease-mpe draws them and sends the client the presses. Nothing goes out as MIDI in this mode.
+They talk through a shared memory file (doc/CONTROL_SURFACE_PLAN.md,
+`native/include/easempe_surface.h`).
+
+To see it on the desktop without norns, start the demo client, then ease-mpe:
+
+    python3 -m ease_mpe.grid_demo          # or ease-mpe-grid-demo; prints the key events
+    ./run.sh --mode grid                   # or ease-mpe --mode grid
+
+The demo is a little step sequencer on 16 × 8 keys: the upper rows toggle steps, a playhead runs
+over the columns (the LEDs change about 30 times a second), the lower two rows are controls
+(slower, faster, clear, random; the last row's right half sets the intensity), with labels, a
+title and two groups. `--size 8x8|16x8|16x16`, `--instance N`, `--quiet`.
+
+- **The client**: a client makes `surface-<name>-<instance>.shm` in `$EASEMPE_SURFACE_DIR`, else
+  `$XDG_RUNTIME_DIR/ease-mpe/` (`surface_shm.Client.create` in Python; in C
+  `easempe_surface_create` from the header), keeps its heartbeat (every 250 ms), says the size
+  it wants, writes its LED and label blocks when they change and takes the key events from the
+  ring (sleeping in `wait()` until one comes). `ease_mpe/grid_demo.py` is the reference.
+- **Choosing**: ease-mpe scans the directory once a second and claims one client (one host per
+  client); the bar shows the clients found (`--grid-client auto`: the first alive; `NAME` any of
+  its instances; `NAME-N` exactly one), the client's name, instance and title and the client's
+  own title line. While the client is gone (its heartbeat older than 2 s) the grid shows
+  "waiting for <client>…"; a restarted client is found again by itself.
+- **Sliding** (`--grid-slide`, the bar's "Slide", default on): a finger moving onto another key
+  releases the old one and presses the new one, for painting steps and runs. With
+  `--no-grid-slide` a finger keeps its key until it lifts, so a rolling finger never steps on;
+  this may suit small screens. Several fingers press several keys; two fingers on one key are
+  one press (the key goes up with the last one).
+- **The size** (`--grid-size auto|8x8|16x8|16x16`, "Size"): auto shows what the client wants;
+  another size asks the client for it (norns' 8×8 / 16×8 / 16×16 switch), and the grid shows
+  what the client then draws.
+- **Labels** (`--grid-labels`, "Labels"): the client's names on the keys, small, where a key is
+  at least 36 px; the groups as outlines or tinted regions with their names.
+
+The keys are square and as large as the window allows (letterboxed). A key at level 0 is a faint
+pad; the LEDs are a warm white whose brightness follows the level and the client's intensity
+(the theme's `gridLed`, `gridCurve`). The options are saved.
+
 ## Touch debug and expression mapping
 
 **The debug view** (key **D**, "Debug" in the settings bar, `--touch-debug [overlay|panel]`)
@@ -596,6 +641,9 @@ chosen in the debug view on 2026-12-21) as a fixed part of the unit:
         --map "area:z:50-90:curve=1.4:out=0-127:smooth=80"
 
 Without the `--map` the editor's last mapping (saved) is used instead.
+
+`ease-mpe-grid-demo` (or `python3 -m ease_mpe.grid_demo`): a remote grid client for `--mode grid`
+("Remote grid").
 
 `ease-mpe-touch-probe` (or `python3 -m ease_mpe.touch_probe`) measures what a touchscreen reports
 through evdev (rate, pressure, contact size, jitter); see its `--help`. Its `--csv` recording

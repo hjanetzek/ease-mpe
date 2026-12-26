@@ -261,7 +261,8 @@ differ from the last values sent; `reset()` adds CC123 on every channel notes pl
 ## The QML module `EaseMpe`
 
 `engine.addImportPath(ease_mpe.qml_import_path())`, then `import EaseMpe`. Files:
-`KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `PadSurface` (the pads), `ExpressionRings`,
+`KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `PadSurface` (the pads), `RemoteGrid` (a
+client's grid: below), `ExpressionRings`,
 `VelocityFlash` (the touches' expression), `EaseTheme` (the look), and the standalone app's
 `TopBar` (settings), `StatusBar`, `MidiMonitor`. `qml_import_path()` also holds `Main.qml`, the
 standalone window (the same pieces).
@@ -319,6 +320,53 @@ out); only the touches draw live on top. So a weak GPU (the Duet's Mali) draws a
 as one textured quad plus the markers. An engine must not change `pads` per touch: each read of
 a list property from QML converts the whole list (PadSurface reads it once per layout).
 
+### RemoteGrid (the remote grid, doc/CONTROL_SURFACE_PLAN.md)
+
+A client's keys and LEDs (norns, zynseq, `ease-mpe-grid-demo`), drawn from its shared memory
+file; no MIDI. `RemoteGrid { surface: grid }` with `grid` a `ease_mpe.qt_surface.SurfaceBridge`
+(the app's `ease.grid`). It needs the QML type `EaseMpeSurface.GridLevels`:
+`qt_surface.register_types()` before loading the QML (EaseBridge calls it).
+
+| property | default | |
+|---|---|---|
+| `surface` | required | the SurfaceBridge |
+| `theme` | `EaseTheme {}` | `gridLed`, `gridKeyOff`, `gridKeyEdge`, `gridCurve`, `gridLabel`, `gridLabelOutline`, `gridGroup`, `gridRegion`, `gridGroupText`, `gridGap`, `gridGapScale`, `gridKeyRadius`, `gridLabelMinKey` |
+| `showLabels` | `surface.showLabels` | the client's key labels (where a key is at least `theme.gridLabelMinKey` px) |
+| `showGroups`, `showMarkers` | `true` | the groups (outline or region, with their names), the small touch markers |
+| `inputEnabled`, `multitouch`, `maximumTouchPoints`, `mouseEnabled` | as KeyGrid's | |
+| `keyArea` | read only | the item of the keys (square, letterboxed): its rect is what the touches are normalised to, and what a host gives `setGridGeometry` for the native transform |
+| `keySize`, `columns`, `rows`, `ready` | read only | |
+
+The key area is opaque (the gaps and the keys' corners are a mask over the LED texture, in
+`theme.background`, or `theme.gridGap` where the background is transparent).
+
+**SurfaceBridge** (`ease_mpe.qt_surface`, on the Qt thread): `SurfaceBridge(host=None,
+route=None, timer=False)`. `host`: a `grid_host.GridHost` (default: one on the surface
+directory); `route`: a function of a `TouchEvent` its touch slots go through (EaseBridge: the
+instrument's touch source, whose `Instrument.grid_sink` is `bridge.sink`), None: straight to the
+host; `timer`: tick on an own 16 ms timer (without EaseBridge, whose timer ticks it). Python:
+`set_options(active, choice, slide, labels, size, settings=None)` (active: claim a client; the
+settings for z), `tick()`, `sink(event)`, `close()`. QML: `status` (off, searching, taken,
+waiting, ready), `statusText` ("grid: demo-0", "waiting for demo-0…"), `clientLabel`,
+`clientName`, `clientInstance`, `clientTitle`, `clients` (the alive ones found), `sizes`,
+`columns`, `rows`, `slide`, `showLabels`, `visible` (writable: the grid is shown, the client
+sees `GRID_VISIBLE`; false: every key up), `levelRevision` (one per LED change),
+`labelRevision`, `labels` ({x, y, text}), `groups` ({x1, y1, x2, y2, style, region, name}),
+`title` (the client's title line), `script`, `touches` ({id, x, y, kx, ky}),
+`touchDown/touchMove/touchUp(id, x, y)` (normalised to the key area).
+
+**GridHost** (`ease_mpe.grid_host`, Qt-free, one thread): `GridHost(directory=None,
+choice="auto", slide=True, size="auto", name="ease-mpe")`; `set_active(on)` (scan and claim /
+release), `set_visible(on)`, `set_choice(choice)`, `set_slide(on)`, `set_size("16x8")`,
+`tick()` (16 ms: the scan once a second, the heartbeats, a restarted client), `frame()` (the
+blocks when their seq moved: `grid`, `labels`), `touch(kind, id, x, y, time_us, pressure, size,
+minor)` (key events), `flush()` (wake the client), `release_all()`, `info()`, `status_text()`,
+`shape`, `held()`, `touches()`, `close()`. `settings`: a `Settings` for z (the Z mapping).
+
+In zynthian the grid is a page of its own: a `SurfaceBridge(timer=True)` with its options from
+the page's settings, `RemoteGrid { surface: bridge }`; the Instrument isn't needed (its only part
+is the no-MIDI routing of the standalone app).
+
 ### EaseBridge (`ease_mpe.qt_bridge`)
 
 `EaseBridge(instrument, parent=None)`; create it on the Qt thread. Besides the engine interface:
@@ -332,6 +380,8 @@ nothing playable"; 1-based), `scaleNames`, `tonicNames`, `layoutNames`,
 `EaseMpeDebug.TracePlot` that the bridge registers), `qtContact` / `touchContact(id, pressure,
 width, height)` (Qt's contact values where they are real: X11, eglfs); Python: `source` (its
 TouchSource), `log(text)`, `post_status(text)`, `detach()` (stop following the instrument).
+`grid`: the remote grid's SurfaceBridge (claimed while `Settings.surface` is "grid"; its options
+from `grid_client`, `grid_slide`, `grid_labels`, `grid_size`).
 
 ### EaseTheme (every one a property with a default)
 

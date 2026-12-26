@@ -1,6 +1,19 @@
 # ease-mpe: status
 
-**Where to pick up (2026-12-25):**
+**Where to pick up (2026-12-26):**
+- **Remote grid** (branch `control-surface`, phase 2 of doc/CONTROL_SURFACE_PLAN.md):
+  `--mode grid` hosts a client's monome-like grid through the shared memory of
+  `easempe_surface.h`: discovery in `$EASEMPE_SURFACE_DIR` / `$XDG_RUNTIME_DIR/ease-mpe`, the
+  claim (one host per client), heartbeats, "waiting for <client>…", a restarted client found
+  again, the size offer; square varibright keys (the LEDs one texture, redrawn only on a change),
+  labels, groups, the client's title; touches → key events with **sliding by default** (the
+  user's decision; `--no-grid-slide` keeps a finger on its key, perhaps for small screens),
+  several fingers, no MIDI (the native engine quiet, its device touches passed on from the
+  sample ring). `ease-mpe-grid-demo` is a test client (a step sequencer, about 30 LED changes a
+  second). Settings `grid_client`, `grid_slide`, `grid_labels`, `grid_size` (state version 11).
+  Measured offscreen at 1920 × 1200, 16 × 16 keys changing at 30 Hz: 0.09 ms per UI tick, one
+  redraw per change. **Not yet seen on the Duet** nor with norns (norns-ease's side is the
+  norns-noodles session's, plan §7). Next: phase 3 (the engine writes the ring).
 - **Tunings** (branch `tunings`, not merged, not played yet; README "Tunings"): `--tuning`
   retunes the 12 keys on every surface through each note's initial bend (MPE): built-in just
   5-limit, Pythagorean, quarter-comma meantone, Werckmeister III, Kirnberger III, maqam Rast and
