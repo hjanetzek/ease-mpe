@@ -45,3 +45,9 @@ ease_mpe = ["qml/*.qml", "qml/EaseMpe/*.qml", "qml/EaseMpe/qmldir", "libeasempe.
 
 [tool.setuptools.dynamic]
 version = { attr = "ease_mpe.__version__" }
+
+[tool.pyright]
+# The editor's pyright plugin: no type checking (PySide6/ctypes code), the package importable from the tests
+typeCheckingMode = "off"
+reportMissingImports = false
+reportMissingModuleSource = false
