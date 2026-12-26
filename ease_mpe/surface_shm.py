@@ -16,6 +16,12 @@ the ring's ``head`` / ``tail``). Python has none of its own; ``fence()`` calls l
 protocol holds on x86 (stores and loads keep their order there) and between threads of this
 process, not between processes on ARM. The single words (heartbeats, flags, seq, head, tail) are
 aligned 32-bit fields: ctypes reads and writes them with one load or store.
+
+Waking: ``Client.wait(timeout_ms)`` sleeps on the ring's head word (a shared futex through
+``libc.syscall``) and ``Host.wake()`` wakes it after the pushes, as the header's
+easempe_surface_wait / _wake. ``FUTEX`` is False where the syscall number isn't known (not
+x86_64, i686, aarch64, armv7): then ``wait`` sleeps the timeout and ``wake`` does nothing, and
+the client's timeout bounds the latency.
 """
 
 import collections
@@ -26,6 +32,8 @@ import fcntl
 import glob
 import mmap
 import os
+import platform
+import struct
 import time
 
 MAGIC = 0x46525345  # "ESRF"
@@ -121,7 +129,7 @@ class SurfaceHeld(ctypes.Structure):
 class SurfaceRing(ctypes.Structure):
     _fields_ = [("magic", u32), ("size", u32), ("capacity", u32), ("slot_size", u32), ("dropped", u32),
                 ("reserved0", u32 * 11), ("head", u32), ("reserved1", u32 * 15), ("tail", u32),
-                ("reserved2", u32 * 15)]
+                ("waiting", u32), ("reserved2", u32 * 14)]
 
 
 class SurfaceEvent(ctypes.Structure):
@@ -167,6 +175,52 @@ def _load_fence():
 
 
 fence, FENCE = _load_fence()
+
+
+# ---- Waking (Linux futex) ----------------------------------------------------------------
+
+FUTEX_WAIT, FUTEX_WAKE = 0, 1  # shared (no FUTEX_PRIVATE_FLAG): two processes map the word
+
+
+def _futex_syscall():
+    machine = platform.machine().lower()
+    bits = struct.calcsize("P") * 8
+    if machine in ("x86_64", "amd64"):
+        nr = 202 if bits == 64 else 240
+    elif machine in ("i386", "i486", "i586", "i686"):
+        nr = 240
+    elif machine in ("aarch64", "arm64"):
+        nr = 98 if bits == 64 else 240  # a 32-bit userland on a 64-bit kernel: armv7's
+    elif machine.startswith("armv7") or machine.startswith("armv8l"):
+        nr = 240
+    else:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        call = libc.syscall
+    except (OSError, AttributeError):
+        return None
+    call.restype = ctypes.c_long
+    return nr, call
+
+
+class _Timespec(ctypes.Structure):  # the old SYS_futex's: longs, also on 32-bit
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+_futex = _futex_syscall()
+FUTEX = _futex is not None
+
+
+def futex(addr, op, value, timeout_ms=None):
+    """The futex syscall on the 32-bit word at addr: its result, -errno on failure."""
+    nr, call = _futex
+    ts = None
+    if timeout_ms is not None:
+        ts = ctypes.byref(_Timespec(timeout_ms // 1000, (timeout_ms % 1000) * 1_000_000))
+    r = call(ctypes.c_long(nr), ctypes.c_void_p(addr), ctypes.c_int(op), ctypes.c_uint32(value), ts,
+             ctypes.c_void_p(None), ctypes.c_int(0))
+    return r if r >= 0 else -ctypes.get_errno()
 
 
 # ---- Time, paths ---------------------------------------------------------------------------
@@ -482,6 +536,27 @@ class Client(_Mapped):
     def flush(self):
         self.s.ring.tail = self.s.ring.head
 
+    def wait(self, timeout_ms=HEARTBEAT_MS):
+        """Sleep until the ring has events, at most timeout_ms (None: no limit). True: events are
+        there (easempe_surface_wait's protocol: waiting set, the ring checked again, the sleep on
+        head, waiting cleared)."""
+        r = self.s.ring
+        tail = r.tail
+        r.waiting = 1
+        fence()
+        head = r.head
+        if head == tail:
+            if FUTEX:
+                e = futex(self.addr + Surface.ring.offset + SurfaceRing.head.offset, FUTEX_WAIT, head, timeout_ms)
+                if e < 0 and -e not in (errno.EAGAIN, errno.EINTR, errno.ETIMEDOUT):
+                    r.waiting = 0
+                    raise OSError(-e, os.strerror(-e))
+            elif timeout_ms:
+                time.sleep(timeout_ms / 1000)
+            head = r.head
+        r.waiting = 0
+        return head != tail
+
 
 class Host(_Mapped):
     """The host's side (ease-mpe): claims the file, reads the blocks, writes the events."""
@@ -603,6 +678,17 @@ class Host(_Mapped):
         ctypes.memmove(self.addr + off, ctypes.addressof(ev), ctypes.sizeof(ev))
         fence()
         r.head = (head + 1) & 0xFFFFFFFF
+        return True
+
+    def wake(self):
+        """After the pushes: wake the client if it sleeps in wait. False: nobody waits (or no
+        futex here)."""
+        fence()  # head's store before waiting's load
+        if not self.s.ring.waiting or not FUTEX:
+            return False
+        e = futex(self.addr + Surface.ring.offset + SurfaceRing.head.offset, FUTEX_WAKE, 1)
+        if e < 0:
+            raise OSError(-e, os.strerror(-e))
         return True
 
     def _write_held(self):

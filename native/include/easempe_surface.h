@@ -26,6 +26,10 @@
  * - The event ring is single-producer (the host) single-consumer (the client), lock-free: the
  *   host owns head, the client tail; a full ring drops the new event and counts it (dropped);
  *   the held block then tells the client which keys are down.
+ * - Waking (Linux): instead of polling, the client may sleep on the ring's head word
+ *   (easempe_surface_wait: a shared futex, with a timeout); the host wakes it after its pushes
+ *   (easempe_surface_wake: one load when nobody waits). The ring's waiting word says whether
+ *   the client sleeps or is about to.
  *
  * Layout rules: fixed-width fields only, no pointers, natural alignment, every offset explicit
  * and asserted below, so the file is identical on x86_64, i686, aarch64 and armv7. Native byte
@@ -208,7 +212,8 @@ typedef struct {
     uint32_t head;                /*  64 host: events written (runs freely, masked) */
     uint32_t reserved1[15];
     uint32_t tail;                /* 128 client: events taken */
-    uint32_t reserved2[15];
+    uint32_t waiting;             /* 132 client: 1 while it sleeps (or is about to) on head's futex */
+    uint32_t reserved2[14];
 } easempe_surface_ring;           /* 192 */
 
 /* easempe_surface_event.kind */
@@ -268,7 +273,8 @@ EASEMPE_SURFACE_ASSERT(offsetof(easempe_surface_labels, group) == 192 && offseto
 EASEMPE_SURFACE_ASSERT(sizeof(easempe_surface_labels) == 9216, "labels size");
 EASEMPE_SURFACE_ASSERT(sizeof(easempe_surface_held) == 192, "held");
 EASEMPE_SURFACE_ASSERT(sizeof(easempe_surface_ring) == 192 && offsetof(easempe_surface_ring, head) == 64 &&
-                       offsetof(easempe_surface_ring, tail) == 128, "ring");
+                       offsetof(easempe_surface_ring, tail) == 128 && offsetof(easempe_surface_ring, waiting) == 132,
+                       "ring");
 EASEMPE_SURFACE_ASSERT(sizeof(easempe_surface_event) == 24 && offsetof(easempe_surface_event, value) == 12 &&
                        offsetof(easempe_surface_event, flags) == 22, "event");
 EASEMPE_SURFACE_ASSERT(offsetof(easempe_surface, grid) == 256 && offsetof(easempe_surface, arc) == 1344 &&
@@ -444,6 +450,10 @@ static inline int easempe_surface_valid(const easempe_surface *s, size_t size)
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -596,6 +606,63 @@ static inline void easempe_surface_detach(easempe_surface *s, int fd)
     if (fd >= 0)
         close(fd);
 }
+
+#ifdef __linux__
+/* ---- Waking (Linux futex on the ring's head word) ------------------------------------------
+ * Shared futexes (no FUTEX_PRIVATE_FLAG): the word is in memory mapped by two processes. */
+
+static inline long easempe_surface_futex(uint32_t *word, int op, uint32_t value, const struct timespec *timeout)
+{
+#if defined(SYS_futex_time64)
+    if (sizeof(time_t) > sizeof(long)) /* 32-bit with a 64-bit time_t (musl, _TIME_BITS=64) */
+        return syscall(SYS_futex_time64, word, op, value, timeout, NULL, 0);
+#endif
+#if defined(SYS_futex)
+    return syscall(SYS_futex, word, op, value, timeout, NULL, 0);
+#else
+    return syscall(SYS_futex_time64, word, op, value, timeout, NULL, 0);
+#endif
+}
+
+/* Client: sleep until the ring has events, at most timeout_ms (< 0: no limit; a heartbeat's
+ * length, 250 ms, keeps the client's own work going). 1: events are there; 0: none (the timeout,
+ * a signal); -1: an error (errno). It sets waiting, checks the ring again (a push between the
+ * check and the sleep changes head: the kernel then doesn't sleep), sleeps on head, clears
+ * waiting. */
+static inline int easempe_surface_wait(easempe_surface *s, int timeout_ms)
+{
+    uint32_t tail = __atomic_load_n(&s->ring.tail, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->ring.waiting, 1u, __ATOMIC_SEQ_CST);
+    uint32_t head = __atomic_load_n(&s->ring.head, __ATOMIC_SEQ_CST);
+    int result = 1, err = 0;
+    if (head == tail) {
+        struct timespec ts;
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+        if (easempe_surface_futex(&s->ring.head, FUTEX_WAIT, head, timeout_ms < 0 ? NULL : &ts) != 0 &&
+            errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT)
+            err = errno;
+        result = __atomic_load_n(&s->ring.head, __ATOMIC_ACQUIRE) != tail;
+    }
+    __atomic_store_n(&s->ring.waiting, 0u, __ATOMIC_RELEASE);
+    if (err && !result) {
+        errno = err;
+        return -1;
+    }
+    return result;
+}
+
+/* Host: after its pushes (one wake for a touch frame's events): wake the client if it waits.
+ * 0: nobody waits (a fence and a load, no syscall); 1: woken (or nobody was asleep yet); -1: an
+ * error (errno). */
+static inline int easempe_surface_wake(easempe_surface *s)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* head's store before waiting's load (the client's mirror) */
+    if (!__atomic_load_n(&s->ring.waiting, __ATOMIC_RELAXED))
+        return 0;
+    return easempe_surface_futex(&s->ring.head, FUTEX_WAKE, 1, NULL) >= 0 ? 1 : -1;
+}
+#endif /* __linux__ */
 #endif /* EASEMPE_SURFACE_NO_POSIX */
 
 #ifdef __cplusplus

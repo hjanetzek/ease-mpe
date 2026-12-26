@@ -1,6 +1,9 @@
 /* The remote surfaces' shared memory (easempe_surface.h): the layout, the sequence locks and the
  * event ring (also between two threads), the file's creation, claim and presence.
  *
+ * The waking: a client asleep in easempe_surface_wait woken by a push (its latency printed),
+ * the timeout, and across a fork.
+ *
  *   test_surface                 the tests (meson test)
  *   test_surface --offsets       "name offset size" lines, for the Python mirror's test
  *   test_surface --client PATH N a client for the Python host's test: makes the file, writes its
@@ -16,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "easempe_surface.h"
@@ -114,6 +119,7 @@ static void print_offsets(void)
     FIELD(easempe_surface_ring, dropped);
     FIELD(easempe_surface_ring, head);
     FIELD(easempe_surface_ring, tail);
+    FIELD(easempe_surface_ring, waiting);
     FIELD(easempe_surface_event, time_ns);
     FIELD(easempe_surface_event, kind);
     FIELD(easempe_surface_event, touch);
@@ -358,6 +364,99 @@ static void test_files(void)
     unsetenv("EASEMPE_SURFACE_DIR");
 }
 
+/* ---- Waking ---------------------------------------------------------------------------- */
+
+typedef struct {
+    easempe_surface *s;
+    int timeout_ms;
+    int result;
+    uint64_t woke_ns;
+} waiter;
+
+static void *wait_thread(void *arg)
+{
+    waiter *w = arg;
+    w->result = easempe_surface_wait(w->s, w->timeout_ms);
+    w->woke_ns = easempe_surface_now_ns();
+    return NULL;
+}
+
+/* until the client says it waits, then a little longer: it is in the kernel */
+static void until_waiting(easempe_surface *s)
+{
+    while (!__atomic_load_n(&s->ring.waiting, __ATOMIC_ACQUIRE))
+        sched_yield();
+    usleep(5000);
+}
+
+static void test_wake(void)
+{
+    easempe_surface *s = fresh();
+    easempe_surface_event ev = {0};
+    ev.kind = EASEMPE_EV_KEY;
+    CHECK_EQ(easempe_surface_wake(s), 0);                 /* nobody waits: no syscall */
+
+    /* events already there: no sleep */
+    easempe_surface_push(s, &ev);
+    CHECK_EQ(easempe_surface_wait(s, 1000), 1);
+    CHECK_EQ(s->ring.waiting, 0);
+    easempe_surface_flush(s);
+
+    /* the timeout */
+    uint64_t t0 = easempe_surface_now_ns();
+    CHECK_EQ(easempe_surface_wait(s, 30), 0);
+    uint64_t slept = easempe_surface_now_ns() - t0;
+    CHECK(slept >= 25000000u && slept < 1000000000u);
+    CHECK_EQ(s->ring.waiting, 0);
+
+    /* asleep, woken by a push: the latency, best of five (well below the 250 ms timeout) */
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < 5; i++) {
+        waiter w = {s, 250, -2, 0};
+        pthread_t t;
+        pthread_create(&t, NULL, wait_thread, &w);
+        until_waiting(s);
+        uint64_t pushed = easempe_surface_now_ns();
+        CHECK(easempe_surface_push(s, &ev));
+        CHECK_EQ(easempe_surface_wake(s), 1);
+        pthread_join(t, NULL);
+        CHECK_EQ(w.result, 1);
+        if (w.woke_ns - pushed < best)
+            best = w.woke_ns - pushed;
+        easempe_surface_flush(s);
+    }
+    CHECK(best < 20000000u);
+    printf("wake latency (threads): %.1f us\n", best / 1000.0);
+    free(s);
+
+    /* across processes: a shared mapping, the client a forked child */
+    easempe_surface *m = mmap(NULL, sizeof *m, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(m != MAP_FAILED);
+    if (m == MAP_FAILED)
+        return;
+    easempe_surface_init(m, "fork", 0, 1, 1, 0);
+    pid_t child = fork();
+    if (child == 0) {
+        int r = easempe_surface_wait(m, 2000);
+        uint64_t woke = easempe_surface_now_ns();
+        easempe_surface_event got;
+        uint64_t pushed = 0;
+        if (r == 1 && easempe_surface_pop(m, &got))
+            pushed = got.time_ns;
+        _exit(r == 1 && pushed && woke - pushed < 100000000u ? 0 : 1);
+    }
+    until_waiting(m);
+    ev.time_ns = easempe_surface_now_ns();
+    easempe_surface_push(m, &ev);
+    uint64_t t1 = easempe_surface_now_ns();
+    CHECK_EQ(easempe_surface_wake(m), 1);
+    int status = -1;
+    waitpid(child, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(easempe_surface_now_ns() - t1 < 1000000000u); /* not the child's 2 s timeout */
+    munmap(m, sizeof *m);
+}
+
 /* ---- The Python test's client ----------------------------------------------------------- */
 
 static int run_client(const char *path, int want)
@@ -399,9 +498,11 @@ static int run_client(const char *path, int want)
         easempe_surface_event ev;
         while (got < want && easempe_surface_pop(s, &ev)) {
             printf("%d %d %d %d\n", ev.kind, ev.x, ev.y, ev.value);
+            fflush(stdout);
             got++;
         }
-        usleep(1000);
+        if (got < want && easempe_surface_wait(s, (int)EASEMPE_SURFACE_HEARTBEAT_MS) < 0) /* the host wakes it */
+            perror("wait");
     }
     easempe_surface_store(&s->header.client_state, EASEMPE_SURFACE_STOPPED);
     easempe_surface_unmap(s);
@@ -423,6 +524,7 @@ int main(int argc, char **argv)
     test_ring();
     test_threads();
     test_files();
+    test_wake();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

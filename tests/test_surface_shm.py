@@ -82,7 +82,9 @@ class LayoutTest(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, f"{target} {lang}: {r.stderr}")
 
 
-class ProtocolTest(unittest.TestCase):
+class SurfaceCase(unittest.TestCase):
+    """A client's file in a temporary directory; attach() makes the host."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = os.environ.get("EASEMPE_SURFACE_DIR")
@@ -105,6 +107,8 @@ class ProtocolTest(unittest.TestCase):
         self.host = shm.Host.attach(self.path)
         return self.host
 
+
+class ProtocolTest(SurfaceCase):
     def test_paths_and_scan(self):
         self.assertEqual(self.path, os.path.join(self.tmp.name, "surface-norns-1.shm"))
         self.assertFalse(os.path.exists(self.path + ".tmp"))
@@ -315,6 +319,75 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(got, list(range(count)))
         self.assertEqual(torn, [])
         self.assertGreater(frame, 10)
+
+
+class WakeTest(SurfaceCase):
+    """The client asleep in wait, the host's push and wake."""
+
+    def test_wake(self):
+        if not shm.FUTEX:
+            self.skipTest("no futex syscall number for this machine")
+        host = self.attach()
+        self.client.flush()
+        self.assertFalse(host.wake())  # nobody waits
+        t0 = time.monotonic()
+        self.assertFalse(self.client.wait(30))  # the timeout
+        self.assertGreaterEqual(time.monotonic() - t0, 0.025)
+        host.turn(0, 1)
+        self.assertTrue(self.client.wait(5000))  # events there: no sleep
+        self.client.flush()
+        result = {}
+
+        def sleeper():
+            result["r"] = self.client.wait(5000)
+            result["t"] = time.monotonic()
+
+        t = threading.Thread(target=sleeper)
+        t.start()
+        while not self.client.s.ring.waiting:
+            time.sleep(0.001)
+        time.sleep(0.02)  # in the kernel now
+        pushed = time.monotonic()
+        host.key(1, 1, True)
+        self.assertTrue(host.wake())
+        t.join(5)
+        self.assertTrue(result["r"])
+        self.assertLess(result["t"] - pushed, 1.0)  # woken, not the 5 s timeout
+        self.assertEqual(self.client.s.ring.waiting, 0)
+        self.assertEqual(self.client.pop().kind, shm.EV_KEY)
+
+    def test_wake_c_client(self):
+        """The C client sleeps in easempe_surface_wait (250 ms); the Python host wakes it."""
+        if not shm.FUTEX:
+            self.skipTest("no futex syscall number for this machine")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_c_test(tmp)
+            if exe is None:
+                self.skipTest("no C compiler")
+            path = os.path.join(tmp, "surface-peer-0.shm")
+            p = subprocess.Popen([exe, "--client", path, "2"], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(p.stdout.readline().strip(), "ready")
+                host = shm.Host.attach(path)
+                try:
+                    host.wake()
+                    self.assertEqual(p.stdout.readline().strip(), "5 0 0 0")  # the attach's RESET
+                    deadline = time.monotonic() + 2
+                    while not host.s.ring.waiting and time.monotonic() < deadline:
+                        time.sleep(0.001)
+                    time.sleep(0.02)
+                    pushed = time.monotonic()
+                    host.key(2, 3, True)
+                    self.assertTrue(host.wake())
+                    self.assertEqual(p.stdout.readline().strip(), "1 2 3 1")
+                    self.assertLess(time.monotonic() - pushed, 0.2)  # woken, not its 250 ms timeout
+                finally:
+                    host.detach()
+                p.communicate(timeout=10)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+            self.assertEqual(p.returncode, 0)
 
 
 class CrossLanguageTest(unittest.TestCase):

@@ -154,7 +154,7 @@ the block's frame: a reader polls one word per display frame and copies only whe
 | 1344 | arc | 384 | client | rings, intensity, flags, `level[4][64]`, `dot[4]` (float turns) |
 | 1728 | labels | 9216 | client | cols, rows, group count, script kind, script[32], title[64], ring names [4][16], 32 groups {x1 y1 x2 y2 style name[16]}, `key[32][32][8]` |
 | 10944 | held | 192 | host | the held keys (a bit per key per row), the held ring keys |
-| 11136 | ring | 192 | host: dropped, head; client: tail | magic, size, capacity, slot size, dropped, head (own cache line), tail (own cache line) |
+| 11136 | ring | 192 | host: dropped, head; client: tail, waiting | magic, size, capacity, slot size, dropped, head (own cache line), tail and waiting (own cache line) |
 | 11328 | events | 256 × 24 | host | the slots |
 | **17472** | | | | total |
 
@@ -173,6 +173,28 @@ own with release. **Overflow:** a full ring drops the new event and counts it in
 a client that sees `dropped` move makes its keys match `held` (a lost key-up can't leave a stuck
 key). 256 slots are some seconds of frantic playing at a client that polls every 10 ms, so this is
 the exception.
+
+**Waking instead of polling** (Linux). The client may sleep until events come:
+`easempe_surface_wait(s, timeout_ms)` sets the ring's `waiting` word (a seq_cst store), checks
+head ≠ tail again, and sleeps with `FUTEX_WAIT` on the **ring's head word**, expecting the head it
+saw; a push in between changes head, so the kernel doesn't sleep (no lost wakeup). It returns 1
+(events), 0 (the timeout or a signal) or -1 (errno) and clears `waiting`. The host, after the
+pushes of a touch frame, calls `easempe_surface_wake(s)`: a full fence (head's store before
+`waiting`'s load, the mirror of the client's order), and `FUTEX_WAKE` (one waiter) only if
+`waiting` is set, so it costs a load when nobody sleeps. The futexes are **shared** (no
+`FUTEX_PRIVATE_FLAG`): the word is mapped by two processes. The timeout should be heartbeat-sized
+(250 ms), so a client also renews its heartbeat and notices a lapsed host while nothing is played.
+32-bit systems with a 64-bit `time_t` (musl, `_TIME_BITS=64`) use `SYS_futex_time64`. Measured
+on the development machine: a sleeping thread is running again about 8 µs after the push.
+Python: `Client.wait()` and `Host.wake()` do the same through `libc.syscall` (SYS_futex: x86_64
+202, aarch64 98, armv7 and i686 240; `surface_shm.FUTEX`); elsewhere `wake` does nothing and
+the client's timeout bounds the latency. The helpers are Linux only (`__linux__`) and left out
+with `EASEMPE_SURFACE_NO_POSIX`; polling the ring stays possible (a client that has its own loop,
+such as a game-loop UI, just pops).
+
+`waiting` took reserved space in the ring's client line (offset 132 of the ring, 11268 in the
+file): every other offset and the total size are unchanged, and the version stays **1.0**, since
+nothing has been released yet (from the first release on, such an addition counts a minor).
 
 Who writes the ring: exactly one producer per host. With the native engine (phase 3) its thread
 writes every event, also those of Qt touches and scripts (posted to it as commands, as
@@ -215,7 +237,7 @@ inline helpers *are* the API.
 
 - **C/C++:** the header's helpers: `easempe_surface_init` (on any zeroed memory),
   `easempe_surface_update` / `_read` / `_seq` (blocks), `_push` / `_pop` / `_flush` (events),
-  `_alive` / `_heartbeat` (presence); the file helpers `_create` / `_attach` / `_detach` are only
+  `_alive` / `_heartbeat` (presence), `_wait` / `_wake` (Linux); the file helpers `_create` / `_attach` / `_detach` are only
   for the shared file.
 - **Python:** `surface_shm.Client` / `Host` on a file today; phase 2 adds `from_address(addr)`
   for memory a host hands over (an anonymous `mmap` or a C library's buffer).
@@ -234,14 +256,16 @@ inline helpers *are* the API.
   pads are a `Repeater` of simple items whose colour binds to a level array, the labels a text
   layer redrawn only on the labels' frame.
 - **Touches, native:** the engine's evdev thread hit-tests and writes EV_KEY to the ring at touch
-  time (~1 ms after the kernel's event, its time in `time_ns`); the client takes it at its next
-  poll.
-- **Touches, Python (the fallback and phase 2):** Qt touch points → the bridge → `Host.key()` on
-  the Qt thread. Slower (the Qt event loop, the GIL) but the same events.
+  time (~1 ms after the kernel's event, its time in `time_ns`) and wakes the client: a touch
+  reaches a client that sleeps in `easempe_surface_wait` within microseconds of the push, without
+  polling (about 8 µs between threads here; across processes the same futex).
+- **Touches, Python (the fallback and phase 2):** Qt touch points → the bridge → `Host.key()` and
+  `Host.wake()` on the Qt thread. Slower (the Qt event loop, the GIL) but the same events.
 - **Presence:** the host renews its heartbeat from its UI loop (250 ms); it is hidden-tolerant:
   2 s of a stalled UI thread (GC, a page load) don't unplug the client's grid.
-- **The client** polls the ring as often as it likes (norns: matron's event loop, a few ms) and
-  writes the blocks whenever its LEDs or labels change; it never waits for the host.
+- **The client** sleeps in `easempe_surface_wait` (a thread of its own, e.g. next to matron's
+  virtual devices; 250 ms timeout for its heartbeat) or polls the ring from its own loop, and
+  writes the blocks whenever its LEDs or labels change; it never waits for the host's drawing.
 
 ## 6. Sync with norns-ease
 
@@ -276,7 +300,8 @@ In norns-ease (the norns-noodles session's work, after phase 2):
 - **new in `headless_devices.cc`:** create `surface-norns-<NORNS_INSTANCE>.shm` at start
   (features grid, arc, labels), renew the heartbeat from the lapse thread, plug the virtual grid
   while the host is alive with `GRID_PLUGGED` (size: `grid_request_*` if set, else the current
-  one; `grid_wanted_*` says it back), the same for the arc; poll the ring (EV_KEY → `vgrid_key`,
+  one; `grid_wanted_*` says it back), the same for the arc; a thread sleeping in
+  `easempe_surface_wait` takes the events (EV_KEY → `vgrid_key`,
   EV_ENC → `vgrid_enc` and the dot, EV_ENC_KEY → `vgrid_enc_key`, EV_RESET and a new `host_id` →
   every key up, `dropped` moved → match `held`); `grid_changed` / `arc_changed` write the grid
   and arc blocks instead of the noodles shm's.
@@ -291,10 +316,12 @@ In norns-ease (the norns-noodles session's work, after phase 2):
 ## 8. Phases
 
 1. **The header and its tests** (this round): `easempe_surface.h`, `native/tests/test_surface.c`
-   (layout, seqlocks, the ring, two threads, the file's creation, claim and presence; meson),
+   (layout, seqlocks, the ring, two threads, the file's creation, claim and presence, the futex
+   wake between threads and across a fork, the timeout; meson),
    `ease_mpe/surface_shm.py` (the ctypes mirror and the reference client and host) with
    `tests/test_surface_shm.py` (the mirror against the C offsets, the clang cross targets in C and
-   C++, the protocol in one process and in threads, a C client against the Python host).
+   C++, the protocol in one process and in threads, a C client against the Python host, the wake
+   of a Python and of a C client by the Python host).
 2. **ease-mpe's remote grid:** `RemoteGrid.qml` (varibright pads, labels, groups, title, the layout
    options), a `SurfaceBridge` (the scan, the claim, presence, the blocks per frame, Qt touches →
    `Host.key`), a host page in the standalone app (`--surface norns-0`, or a chooser of the
