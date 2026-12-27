@@ -5,8 +5,10 @@ Status 2026-12-26: phases 1, 2 and 3 done. The shared memory header
 Python reference of the protocol ([`ease_mpe/surface_shm.py`](../ease_mpe/surface_shm.py)) exist;
 ease-mpe hosts the remote grid (`--mode grid`: `ease_mpe/grid_host.py`, `qt_surface.py`,
 `RemoteGrid.qml`) with a reference client (`ease_mpe/grid_demo.py`); with the native engine its
-thread writes the key events (phase 3: `easempe_set_remote_grid`, §5 "The hand-over"). Next: the
-arc (phase 4). The user's decisions on §9 are in §9.
+thread writes the key events (phase 3: `easempe_set_remote_grid`, §5 "The hand-over"). Status
+2026-12-27: the layout **1.1** (§10: buttons, knobs and a display, appended after 1.0) is in the
+header, the Python reference and the tests; no UI for it yet. Next: ease-mpe's norns view (§10,
+"Order"), and the arc (phase 4). The user's decisions on §9 are in §9.
 
 ## 1. Goal and roles
 
@@ -15,7 +17,9 @@ to its *model-driven* surfaces (the keygrid, the pads: ease-mpe knows what a tou
 MIDI), it gets *client-driven* ones:
 
 - **the remote grid**: a monome-like grid of keys with varibright LEDs;
-- **the remote arc**: up to four monome-arc-like rings.
+- **the remote arc**: up to four monome-arc-like rings;
+- (1.1, §10) **buttons, knobs and a display**: a device's own controls and screen (norns' K1–K3,
+  E1–E3 and its 128 × 64 OLED).
 
 The split of the work:
 
@@ -120,7 +124,8 @@ section explains it. It is C11 and C++11 (`extern "C"`), header-only, and has a 
 
 - **One file per client instance:** `<dir>/surface-<client>-<instance>.shm`, e.g.
   `surface-norns-0.shm`, where `<dir>` is `$EASEMPE_SURFACE_DIR`, else `$XDG_RUNTIME_DIR/ease-mpe`
-  (mode 0700), else `/tmp/ease-mpe-<uid>`. The file is 0600 and 17472 bytes.
+  (mode 0700), else `/tmp/ease-mpe-<uid>`. The file is 0600 and 280192 bytes (1.0's 17472
+  and the 1.1 blocks of §10).
 - **The client creates it:** `easempe_surface_create()` writes `<path>.tmp`, initialises it (the
   magic last) and renames it into place, so nobody maps a half-made file. A restarted client makes
   a new file (a new inode and `client_id`); the client removes it when it ends.
@@ -176,7 +181,8 @@ the block's frame: a reader polls one word per display frame and copies only whe
 | 10944 | held | 192 | host | the held keys (a bit per key per row), the held ring keys |
 | 11136 | ring | 192 | host: dropped, head; client: tail, waiting | magic, size, capacity, slot size, dropped, head (own cache line), tail and waiting (own cache line) |
 | 11328 | events | 256 × 24 | host | the slots |
-| **17472** | | | | total |
+| 17472 | controls, buttons held, display, frames | | | version 1.1: §10 |
+| **280192** | | | | total (1.0 ended at 17472) |
 
 The event (24 bytes): `u64 time_ns` (CLOCK_MONOTONIC: the evdev time of the touch), `u8 kind`,
 `u8 touch` (the finger, 0xff none), `u8 x, y` (key; the ring in x), `i32 value`, `u16 fx, fy, z`,
@@ -240,6 +246,11 @@ on ARM: the production writer on the Duet is the engine's (phase 3) or uses liba
   majors don't talk (the user's no-compatibility rule: no translation code). `version_minor`
   counts additions: new fields in reserved space (zero = not set) or new blocks at the end (a
   feature bit, a larger `size`). Each block carries its size; the ring its capacity and slot size.
+- **Which files a side accepts** (`easempe_surface_valid`, `Host.attach`): the same major and a
+  file (and `header.size`) at least its own `sizeof(easempe_surface)`. A later minor's larger
+  file is fine (the additions it doesn't know are left alone); an earlier minor's smaller file is
+  refused with `EPROTO`. So a 1.1 host doesn't attach 1.0 clients: both sides are developed
+  together, and there is no code for "this file has no display".
 - Fixed-width fields only, no pointers, natural alignment, the 64-bit field only at 8-byte
   offsets, every offset explicit: the file is identical on x86_64, i686, aarch64 and armv7. The
   header `_Static_assert`s every block's size and offset (in C and C++); `native/tests/` checks
@@ -406,6 +417,8 @@ In norns-ease (the norns-noodles session's work, after phase 2):
    the engine.
 5. **zynthian:** the surfaces in zynthian's QML (the norns widget's grid replaced), the in-process
    memory (`from_address`) for zynseq and others.
+6. **Layout 1.1 (the header done 2026-12-27, §10):** buttons, knobs and a display in the header,
+   `surface_shm.py` and the tests; next ease-mpe's norns view (§10 "Order"), before phase 4.
 
 ## 9. Decisions (the user's, 2026-12-26)
 
@@ -416,3 +429,118 @@ In norns-ease (the norns-noodles session's work, after phase 2):
 2. **Fine turning on the arc:** a second finger resting on the arc's background, as proposed
    (phase 4).
 3. **Several hosts:** one ease-mpe per client file (the `flock`), as designed.
+
+## 10. Version 1.1: buttons, knobs, a display
+
+norns has more than a grid and an arc: three keys (K1–K3), three endless encoders (E1–E3) and a
+128 × 64 screen. Version 1.1 carries them, so ease-mpe can show a whole norns: its screen drawn
+by the host, its keys and encoders as touch controls. The blocks are **appended after 1.0's
+layout** (every 1.0 offset is unchanged); `EASEMPE_SURFACE_VERSION_MINOR` is 1 and the file is
+280192 bytes. A 1.1 side refuses a 1.0 file (§3 "Versioning").
+
+### Layout
+
+| Offset | Block | Size | Writer | Contents |
+|---:|---|---:|---|---|
+| 17472 | controls | 256 | client | `button_count`, `knob_count` (≤ 8 each), flags, `button[8][8]` and `knob[8][8]` names (NUL-padded: "K1", "E1"), `u16 knob_steps[8]` (steps per turn for the drawing, 0: the host's default), `u8 button_flags[8]` (`BUTTON_MODIFIER`), `u8 button_led[8]` (0–15, `NO_LED` 0xff), 64 reserved |
+| 17728 | buttons held | 64 | host | `buttons`: bit n while button n is held |
+| 17792 | display | 256 | client | the descriptor (seq-locked): `format`, `width`, `height`, flags, `resources[128]`; then `which` (160), `frame` (164), `buf[2]` (192) {length, generation, frame} |
+| 18048 | display data | 2 × 131072 | client | the two frame buffers (`EASEMPE_SURFACE_DISPLAY_MAX` each) |
+| **280192** | | | | total |
+
+Every block starts with `{magic, size, seq, reserved}` as in 1.0 ("CTRL", "BTNS", "DISP"; the
+display's size counts its frame buffers). The header's `_Static_assert`s pin every new offset; the
+clang cross targets (x86_64, aarch64, armv7, i686) and the ctypes mirror are checked as for 1.0.
+
+Feature bits (the client's offer): `F_BUTTONS`, `F_KNOBS`, `F_DISPLAY`. Host flags, as the grid's
+and the arc's: `BUTTONS_PLUGGED` / `_VISIBLE`, `KNOBS_PLUGGED` / `_VISIBLE`, `DISPLAY_PLUGGED`
+(the host shows the client's display) / `DISPLAY_VISIBLE` (and it is on screen now). Without
+`DISPLAY_VISIBLE` the client may skip publishing frames (it publishes one when the bit comes back).
+
+### The controls
+
+The client writes the controls block (`easempe_surface_set_controls`, `Client.set_controls`)
+whenever its buttons or knobs change (norns: once, "K1".."K3", "E1".."E3", K1 a modifier, no LEDs);
+the host reads it on a seq change (`easempe_surface_read_controls`, `Host.read_controls`) and
+draws a button per name and a knob per name. A **modifier** button stays usable while other
+buttons are held (norns' K1, held while K2 or K3 is pressed): the host must not lock it out when
+another button is down, nor the others while it is. `button_led` is a light per button (0–15), `NO_LED` (the
+init's value) for none. `knob_steps` is only a drawing hint (the ticks of the host's knob).
+
+### Buttons and knobs: the events
+
+- `EV_BUTTON` (6): `x` the button (0-based), `value` 1 down / 0 up, `touch` the finger.
+- `EV_KNOB` (7): `x` the knob, `value` signed steps (1 per detent, + clockwise; norns' encoder
+  delta), `EV_F_FINE` when turned with the fine modifier (already scaled).
+- They are not the arc's `ENC` / `ENC_KEY`, and the buttons are not grid keys: their own events
+  and their own held block.
+- **The held buttons:** the host writes the `buttons held` mask **before every EV_BUTTON**
+  (`easempe_surface_push_button`, `Host.button`), so it is right even when the ring was full: a
+  client that sees `dropped` move makes its buttons match it (`easempe_surface_read_buttons_held`,
+  `read_buttons_held`). Knobs need none (steps are relative).
+- **EV_RESET** also means every button is up; the host clears the mask before it
+  (`easempe_surface_push_reset`, `Host.reset`). The grid's held block stays its writer's (the
+  host, or the engine while it has the ring).
+
+### The display
+
+The descriptor (`easempe_surface_set_display`, `Client.set_display`) says what the frames are:
+
+| `format` | | the bytes |
+|---:|---|---|
+| 1 | `DISPLAY_NORNS_ND` | norns' display list "ND" v1: the ops of a frame (norns-ease `linux/display-list.md`; the renderer `linux/python/norns_display.py`). The header carries the bytes and the number, not the ops. |
+| 2 | `DISPLAY_GRAY8` | pixels, a byte each, rows of `width` bytes |
+| 3 | `DISPLAY_ARGB32` | pixels, a native-endian `uint32` each, premultiplied (cairo's ARGB32), rows of `4 × width` bytes |
+
+`width` × `height` are the client's pixels (norns: 128 × 64); `resources` (128 bytes,
+NUL-terminated) is the client's resource directory, where the host finds the fonts of an ND
+frame's TEXT ops (norns: `/usr/share/norns/resources`).
+
+**The frames: a double buffer, one writer.** Each of the two buffers has its own lock word
+(`generation`, odd while written) and its `length` and `frame` number; `which` names the buffer
+with the latest frame and `frame` (in the block) counts the frames published (0: none yet).
+
+- **The client** (`easempe_surface_display_publish`, `Client.publish_display`) writes the buffer
+  `which` does **not** name: its generation odd, the bytes, `length`, `frame`, its generation even
+  (release); then `which` (release), then `frame` (release). It never writes the buffer the host
+  is told to read.
+- **The host** polls `frame` (`easempe_surface_display_frame`) and, when it moved, reads
+  (`easempe_surface_display_read`, `Host.read_display`): `which` (acquire), that buffer's
+  generation (acquire; odd: retry; 0: nothing yet), `length` and `frame`, the bytes; then it keeps
+  the copy only if the generation **and** `which` are unchanged, else it tries again (64 times,
+  then "try at the next poll").
+- **The race window:** a host that read `which` and is still copying when the client has
+  published the next frame (into the other buffer) and begun the one after (into this buffer)
+  sees the generation move and retries with the new `which`. A frame is at most 128 KiB, a copy
+  some µs; norns publishes at most at its screen rate, so a retry is rare. The check of `which` keeps the frames in order: without it, a host whose `which` is a
+  flip behind can take a newer frame that is complete but not yet published and then, at the next
+  read, the older published one.
+- `native/tests/test_surface.c` checks it with a client thread publishing 200000 frames of
+  varying length (every byte of frame k a value of k mod 16, so frames k and k + 2, which share a
+  buffer, differ in every byte and in length) and a host thread copying the latest one over and
+  over: no torn and no backwards frame is accepted (without the generation check the same test
+  finds torn copies); `tests/test_surface_shm.py` does the same through the Python reference.
+
+### Who writes what (1.1)
+
+| | client | host |
+|---|---|---|
+| controls block | writes | reads (seq) |
+| buttons held | reads (after `dropped` moved, on RESET) | writes before every EV_BUTTON, clears before EV_RESET |
+| display descriptor, frames | writes (publish) | reads (polls `frame`) |
+| EV_BUTTON, EV_KNOB | takes | pushes |
+| BUTTONS/KNOBS/DISPLAY_PLUGGED/_VISIBLE | reads | writes |
+
+With the native engine on the ring (§5 "The hand-over") only the engine pushes events; until it
+takes buttons and knobs too, the host's button and knob events need the ring back (or are posted
+to the engine as its touches are): a decision for the norns view.
+
+### Order
+
+1. **This step (done):** the header, `surface_shm.py`, the tests and this section.
+2. **ease-mpe's norns view:** the display drawn by norns' renderer (`norns_display.py`, which
+   norns-ease ships as `norns_host.display`), the buttons and knobs as touch controls (a tap for
+   a button, a drag for a knob, fine with a second finger as on the arc), next to the grid; then
+   phase 4 (the arc).
+3. ease-mpe only **attaches**: a separate launcher starts norns; ease-mpe finds its file as
+   today (§3 "The file, naming, discovery").

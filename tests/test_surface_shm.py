@@ -3,8 +3,9 @@
 
 """The remote surfaces' shared memory (native/include/easempe_surface.h, ease_mpe/surface_shm.py):
 the ctypes mirror against the C layout (a C compiler; clang's cross targets), the protocol
-between a client and a host in one process (also two threads each way), and a C client
-(native/tests/test_surface.c --client) played by the Python host."""
+between a client and a host in one process (also two threads each way; version 1.1's controls,
+held buttons and display double buffer too), and a C client (native/tests/test_surface.c
+--client) played by the Python host."""
 
 import ctypes
 import os
@@ -49,7 +50,11 @@ class LayoutTest(unittest.TestCase):
                  "easempe_surface_block": shm.SurfaceBlock, "easempe_surface_grid": shm.SurfaceGrid,
                  "easempe_surface_arc": shm.SurfaceArc, "easempe_surface_group": shm.SurfaceGroup,
                  "easempe_surface_labels": shm.SurfaceLabels, "easempe_surface_held": shm.SurfaceHeld,
-                 "easempe_surface_ring": shm.SurfaceRing, "easempe_surface_event": shm.SurfaceEvent}
+                 "easempe_surface_ring": shm.SurfaceRing, "easempe_surface_event": shm.SurfaceEvent,
+                 "easempe_surface_controls": shm.SurfaceControls,
+                 "easempe_surface_buttons_held": shm.SurfaceButtonsHeld,
+                 "easempe_surface_display_buffer": shm.SurfaceDisplayBuffer,
+                 "easempe_surface_display": shm.SurfaceDisplay}
         n = 0
         for line in filter(None, lines):
             name, offset, size = line.split()
@@ -60,7 +65,7 @@ class LayoutTest(unittest.TestCase):
             else:
                 self.assertEqual(ctypes.sizeof(types[name]), int(size), name)
             n += 1
-        self.assertGreater(n, 80)
+        self.assertGreater(n, 110)
 
     def test_data_models(self):
         """The header's own _Static_asserts on x86_64, aarch64, armv7 and i686 (syntax only), in C
@@ -72,7 +77,7 @@ class LayoutTest(unittest.TestCase):
             path = os.path.join(tmp, "layout.c")
             with open(path, "w") as f:
                 f.write('#include "easempe_surface.h"\n'
-                        '_Static_assert(sizeof(easempe_surface) == 17472, "file");\n'
+                        '_Static_assert(sizeof(easempe_surface) == 280192, "file");\n'
                         '_Static_assert(_Alignof(easempe_surface_event) <= 8, "event");\n')
             for target in ("x86_64-linux-gnu", "aarch64-linux-gnu", "armv7-linux-gnueabihf", "i686-linux-gnu"):
                 for lang in ("c", "c++"):
@@ -132,6 +137,18 @@ class ProtocolTest(SurfaceCase):
 
     def test_wrong_version(self):
         self.client.s.header.version_major = shm.VERSION_MAJOR + 1
+        with self.assertRaises(OSError) as e:
+            shm.Host.attach(self.path)
+        self.assertEqual(e.exception.errno, shm.errno.EPROTO)
+
+    def test_older_minor_refused(self):
+        """A 1.0 file (17472 bytes, its size field) is not a 1.1 surface: EPROTO."""
+        self.client.s.header.size = 17472
+        with self.assertRaises(OSError) as e:
+            shm.Host.attach(self.path)
+        self.assertEqual(e.exception.errno, shm.errno.EPROTO)
+        self.client.s.header.size = shm.SIZE
+        os.truncate(self.path, 17472)
         with self.assertRaises(OSError) as e:
             shm.Host.attach(self.path)
         self.assertEqual(e.exception.errno, shm.errno.EPROTO)
@@ -256,6 +273,132 @@ class ProtocolTest(SurfaceCase):
         self.assertEqual([e.value for e in self.client.pop_all()], list(range(5)))
         self.assertEqual(self.client.s.ring.tail, 3)
 
+    def test_v11_init(self):
+        s = self.client.s
+        self.assertEqual((s.header.version_minor, s.header.size), (1, shm.SIZE))
+        self.assertEqual((s.controls.h.magic, s.controls.h.size), (shm.CONTROLS_MAGIC, 256))
+        self.assertEqual((s.buttons_held.h.magic, s.buttons_held.h.size), (shm.BUTTONS_MAGIC, 64))
+        self.assertEqual((s.display.h.magic, s.display.h.size), (shm.DISPLAY_MAGIC, 256 + 2 * shm.DISPLAY_MAX))
+        self.assertEqual(list(s.controls.button_led), [shm.NO_LED] * shm.BUTTONS)
+
+    def test_controls(self):
+        host = self.attach()
+        self.assertEqual(host.read_controls(), shm.Controls(0, [], []))
+        self.assertTrue(self.client.set_controls(buttons=[("K1", True), "K2", ("K3", False, 9), "12345678x"],
+                                                 knobs=["E1", ("E2", 24), "E3"]))
+        self.assertEqual(host.seq("controls"), 2)
+        self.assertFalse(self.client.set_controls(buttons=[("K1", True), "K2", ("K3", False, 9), "12345678x"],
+                                                  knobs=["E1", ("E2", 24), "E3"]))
+        c = host.read_controls()
+        self.assertEqual(c.seq, 2)
+        self.assertEqual(c.buttons, [shm.Button("K1", True, None), shm.Button("K2", False, None),
+                                     shm.Button("K3", False, 9), shm.Button("12345678", False, None)])
+        self.assertEqual(c.knobs, [shm.Knob("E1", 0), shm.Knob("E2", 24), shm.Knob("E3", 0)])
+        self.client.s.controls.h.seq = 3  # a writer in the middle: no copy
+        self.assertIsNone(host.read_controls())
+
+    def test_buttons(self):
+        host = self.attach()
+        self.client.flush()
+        self.assertEqual(self.client.read_buttons_held()[1], 0)
+        self.assertTrue(host.button(0, True, touch=1, time_ns=55))
+        self.assertTrue(host.button(2, True))
+        self.assertTrue(host.knob(1, -3))
+        self.assertTrue(host.knob(2, 1, fine=True))
+        self.assertFalse(host.button(shm.BUTTONS, True))
+        self.assertFalse(host.knob(shm.KNOBS, 1))
+        self.assertEqual(self.client.read_buttons_held()[1], 0b101)
+        self.assertEqual(self.client.pop(), shm.Event(55, shm.EV_BUTTON, 1, 0, 0, 1, 0, 0, 0, 0))
+        ev = self.client.pop()
+        self.assertEqual((ev.kind, ev.x, ev.value, ev.touch), (shm.EV_BUTTON, 2, 1, shm.EV_NO_TOUCH))
+        ev = self.client.pop()
+        self.assertEqual((ev.kind, ev.x, ev.value, ev.flags), (shm.EV_KNOB, 1, -3, 0))
+        ev = self.client.pop()
+        self.assertEqual((ev.kind, ev.x, ev.value, ev.flags), (shm.EV_KNOB, 2, 1, shm.EV_F_FINE))
+        host.button(0, False)
+        self.assertEqual(self.client.pop()[1:6], (shm.EV_BUTTON, shm.EV_NO_TOUCH, 0, 0, 0))
+        self.assertEqual(self.client.read_buttons_held()[1], 0b100)
+        # a full ring: the event dropped, the held buttons right; grid keys are apart
+        for i in range(shm.EVENTS):
+            host.knob(0, 1)
+        self.assertFalse(host.button(5, True))
+        self.assertEqual(self.client.dropped, 1)
+        self.assertEqual(self.client.read_buttons_held()[1], 0b100100)
+        self.assertEqual(self.client.read_held()[1], set())
+        self.client.flush()
+        host.key(1, 1, True)
+        self.assertEqual(self.client.read_buttons_held()[1], 0b100100)
+        # RESET: every button up
+        self.assertTrue(host.reset())
+        self.assertEqual(self.client.read_buttons_held()[1], 0)
+        self.assertEqual(self.client.read_held()[1], set())
+        self.assertEqual(self.client.pop_all()[-1].kind, shm.EV_RESET)
+
+    def test_display(self):
+        host = self.attach()
+        self.assertEqual(host.display_frame(), 0)
+        self.assertIsNone(host.read_display())
+        self.assertEqual(host.read_display_info(), shm.DisplayInfo(0, shm.DISPLAY_NONE, 0, 0, ""))
+        self.assertTrue(self.client.set_display(shm.DISPLAY_NORNS_ND, 128, 64, "/usr/share/norns/resources"))
+        self.assertFalse(self.client.set_display(shm.DISPLAY_NORNS_ND, 128, 64, "/usr/share/norns/resources"))
+        self.assertEqual(host.read_display_info(),
+                         shm.DisplayInfo(2, shm.DISPLAY_NORNS_ND, 128, 64, "/usr/share/norns/resources"))
+        self.client.set_display(shm.DISPLAY_GRAY8, 128, 64, "a" * 300)
+        self.assertEqual(host.read_display_info().resources, "a" * (shm.DISPLAY_PATH - 1))
+        for k in range(1, 6):
+            data = bytes([k]) * (k * 1000)
+            which = self.client.s.display.which
+            self.assertTrue(self.client.publish_display(data))
+            self.assertEqual(self.client.s.display.which, which ^ 1)
+            self.assertEqual(host.display_frame(), k)
+            self.assertEqual(host.read_display(), (k, data))
+        self.assertFalse(self.client.publish_display(bytes(shm.DISPLAY_MAX + 1)))
+        self.assertTrue(self.client.publish_display(bytes(range(256)) * 512))  # the largest
+        self.assertEqual(host.read_display(), (6, bytes(range(256)) * 512))
+        self.assertTrue(self.client.publish_display(b""))
+        self.assertEqual(host.read_display(), (7, b""))
+        # the buffer it is told to read in the client's hands (never, by the protocol): no copy
+        b = self.client.s.display.buf[self.client.s.display.which]
+        b.generation |= 1
+        self.assertIsNone(host.read_display())
+        b.generation += 1
+        self.assertEqual(host.read_display(), (7, b""))
+
+    def test_display_threads(self):
+        """The client publishes frames of varying size in one thread, the host copies the latest
+        in another: no torn frame (frames k and k + 2 share a buffer and differ in every byte)."""
+        host = self.attach()
+        count = 3000
+        frames = [bytes([(k & 15) * 16 + 3]) * (1 + (k * 7919) % shm.DISPLAY_MAX) for k in range(16)]
+        bad, seen, stop = [], [], threading.Event()
+
+        def reader():
+            last = 0
+            while not stop.is_set():
+                r = host.read_display()
+                if r is None:
+                    continue
+                f, data = r
+                if data != frames[f & 15][:len(data)] or len(data) != len(frames[f & 15]) or f < last:
+                    bad.append(f)
+                last = f
+                seen.append(f)
+
+        t = threading.Thread(target=reader)
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-5)
+        try:
+            t.start()
+            for k in range(1, count + 1):
+                self.client.publish_display(frames[k & 15])
+            stop.set()
+            t.join()
+        finally:
+            sys.setswitchinterval(interval)
+        self.assertEqual(bad, [])
+        self.assertGreater(len(seen), 10)
+        self.assertEqual(host.display_frame(), count)
+
     def test_threads(self):
         """The host pushes from one thread, the client takes in another; the client writes its grid
         while the host reads it: every event in order, no torn frame."""
@@ -371,7 +514,7 @@ class WakeTest(SurfaceCase):
                 host = shm.Host.attach(path)
                 try:
                     host.wake()
-                    self.assertEqual(p.stdout.readline().strip(), "5 0 0 0")  # the attach's RESET
+                    self.assertEqual(p.stdout.readline().strip(), "5 0 0 0 0")  # the attach's RESET
                     deadline = time.monotonic() + 2
                     while not host.s.ring.waiting and time.monotonic() < deadline:
                         time.sleep(0.001)
@@ -379,7 +522,7 @@ class WakeTest(SurfaceCase):
                     pushed = time.monotonic()
                     host.key(2, 3, True)
                     self.assertTrue(host.wake())
-                    self.assertEqual(p.stdout.readline().strip(), "1 2 3 1")
+                    self.assertEqual(p.stdout.readline().strip(), "1 2 3 1 0")
                     self.assertLess(time.monotonic() - pushed, 0.2)  # woken, not its 250 ms timeout
                 finally:
                     host.detach()
@@ -399,7 +542,7 @@ class CrossLanguageTest(unittest.TestCase):
             if exe is None:
                 self.skipTest("no C compiler")
             path = os.path.join(tmp, "surface-peer-0.shm")
-            p = subprocess.Popen([exe, "--client", path, "4"], stdout=subprocess.PIPE, text=True)
+            p = subprocess.Popen([exe, "--client", path, "7"], stdout=subprocess.PIPE, text=True)
             try:
                 self.assertEqual(p.stdout.readline().strip(), "ready")
                 host = shm.Host.attach(path)
@@ -411,9 +554,20 @@ class CrossLanguageTest(unittest.TestCase):
                     self.assertEqual(g.level[7 * shm.GRID_COLS + 15], (15 + 7) & 15)
                     lb = host.read_labels()
                     self.assertEqual((lb.title, lb.keys, lb.groups[0].name), ("peer title", {(2, 1): "rec"}, "speed"))
+                    c = host.read_controls()
+                    self.assertEqual(c.buttons, [shm.Button("K1", True, None), shm.Button("K2", False, None),
+                                                 shm.Button("K3", False, None)])
+                    self.assertEqual(c.knobs, [shm.Knob("E1", 0), shm.Knob("E2", 0), shm.Knob("E3", 20)])
+                    self.assertEqual(host.read_display_info()[1:],
+                                     (shm.DISPLAY_GRAY8, 128, 64, "/usr/share/norns/resources"))
+                    self.assertEqual(host.display_frame(), 2)
+                    self.assertEqual(host.read_display(), (2, bytes((i * 3) & 255 for i in range(128 * 64))))
                     host.key(1, 2, True)
                     host.turn(3, -512)
                     host.key(1, 2, False)
+                    host.button(0, True)
+                    host.knob(1, -2, fine=True)
+                    host.button(0, False)
                 finally:
                     host.detach()
                 out, _ = p.communicate(timeout=10)
@@ -421,7 +575,8 @@ class CrossLanguageTest(unittest.TestCase):
                 if p.poll() is None:
                     p.kill()
             self.assertEqual(p.returncode, 0)
-            self.assertEqual(out.split("\n")[:4], ["5 0 0 0", "1 1 2 1", "3 3 0 -512", "1 1 2 0"])
+            self.assertEqual(out.split("\n")[:7], ["5 0 0 0 0", "1 1 2 1 0", "3 3 0 -512 0", "1 1 2 0 0",
+                                                  "6 0 0 1 0", "7 1 0 -2 4", "6 0 0 0 0"])
             self.assertFalse(os.path.exists(path))
 
 

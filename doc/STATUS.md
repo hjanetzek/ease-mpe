@@ -1,6 +1,13 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-27):**
+- **Surface layout 1.1** (branch `surface-v1.1`; CONTROL_SURFACE_PLAN.md §10): buttons, knobs and
+  a display appended to `easempe_surface.h` (280192 bytes; a 1.1 side refuses 1.0 files):
+  EV_BUTTON / EV_KNOB, the held-buttons mask before every button event (cleared on RESET), the
+  controls block (names, modifier, LED, steps per turn), the display's descriptor (ND, gray8,
+  ARGB32; the resources path) and its double buffer (a lock per buffer, `which` and `frame`). The
+  Python reference and the tests (a 200000-frame two-thread display test) follow. No UI yet;
+  next the norns view.
 - **Input gate** (branch `input-gate`; NATIVE.md "The input gate"): on the Duet under niri,
   ease-mpe fullscreen on another workspace kept playing from touches meant for zynthian (evdev
   past the compositor). Now the device plays only while the window is active (Qt) and, under

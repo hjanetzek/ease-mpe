@@ -9,5 +9,5 @@
 int main()
 {
     easempe_surface_kind kind = EASEMPE_SURFACE_PADS;
-    return (sizeof(easempe_surface) == 17472 && kind == 1) ? 0 : 1;
+    return (sizeof(easempe_surface) == 280192 && kind == 1) ? 0 : 1;
 }

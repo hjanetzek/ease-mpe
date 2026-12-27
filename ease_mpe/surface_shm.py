@@ -5,10 +5,13 @@
 in Python: a ctypes mirror of the layout and a reference reader and writer of its protocol.
 
 One file per client instance (``surface-<client>-<instance>.shm`` in ``surface_dir()``). The
-client (``Client.create``) writes the LED and label blocks and takes the events; the host
-(``Host.attach``, ease-mpe) claims the file with ``flock``, reads the blocks at its frame rate and
-writes the event ring and the held keys. Each block is a sequence lock (``seq`` odd while written,
-moved only on a change); the event ring is single-producer single-consumer.
+client (``Client.create``) writes the LED, label, controls and display blocks and takes the
+events; the host (``Host.attach``, ease-mpe) claims the file with ``flock``, reads the blocks at
+its frame rate and writes the event ring and the held keys and buttons. Each block is a sequence
+lock (``seq`` odd while written, moved only on a change); the event ring is single-producer
+single-consumer. Version 1.1 added the buttons and knobs (``set_controls`` / ``read_controls``,
+``Host.button`` / ``knob``) and the display, a double buffer with a lock per buffer
+(``publish_display`` / ``read_display``).
 
 Memory order: the protocol needs fences between a block's data and its ``seq`` (and a slot and
 the ring's ``head`` / ``tail``). Python has none of its own; ``fence()`` calls libatomic's
@@ -38,7 +41,7 @@ import time
 
 MAGIC = 0x46525345  # "ESRF"
 VERSION_MAJOR = 1
-VERSION_MINOR = 0
+VERSION_MINOR = 1
 HEARTBEAT_MS = 250
 LAPSE_MS = 2000
 
@@ -50,10 +53,18 @@ LABEL = 8
 GROUPS = 32
 EVENTS = 256
 TICKS_PER_TURN = 1024
+BUTTONS = 8
+KNOBS = 8
+CONTROL_NAME = 8
+DISPLAY_MAX = 131072
+DISPLAY_PATH = 128
 
 F_GRID = 1 << 0
 F_ARC = 1 << 1
 F_LABELS = 1 << 2
+F_BUTTONS = 1 << 3
+F_KNOBS = 1 << 4
+F_DISPLAY = 1 << 5
 
 STARTING, READY, STOPPED = 0, 1, 2
 
@@ -64,17 +75,30 @@ GRID_PLUGGED = 1 << 0
 GRID_VISIBLE = 1 << 1
 ARC_PLUGGED = 1 << 2
 ARC_VISIBLE = 1 << 3
+BUTTONS_PLUGGED = 1 << 4
+BUTTONS_VISIBLE = 1 << 5
+KNOBS_PLUGGED = 1 << 6
+KNOBS_VISIBLE = 1 << 7
+DISPLAY_PLUGGED = 1 << 8
+DISPLAY_VISIBLE = 1 << 9
 
 GRID_MAGIC = 0x44495247
 ARC_MAGIC = 0x20435241
 LABELS_MAGIC = 0x4C42414C
 HELD_MAGIC = 0x444C4548
 RING_MAGIC = 0x53545645
+CONTROLS_MAGIC = 0x4C525443
+BUTTONS_MAGIC = 0x534E5442
+DISPLAY_MAGIC = 0x50534944
+
+BUTTON_MODIFIER = 1 << 0
+NO_LED = 0xFF
+DISPLAY_NONE, DISPLAY_NORNS_ND, DISPLAY_GRAY8, DISPLAY_ARGB32 = 0, 1, 2, 3
 
 GROUP_OUTLINE, GROUP_REGION = 0, 1
 SCRIPT_NONE, SCRIPT_OWN, SCRIPT_OVERLAY = 0, 1, 2
 
-EV_NONE, EV_KEY, EV_KEY_MOVE, EV_ENC, EV_ENC_KEY, EV_RESET = 0, 1, 2, 3, 4, 5
+EV_NONE, EV_KEY, EV_KEY_MOVE, EV_ENC, EV_ENC_KEY, EV_RESET, EV_BUTTON, EV_KNOB = 0, 1, 2, 3, 4, 5, 6, 7
 EV_F_POS = 1 << 0
 EV_F_Z = 1 << 1
 EV_F_FINE = 1 << 2
@@ -137,15 +161,40 @@ class SurfaceEvent(ctypes.Structure):
                 ("fx", u16), ("fy", u16), ("z", u16), ("flags", u16)]
 
 
+class SurfaceControls(ctypes.Structure):
+    _fields_ = [("h", SurfaceBlock), ("button_count", u32), ("knob_count", u32), ("flags", u32), ("reserved0", u32),
+                ("button", (ctypes.c_char * CONTROL_NAME) * BUTTONS), ("knob", (ctypes.c_char * CONTROL_NAME) * KNOBS),
+                ("knob_steps", u16 * KNOBS), ("button_flags", u8 * BUTTONS), ("button_led", u8 * BUTTONS),
+                ("reserved", u8 * 64)]
+
+
+class SurfaceButtonsHeld(ctypes.Structure):
+    _fields_ = [("h", SurfaceBlock), ("buttons", u32), ("reserved", u32 * 11)]
+
+
+class SurfaceDisplayBuffer(ctypes.Structure):
+    _fields_ = [("length", u32), ("generation", u32), ("frame", u32), ("reserved", u32)]
+
+
+class SurfaceDisplay(ctypes.Structure):
+    _fields_ = [("h", SurfaceBlock), ("format", u32), ("width", u32), ("height", u32), ("flags", u32),
+                ("resources", ctypes.c_char * DISPLAY_PATH), ("which", u32), ("frame", u32), ("reserved0", u32 * 6),
+                ("buf", SurfaceDisplayBuffer * 2), ("reserved", u8 * 32)]
+
+
 class Surface(ctypes.Structure):
     _fields_ = [("header", SurfaceHeader), ("grid", SurfaceGrid), ("arc", SurfaceArc), ("labels", SurfaceLabels),
-                ("held", SurfaceHeld), ("ring", SurfaceRing), ("events", SurfaceEvent * EVENTS)]
+                ("held", SurfaceHeld), ("ring", SurfaceRing), ("events", SurfaceEvent * EVENTS),
+                # version 1.1
+                ("controls", SurfaceControls), ("buttons_held", SurfaceButtonsHeld), ("display", SurfaceDisplay),
+                ("display_data", (u8 * DISPLAY_MAX) * 2)]
 
 
-SIZE = 17472
+SIZE = 280192
 _LAYOUT = {
     Surface: SIZE, SurfaceHeader: 256, SurfaceBlock: 16, SurfaceGrid: 1088, SurfaceArc: 384, SurfaceGroup: 24,
-    SurfaceLabels: 9216, SurfaceHeld: 192, SurfaceRing: 192, SurfaceEvent: 24,
+    SurfaceLabels: 9216, SurfaceHeld: 192, SurfaceRing: 192, SurfaceEvent: 24, SurfaceControls: 256,
+    SurfaceButtonsHeld: 64, SurfaceDisplayBuffer: 16, SurfaceDisplay: 256,
 }
 for _t, _n in _LAYOUT.items():
     if ctypes.sizeof(_t) != _n:
@@ -158,6 +207,12 @@ Grid = collections.namedtuple("Grid", "seq cols rows intensity level")  # level:
 Arc = collections.namedtuple("Arc", "seq rings intensity level dot")    # level: bytes, [ring][led]
 Labels = collections.namedtuple("Labels", "seq cols rows script_kind script title rings groups keys")
 Group = collections.namedtuple("Group", "x1 y1 x2 y2 style name")
+#: the controls block: buttons [Button], knobs [Knob] (as many as the counts say)
+Controls = collections.namedtuple("Controls", "seq buttons knobs")
+Button = collections.namedtuple("Button", "name modifier led")  # led: 0-15, None: no light
+Knob = collections.namedtuple("Knob", "name steps")             # steps per turn, 0: the host's default
+#: the display's descriptor
+DisplayInfo = collections.namedtuple("DisplayInfo", "seq format width height resources")
 
 
 # ---- Memory order --------------------------------------------------------------------------
@@ -354,6 +409,13 @@ class _Mapped:
         keys = {(x, y) for y in range(GRID_ROWS) for x in range(GRID_COLS) if held.key[y] >> x & 1}
         return r[0], keys, held.ring_keys
 
+    def read_buttons_held(self):
+        """(seq, mask) of the host's held buttons (bit n: button n), None while it writes."""
+        r = self._read(self.s.buttons_held.h, Surface.buttons_held.offset + SurfaceButtonsHeld.buttons.offset, 4)
+        if r is None:
+            return None
+        return r[0], u32.from_buffer_copy(r[1]).value
+
 
 def _fit(text, size):
     """UTF-8 bytes of text, cut at a character boundary to at most size bytes."""
@@ -397,6 +459,12 @@ class Client(_Mapped):
             block.magic, block.size = magic, ctypes.sizeof(struct)
         for i in range(RINGS):
             s.arc.dot[i] = -1.0
+        for block, magic, size in ((s.controls.h, CONTROLS_MAGIC, ctypes.sizeof(SurfaceControls)),
+                                   (s.buttons_held.h, BUTTONS_MAGIC, ctypes.sizeof(SurfaceButtonsHeld)),
+                                   (s.display.h, DISPLAY_MAGIC, ctypes.sizeof(SurfaceDisplay) + 2 * DISPLAY_MAX)):
+            block.magic, block.size = magic, size
+        for i in range(BUTTONS):
+            s.controls.button_led[i] = NO_LED
         s.ring.magic, s.ring.size = RING_MAGIC, ctypes.sizeof(SurfaceRing) + EVENTS * ctypes.sizeof(SurfaceEvent)
         s.ring.capacity, s.ring.slot_size = EVENTS, ctypes.sizeof(SurfaceEvent)
         h.client_heartbeat_ms = beat()
@@ -504,6 +572,60 @@ class Client(_Mapped):
         data = bytes(lb)[start:SurfaceLabels.reserved.offset]
         return self._update(self.s.labels.h, Surface.labels.offset + start, data)
 
+    def set_controls(self, buttons=(), knobs=()):
+        """buttons: names or (name, modifier, led) (led 0-15, None: no light); knobs: names or
+        (name, steps per turn). True: changed."""
+        c = SurfaceControls()
+        buttons, knobs = list(buttons)[:BUTTONS], list(knobs)[:KNOBS]
+        c.button_count, c.knob_count = len(buttons), len(knobs)
+        for i in range(BUTTONS):
+            c.button_led[i] = NO_LED
+        for i, b in enumerate(buttons):
+            b = (b,) if isinstance(b, str) else tuple(b)
+            name, modifier, led = b + (None, False, None)[len(b):]
+            c.button[i].value = _fit(name, CONTROL_NAME)
+            c.button_flags[i] = BUTTON_MODIFIER if modifier else 0
+            c.button_led[i] = NO_LED if led is None else led & 15
+        for i, k in enumerate(knobs):
+            k = (k,) if isinstance(k, str) else tuple(k)
+            name, steps = k + (None, 0)[len(k):]
+            c.knob[i].value = _fit(name, CONTROL_NAME)
+            c.knob_steps[i] = steps
+        start = SurfaceControls.button_count.offset
+        data = bytes(c)[start:SurfaceControls.reserved.offset]
+        return self._update(self.s.controls.h, Surface.controls.offset + start, data)
+
+    def set_display(self, format, width, height, resources=""):
+        """The display's descriptor (format DISPLAY_*, pixels, the resources path). True: changed."""
+        d = SurfaceDisplay()
+        d.format, d.width, d.height = format, width, height
+        d.resources = _fit(resources, DISPLAY_PATH - 1)
+        start, end = SurfaceDisplay.format.offset, SurfaceDisplay.which.offset
+        return self._update(self.s.display.h, Surface.display.offset + start, bytes(d)[start:end])
+
+    def publish_display(self, data):
+        """A frame (bytes, at most DISPLAY_MAX) into the buffer the host isn't told to read, then
+        the flip (easempe_surface_display_publish). False: too long."""
+        n = len(data)
+        if n > DISPLAY_MAX:
+            return False
+        d = self.s.display
+        i = d.which ^ 1
+        frame = (d.frame + 1) & 0xFFFFFFFF or 1
+        b = d.buf[i]
+        g = b.generation
+        b.generation = (g | 1) & 0xFFFFFFFF
+        fence()
+        ctypes.memmove(self.addr + Surface.display_data.offset + i * DISPLAY_MAX, bytes(data), n)
+        b.length, b.frame = n, frame
+        fence()
+        b.generation = ((g | 1) + 1) & 0xFFFFFFFF
+        fence()
+        d.which = i
+        fence()
+        d.frame = frame
+        return True
+
     # -- the events
 
     @property
@@ -582,11 +704,13 @@ class Host(_Mapped):
             raise OSError(errno.EPROTO, "not a surface of this version", path)
         h._held = set()
         h._ring_keys = 0
+        h._buttons = 0
         s.header.host_name = _fit(name, 31)
         s.header.host_id = (s.header.host_id + 1) & 0xFFFFFFFF or 1
         s.header.host_pid = os.getpid()
         h.heartbeat()
         h._write_held()
+        h._write_buttons()
         h.push(EV_RESET)
         return h
 
@@ -662,6 +786,58 @@ class Host(_Mapped):
         return Labels(r[0], lb.cols, lb.rows, lb.script_kind, cstr(lb.script), cstr(lb.title),
                       [cstr(bytes(lb.ring[i])) for i in range(RINGS)], groups, keys)
 
+    def read_controls(self):
+        """Controls(seq, [Button], [Knob]), None while the client writes."""
+        r = self._read_block("controls")
+        if r is None:
+            return None
+        c = SurfaceControls.from_buffer_copy(r[1])
+        cstr = self._cstr
+        buttons = [Button(cstr(bytes(c.button[i])), bool(c.button_flags[i] & BUTTON_MODIFIER),
+                          None if c.button_led[i] == NO_LED else c.button_led[i] & 15)
+                   for i in range(min(c.button_count, BUTTONS))]
+        knobs = [Knob(cstr(bytes(c.knob[i])), c.knob_steps[i]) for i in range(min(c.knob_count, KNOBS))]
+        return Controls(r[0], buttons, knobs)
+
+    def read_display_info(self):
+        """DisplayInfo(seq, format, width, height, resources), None while the client writes."""
+        start, end = SurfaceDisplay.format.offset, SurfaceDisplay.which.offset
+        r = self._read(self.s.display.h, Surface.display.offset + start, end - start)
+        if r is None:
+            return None
+        d = SurfaceDisplay.from_buffer_copy(bytes(start) + r[1] + bytes(ctypes.sizeof(SurfaceDisplay) - end))
+        return DisplayInfo(r[0], d.format, d.width, d.height, self._cstr(bytes(d.resources)))
+
+    def display_frame(self):
+        """The latest frame's number (poll it; 0: none yet)."""
+        return self.s.display.frame
+
+    def read_display(self, tries=64):
+        """(frame, bytes) of the latest frame, None if there is none yet or the client overtook
+        the copy every time (easempe_surface_display_read)."""
+        d = self.s.display
+        for _ in range(tries):
+            i = d.which & 1
+            fence()
+            b = d.buf[i]
+            g1 = b.generation
+            if g1 & 1:
+                continue
+            if g1 == 0:
+                return None
+            fence()
+            n, f = b.length, b.frame
+            data = ctypes.string_at(self.addr + Surface.display_data.offset + i * DISPLAY_MAX, min(n, DISPLAY_MAX))
+            fence()
+            if b.generation != g1:
+                continue  # overtaken: the client began the next frame in this buffer
+            if d.which & 1 != i:
+                continue  # which moved: a newer frame is out (or this one isn't yet): keeps the order
+            if n > DISPLAY_MAX:
+                return None
+            return f, data
+        return None
+
     # -- the events
 
     def push(self, kind, x=0, y=0, value=0, touch=EV_NO_TOUCH, fx=0, fy=0, z=0, flags=0, time_ns=None):
@@ -714,9 +890,29 @@ class Host(_Mapped):
     def turn(self, ring, ticks, fine=False, **extra):
         return self.push(EV_ENC, ring, 0, ticks, flags=EV_F_FINE if fine else 0, **extra)
 
+    def _write_buttons(self):
+        self._update(self.s.buttons_held.h, Surface.buttons_held.offset + SurfaceButtonsHeld.buttons.offset,
+                     bytes(u32(self._buttons)))
+
+    def button(self, index, down, **extra):
+        """A button down or up: the held buttons, then EV_BUTTON (easempe_surface_push_button)."""
+        if not 0 <= index < BUTTONS:
+            return False
+        self._buttons = (self._buttons | 1 << index) if down else (self._buttons & ~(1 << index))
+        self._write_buttons()
+        return self.push(EV_BUTTON, index, 0, 1 if down else 0, **extra)
+
+    def knob(self, index, steps, fine=False, **extra):
+        """A knob turned by steps (+ clockwise) (easempe_surface_push_knob)."""
+        if not 0 <= index < KNOBS:
+            return False
+        return self.push(EV_KNOB, index, 0, steps, flags=EV_F_FINE if fine else 0, **extra)
+
     def reset(self):
-        """Every key up (the surface hidden, the touches lost)."""
+        """Every key and button up (the surface hidden, the touches lost)."""
         self._held.clear()
         self._ring_keys = 0
+        self._buttons = 0
         self._write_held()
+        self._write_buttons()
         return self.push(EV_RESET)
