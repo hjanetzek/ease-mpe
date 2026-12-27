@@ -38,7 +38,7 @@ Dependencies: libc, pthreads, and libjack (pkg-config `jack`) for the JACK outpu
 
 ```sh
 meson setup native/build native        # from the repository root
-ninja -C native/build                  # libeasempe.so.2.2.0, test_unit, test_surface, test_grid, test_headers, test_jack
+ninja -C native/build                  # libeasempe.so.2.3.0, test_unit, test_surface, test_grid, test_headers, test_jack
 meson test -C native/build             # the C tests (test_jack skips without a JACK server)
 meson install -C native/build          # libdir/libeasempe.so.2 (soname), includedir/easempe.h,
                                        # includedir/easempe_surface.h, libdir/pkgconfig/easempe.pc
@@ -465,7 +465,7 @@ easempe_remote_grid_init(&g);                     /* 16 x 8, sliding, no z */
 g.cols = 16; g.rows = 8;                          /* what the host shows (GridHost.shape) */
 easempe_set_remote_grid(e, surface, sizeof(easempe_surface), &g);  /* the engine writes */
 ...
-easempe_remote_grid_post(e, &ev);                 /* (2.2) a button, knob, ring, ring key */
+easempe_remote_grid_post(e, &ev);                 /* (2.2) a button, knob, ring, ring key; (2.3) a key */
 easempe_remote_grid_release(e);                   /* hidden: every key up (EV_RESET) */
 easempe_set_remote_grid(e, NULL, 0, NULL);        /* let go of the memory (its keys up) */
 easempe_sync(e);                                  /* the acknowledgement: it no longer writes */
@@ -493,8 +493,11 @@ grid took carry `EASEMPE_SAMPLE_GRID` (Python: `"grid"`), so a host follows them
 the samples of a touch the grid doesn't have (it landed outside the grid rect) carry no
 `EASEMPE_SAMPLE_GRID`: those are the host's (2.2).
 Python: `NativeEngine.set_remote_grid(address, length, cols, rows, slide, settings)`,
-`remote_grid_release()`, `remote_grid_post(kind, x, value, touch, flags, time_ns)`;
-`grid_host.GridHost.set_native(engine)` does the hand-over.
+`remote_grid_release()`, `remote_grid_post(kind, x, value, touch, flags, time_ns, y=0)`;
+`grid_host.GridHost.set_native(engine)` does the hand-over. An engine has one grid at a time: a
+process hosting several clients' surfaces (zynthian: a `GridHost` per norns chain) gives it to the
+one shown, `Instrument.set_grid_host(host)` (EMBEDDING.md "Several hosts"); switching lets go of
+the old memory (its keys up) before the new one is set.
 
 **The surface's other parts (2.2, the combined view).** A client may have buttons, knobs and an
 arc next to its grid (norns' K1–K3, E1–E3, its rings). The host reads those touches itself (the
@@ -509,19 +512,26 @@ order with them, `time_ns` as given) and the engine pushes it, woken with the ba
 - `EASEMPE_EV_ENC_KEY` (x < 4, value 1 / 0): the held block's `ring_keys` first (as
   `Host.ring_key`); the engine's key events keep the ring keys as they are;
 - `EASEMPE_EV_KNOB` (x < 8), `EASEMPE_EV_ENC` (x < 4): as they are;
-- other kinds (the keys are the grid's touches, RESET is the release's) and indexes: `-EINVAL`;
-  without a grid when the command runs it is dropped (the host posts only while the engine has
-  the memory).
+- (2.3) `EASEMPE_EV_KEY` (x < 32, y < 32, value 1 / 0): a key held without a finger (a
+  controller's button mapped to it: `GridHost.post_key`). It is one more holder of the key besides
+  the fingers: EV_KEY down for the first holder and up for the last (a finger and a post on one
+  key: up when both let go), `EASEMPE_EV_NO_TOUCH`, no position or z (flags 0), `time_ns` as
+  given, the held block first; a second post down (up) of the same key changes nothing; a post
+  down outside the grid's `cols` x `rows` is dropped (its up still lets go);
+- other kinds (KEY_MOVE is a finger's, RESET the release's) and indexes: `-EINVAL`; without a grid
+  when the command runs it is dropped (the host posts only while the engine has the memory).
 
-`easempe_remote_grid_release` and letting go of the memory also put the posted ring keys and
+`easempe_remote_grid_release` and letting go of the memory also put the posted keys, ring keys and
 buttons up: the held words cleared and EV_RESET when any key, ring key or button was held (as
 `Host.reset`). `tests/test_surface_parts.py` checks the parity with the Python host (the ring's
 slots, the held block and the held buttons byte for byte over a random sequence of buttons,
 knobs, rings and ring keys), the order with the touches, and the device's touches outside the
-grid reaching the parts.
+grid reaching the parts; `tests/test_grid_threads.py` the posted keys' (the same events and held
+block as the Python host's among random touches) and the engine writing while other threads post.
 
 The structs and functions are additions: the ABI stays 2 (`easempe_sizeof("remote_grid")`);
-`easempe_remote_grid_post` came with libeasempe 2.2.0 (soname 2). `easempe_surface_event` is
+`easempe_remote_grid_post` came with libeasempe 2.2.0, its EV_KEY with 2.3.0 (soname 2; a 2.2
+library refuses a posted key with `-EINVAL`). `easempe_surface_event` is
 tagged (`struct easempe_surface_event`) so `easempe.h` can declare it without including the
 surface header. `easempe_remote_grid` is 112 bytes on every data model.
 

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 project('easempe', 'c',
-  version: '0.8.1',
+  version: '0.9.0',
   license: 'GPL-3.0-or-later',
   meson_version: '>= 0.60',
   default_options: ['c_std=gnu11', 'warning_level=3', 'buildtype=debugoptimized'])
@@ -30,7 +30,7 @@ lib = library('easempe', sources,
   c_args: cargs,
   dependencies: deps,
   gnu_symbol_visibility: 'hidden',
-  version: '2.2.0',
+  version: '2.3.0',
   soversion: '2',
   install: true)
 

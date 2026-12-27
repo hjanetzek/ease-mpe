@@ -57,7 +57,7 @@ window drives.
 | `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
 | `native.py` | the ctypes binding of `libeasempe` (doc/NATIVE.md): loading, `NativeEngine`, `build_table`, the transform |
 | `surface_shm.py` | the remote surfaces' shared memory (doc/CONTROL_SURFACE_PLAN.md): the ctypes mirror of `native/include/easempe_surface.h`, the reference client and host (sequence locks, the event ring, presence) |
-| `grid_host.py` | the remote grid's host (Qt-free): `GridHost` scans the surface directory, claims a client's file, keeps the presence (heartbeats, the lapse, a restarted client), offers the size, copies the LED and label blocks when their seq moved, turns touches into key events (sliding or not; the held block first) |
+| `grid_host.py` | the remote grid's host (Qt-free): `GridHost` scans the surface directory, claims a client's file, keeps the presence (heartbeats, the lapse, a restarted client), offers the size, copies the LED and label blocks when their seq moved, turns touches into key events (sliding or not; the held block first); `snapshot()` and the posts (`post_key`, `post_button`, ...) from any thread, every ring write under its producer lock |
 | `qt_surface.py` | `SurfaceBridge` (RemoteGrid.qml's object: the client, its state, the LEDs, labels, groups, touches; the app's `ease.grid`), `GridLevels` (the LEDs as one texture), `register_types()` (QML `EaseMpeSurface`) |
 | `grid_demo.py` | `ease-mpe-grid-demo`: the reference client of the remote grid (a step sequencer with a running playhead, labels, groups) |
 | `main.py` | the command line, the GUI and headless runs; the saved settings with the options given on top |
@@ -70,9 +70,9 @@ window drives.
 | `touchdebug.py` | the touch debug view's model (Qt-free): the history per finger (a column per value), statistics and histogram, the strike's and the settled value, the replay of a probe CSV through a silent copy of the instrument |
 | `qt_debug.py` | `DebugBridge` (the bridge's `debug`), `TracePlot` (a QQuickPaintedItem: the plots), `register_types()` (QML `EaseMpeDebug`) |
 | `__init__.py` | the public API, `qml_import_path()`, `__version__` |
-| `qml/Main.qml` | the standalone play mode: TopBar, KeyGrid, MidiMonitor, StatusBar |
+| `qml/Main.qml` | the standalone play mode: TopBar, EaseView, TouchDebug, MidiMonitor, StatusBar |
 | `native/` | `libeasempe` (C, meson): `include/easempe.h` (the API), `src/model.c` (the playing model), `src/evdev.c` (protocol B, devices), `src/transform.c`, `src/jack_out.c`, `src/engine.c` (threads, queue, state), `src/ring.h` (SPSC ring), `include/easempe_surface.h` (the remote surfaces' shared memory, header only), `tests/` |
-| `qml/EaseMpe/` | the module: KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), RemoteGrid (a client's grid), ExpressionRings and VelocityFlash (what a touch sends), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
+| `qml/EaseMpe/` | the module: EaseView (the playing view: KeyGrid, PadSurface or RemoteSurface with the calibration, the debug view, the geometry), KeyGrid, KeyCell, TouchMarker, PadSurface (drums, handpan), RemoteGrid (a client's grid), ExpressionRings and VelocityFlash (what a touch sends), EaseTheme; TopBar, StatusBar, MidiMonitor, TouchDebug (the standalone chrome) |
 
 Origins: `alsa_seq.py`, `loop.py`, `control.py`, `state.py`, `main.py`, `midi.py`,
 `qt_bridge.py`, StatusBar and MidiMonitor are adapted from drivenbymoss-rust
@@ -327,13 +327,14 @@ twice), and the window must be fullscreen on the touch output.
 ## The remote grid
 
 `--mode grid` (`Settings.surface` "grid") hosts a client's monome-like grid
-(doc/CONTROL_SURFACE_PLAN.md; README "Remote grid"). The instrument plays nothing there: its
-`touch` hands every event to `Instrument.grid_sink` (the bridge's `SurfaceBridge.sink`, or the
-headless run's `HeadlessGrid`), `start` / `reset` send nothing, and with the native engine
-attached the engine writes the key events itself on its thread (`easempe_set_remote_grid`,
-`native/src/remote_grid.c`: the same rules): `Instrument.grid_native` tells the host its engine,
-`GridHost.set_native` hands the ring over (one writer at a time, plan §5), the host's own touches
-go to the engine, and `poll` passes the engine's samples (`grid_samples`) for the markers.
+(doc/CONTROL_SURFACE_PLAN.md; README "Remote grid"). The instrument plays nothing there: its `touch`
+hands every event to the shown host (`Instrument.set_grid_host`: `grid_sink`, the bridge's
+`SurfaceBridge.sink`, or the headless run's `GridHost.sink`), `start` / `reset` send nothing, and
+with the native engine attached the engine writes the key events itself on its thread
+(`easempe_set_remote_grid`, `native/src/remote_grid.c`: the same rules): `Instrument.grid_native`
+tells the host its engine, `GridHost.set_native` hands the ring over (one writer at a time, plan
+§5), the host's own touches go to the engine, and `poll` passes the engine's samples
+(`grid_samples`) for the markers.
 Without the engine `grid_host.GridHost` maps
 a touch (normalised to the key area) to a key (the gaps to the nearest; sliding: a finger entering
 another key releases its key and presses the new one; else it keeps its key) and pushes EV_KEY

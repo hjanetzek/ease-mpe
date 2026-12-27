@@ -1,8 +1,9 @@
 # Embedding ease-mpe
 
 ease-mpe is an app (`ease-mpe`, `python3 -m ease_mpe`) and a library: a host such as the zynthian
-Qt6 UI creates an `Instrument`, gives it its own MIDI output, and shows the `KeyGrid` of the QML
-module `EaseMpe` in its own QML engine, with its own theme and its own settings UI.
+Qt6 UI creates an `Instrument`, gives it its own MIDI output, and shows the `EaseView` (the
+playing view: the keygrid, the pads or a client's remote surface) or just the `KeyGrid` of the
+QML module `EaseMpe` in its own QML engine, with its own theme and its own settings UI.
 
 ```
 ease_mpe (pure Python, no Qt)                 ease_mpe.qt_bridge + qml/EaseMpe (PySide6, QML)
@@ -61,6 +62,7 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `stop()` / `release_all()` | Note Offs for everything that sounds, then the rest values where they differ (NATIVE.md "What is sent") |
 | `reset()` | `release_all()`, then CC123 (All Notes Off) on every channel notes play on |
 | `attach_native(engine)` / `detach_native()` / `poll()` | the native realtime path (below) |
+| `set_grid_host(host, sink=None)`, `grid_host` | the remote grid's host shown (a `grid_host.GridHost`, None: none): the remote grid's touches go to it (`sink`, default `host.sink`), the native engine's samples too, and the engine writes its key events for this one ("Several hosts" below); switching hands the engine over (the old host's keys, buttons and ring keys up) |
 | `output` | the current `MidiOut`; **assign to swap at runtime**: the held notes end on the old output, the old one's `close()` is called, the new one gets the configuration (if `send_config`) |
 | `apply_settings(**changes)` | several settings at once, checked together (`SettingsError`: nothing changes); held notes are released first; a change of the channels or bend ranges sends the configuration again (if `send_config`) |
 | `apply_channel_mode(info, avoid_shared=True, **more)` | zynthian's `mpe_input_mode(chain)` dict as it is ("zynthian's channel modes" below); `more`: other settings in the same change, e.g. `send_config=False` |
@@ -260,15 +262,67 @@ differ from the last values sent; `reset()` adds CC123 on every channel notes pl
 - `EaseBridge` lives on the Qt thread. Its listener only marks what changed (under its own lock);
   a 16 ms timer reads the instrument and emits the Qt signals. So the instrument may be driven
   from any thread while the bridge shows it. MIDI goes out at once, not on the timer.
+- A `GridHost` (the remote surface's host) has **one driving thread**: `tick()`, `frame()`,
+  `frame_parts()`, the touches, the options (the Qt thread: its SurfaceBridge, or the host's own
+  timer). From **any other thread** only two things: `snapshot()` (a plain-Python copy, read
+  lock-free from the shared memory) and the posts `post_key`, `post_button`, `post_knob`,
+  `post_ring`, `post_ring_key` (written at once). Every ring write (touches, parts, posts,
+  EV_RESET, the hand-over) and every client change takes the host's producer lock (`host.lock`),
+  so the ring keeps one producer; a post waits at most for one call of the driving thread.
+  Details: "GridHost from other threads" below.
 
 ## The QML module `EaseMpe`
 
 `engine.addImportPath(ease_mpe.qml_import_path())`, then `import EaseMpe`. Files:
-`KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `PadSurface` (the pads), `RemoteGrid` (a
+`EaseView` (the playing view: one of the three below by the surface setting, with what belongs to
+playing), `KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `PadSurface` (the pads), `RemoteGrid` (a
 client's grid: below), `RemoteSurface` (a client's grid, screen, buttons, knobs and arc), `ExpressionRings`,
 `VelocityFlash` (the touches' expression), `EaseTheme` (the look), and the standalone app's
 `TopBar` (settings), `StatusBar`, `MidiMonitor`. `qml_import_path()` also holds `Main.qml`, the
-standalone window (the same pieces).
+standalone window (one EaseView with the settings bar, the status line, the MIDI monitor and the
+window's shortcuts around it).
+
+### EaseView
+
+The instrument's playing view, as the standalone shows it, without the window's chrome:
+
+```qml
+EaseView { engine: ease; surface: shownSurface; theme: EaseTheme { ... }; active: pageShown }
+```
+
+It shows what `engine.surface` (the settings' `surface`) says: the keygrid (`KeyGrid`), the pads
+(`PadSurface`: drums, handpan, hands, thunder) or the remote surface (`RemoteSurface`, grid mode);
+the mode changes through the bridge (`ease.set("surface", "grid")`, `from_dict`). What belongs to
+playing comes with it: the expression rings and the velocity flash (the surfaces'), the hands'
+calibration over the surface (`showCalibration`), the touch debug view over the view (`showDebug`),
+the key area's rect in the window for the native transform (`engine.setGridGeometry`, pushed when
+the view, the mode, the remote surface's layout or the window's size changes), the native engine on
+while it plays (`engine.setScreenActive`) and the remote surface shown to its client while it plays
+in grid mode (`surface.visible`: GRID_VISIBLE and the parts' VISIBLE; hidden, the keys, buttons and
+ring keys go up). Not in it: the settings bar (`TopBar`), the status line, the MIDI monitor, the
+window's shortcuts: the host's own (Main.qml is one EaseView with them around it).
+
+| property | default | |
+|---|---|---|
+| `engine` | required | the bridge (`EaseBridge`) |
+| `surface` | `engine.grid` | the remote surface shown in grid mode (a `SurfaceBridge`; the bridge's own, or the host's given by `set_grid`; null: none, nothing shown in grid mode) |
+| `theme` | `EaseTheme {}` | |
+| `active` | `true` | it plays: the native engine on and the remote surface visible to its client while `active`, the item visible and the touch debug panel not over it (`playing`); false: shown only, its touch areas off. The standalone binds the window's visibility; a host binds whether its page is shown. The device's input gate is the instrument's (`Instrument.set_input_active`) |
+| `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `showNames`, `showMarkers` | as KeyGrid's | passed to the surface shown |
+| `showRings`, `showRingLabels` | the settings' `touch_rings`, `touch_ring_labels` | |
+| `showPanel` | `true` | the thunder's panel (PadSurface's) |
+| `showDebug` | `true` | the touch debug view (`engine.debug.visible`) over the view: the overlay, or the panel covering it (Main.qml: false, its own covers the window) |
+| `showCalibration` | `true` | the hands' calibration over the view while it runs (Main.qml: false, its own lies over the settings bar too) |
+| `mode` | read only | `"keygrid"`, `"pads"`, `"grid"` |
+| `playing` | read only | `active && visible` and not under the debug panel |
+| `playingSurface` | read only | the item the touches are normalised to (the keygrid, the pads, the remote surface's key area) |
+| `surfaceRows` | read only | the rows shown (Main.qml sizes the settings bar's overlay by it) |
+| `keyGrid`, `padSurface`, `remoteSurface` | read only | the items (`remoteSurface` null without a surface) |
+
+`pushGeometry()`: the geometry again; EaseView sees its own moves and resizes, the mode's and
+the window's size, not an ancestor's move: a host moving a parent calls it. The `surface` may
+change while shown (a host switching clients): the one before is hidden, the new one shown and
+laid out for the view. `tests/test_gui_view.py` embeds it in a plain `Item` without Main.qml.
 
 ### KeyGrid
 
@@ -392,28 +446,90 @@ imported when a frame in norns' format comes), `displayFrame`; Python `render_di
 `arc`, `controls`. The host flags: `*_PLUGGED` for every part the client offers while the host
 is active, `*_VISIBLE` while it is shown (the surface visible, the part's switch on).
 
-**GridHost** (`ease_mpe.grid_host`, Qt-free, one thread): `GridHost(directory=None,
-choice="auto", slide=True, size="auto", name="ease-mpe")`; `set_active(on)` (scan and claim /
-release), `set_visible(on)`, `set_choice(choice)`, `set_slide(on)`, `set_size("16x8")`,
-`tick()` (16 ms: the scan once a second, the heartbeats, a restarted client), `frame()` (the
-blocks when their seq moved: `grid`, `labels`), `touch(kind, id, x, y, time_us, pressure, size,
-minor)` (key events), `flush()` (wake the client), `release_all()`, `info()`, `status_text()`,
-`shape`, `held()`, `touches()`, `close()`. `settings`: a `Settings` for z (the Z mapping).
+**GridHost** (`ease_mpe.grid_host`, Qt-free; one driving thread, and `snapshot` / `post_*` from
+any: below): `GridHost(directory=None, choice="auto", slide=True, size="auto", name="ease-mpe")`;
+`set_active(on)` (scan and claim / release), `set_visible(on)`, `set_choice(choice)`,
+`set_slide(on)`, `set_size("16x8")`, `tick()` (the scan once a second, the heartbeats, a
+restarted client), `frame()` (the blocks when their seq moved: `grid`, `labels`), `touch(kind,
+id, x, y, time_us, pressure, size, minor)` (key events), `sink(event)` (a `TouchEvent`, the client
+woken at once), `flush()` (wake the client), `release_all()`, `info()`, `status_text()`, `shape`,
+`held()`, `touches()`, `close()`. `settings`: a `Settings` for z (the Z mapping).
 `set_native(engine)` (a `native.NativeEngine`, None: none): while a client is claimed and
 alive the engine's thread writes the key events and `touch` posts to it (the hand-over:
 doc/CONTROL_SURFACE_PLAN.md §5); `native_writes` says whether it does; `samples(list)` takes the
-engine's touch samples (its markers follow the engine's touches). With an Instrument the app's
-wiring is `Instrument.grid_sink` (touches), `grid_samples` (the samples, from `poll`) and
-`grid_native` (called with `Instrument.grid_engine` whenever it changes, before the engine is
-detached).
+engine's touch samples (its markers follow the engine's touches). With an Instrument:
+`Instrument.set_grid_host(host)` wires it (`grid_sink`: the touches, `grid_samples`: the samples
+from `poll`, `grid_native`: called with `Instrument.grid_engine` whenever it changes, before the
+engine is detached).
 
-In zynthian the grid is a page of its own: a `SurfaceBridge(timer=True)` with its options from
-the page's settings, `RemoteGrid { surface: bridge }`; the Instrument isn't needed (its only part
-is the no-MIDI routing of the standalone app).
+#### GridHost from other threads
+
+For a controller thread (zynthian's DBM controller showing a norns on a Maschine, say) next to
+the driving one:
+
+- **`snapshot(since=None) -> dict`**: the surface as plain Python, read from the shared memory
+  with the blocks' sequence locks, without the producer lock (a poller never waits for `tick` nor
+  holds it up): `status`, `status_text`, `writer` ("python" / "native"), `visible`, `attach`
+  (counts the clients claimed), `client` (name, instance, label, title, state "STARTING" /
+  "READY" / "STOPPED", features as names, alive; None without a client), `grid` (seq, cols, rows,
+  intensity, levels: rows top first), `arc` (seq, rings, intensity, levels [ring][64]), `labels`
+  (seq, title, script, keys {x, y, text}, groups {x1, y1, x2, y2, style, name}, rings: the
+  names), `controls` (seq, buttons {name, led (None: none), modifier}, knobs {name, steps}),
+  `held` (seq, keys [[x, y]], ring_keys, buttons_seq, buttons: indexes), `changed` (the parts
+  read now). Given the last snapshot (`since`), a part whose seq didn't move (same `attach`) is
+  taken over from it unread. A part is None without a client or while its writer held it through
+  every try (it comes with the next one). Only the mapping's lifetime is guarded: a snapshot
+  holds an internal lock while it reads, and `tick`'s detach (a client lost, restarted or another
+  chosen) waits for it, so the memory isn't unmapped under it.
+- **The posts**, written at once (not at the next tick; the held block or the held buttons
+  before the event, then the client woken):
+  - `post_key(x, y, down, time_ns=None) -> bool` (the client's key, 0-based, y from the top),
+  - `post_button(index, down, time_ns=None) -> bool` (0-based: K1 is 0),
+  - `post_ring_key(index, down, time_ns=None) -> bool`,
+  - `post_knob(index, steps, fine=False, time_ns=None)` (detents, + clockwise: one EV_KNOB),
+  - `post_ring(index, ticks, fine=False, time_ns=None)` (1024 a turn: one EV_ENC).
+
+  The bools: False when nothing changed (held by a post already / not held by one). Errors as
+  the control socket's (`grid_host.SurfaceError`): no client (or it lapsed), not offered ("has no
+  knobs"), out of range ("no key 16,0", "no button 3: buttons 0..2"); the ranges are the
+  client's (its grid shape, its controls block, its rings), not the view's: the posts work while
+  the surface is hidden or has no layout, and a part's switch (`grid_controls`) doesn't let go
+  of them. Letting go (`down` False) never raises. A post holds a key, button or ring key as one
+  more finger would: down for the first holder, up for the last (a finger and a post on one key:
+  up when both let go; the control socket's press and a post: two holders); its events carry no
+  finger (`EV_NO_TOUCH`) and no position (flags 0). While the native engine has the ring they go
+  to it (`easempe_remote_grid_post`, in order with its touches; a posted key needs libeasempe
+  2.3). Anything that puts every key up lets go of the posts too: hiding the surface, losing the
+  client, a hand-over (the engine taking the ring or giving it back, another shown host).
+
+`tests/test_grid_threads.py`: the posts (Python and native writer, event for event), the snapshot
+(also while tick attaches and detaches), and a stress run: tick at the frame rate with touches on
+one thread, posts and snapshots on two others, the client popping on a fourth, with and without
+the engine and with hand-overs: no key down twice or up without a down, nothing dropped, the held
+blocks as the events say.
+
+#### Several hosts, the shown host and the engine
+
+A process may host several clients' surfaces at once (zynthian: one per norns chain), a
+`GridHost` each, every one claimed from its client's start (the client plugs its grid and arc
+while a host is there). The native engine (one per process: one touchscreen) writes the key
+events for **one** of them: the one shown. `Instrument.set_grid_host(host)` (or, with an
+`EaseBridge(own_grid=False)`, `bridge.set_grid(surface_bridge)`, which calls it) says which:
+the instrument's touches, the engine's samples and the engine's key events go to it; switching
+hands over: the old host takes the ring back (the engine lets go of its memory, its keys up;
+then the old host lets go of its own touches and posts), and the new one gets the engine if it
+has a live client (a finger down at the switch is ignored until it lifts). The others write
+their own ring (the posts from a controller thread, say).
+
+**Ticking:** one driver per host (two timers ticking one host is a must-not: the driving thread
+is one). The shown host at the frame rate (16 ms: its touches, drawing); hidden hosts may tick at
+~100 ms (the heartbeat every 250 ms, a client's lapse 2 s, a restart). The posts don't wait for a
+tick (a hidden host's controller is as quick as the shown one's), nor does `snapshot`.
 
 ### EaseBridge (`ease_mpe.qt_bridge`)
 
-`EaseBridge(instrument, parent=None)`; create it on the Qt thread. Besides the engine interface:
+`EaseBridge(instrument, parent=None, own_grid=True)`; create it on the Qt thread. Besides the engine
+interface:
 `settings` (map, 0-based channels), `set(key, value) -> bool`, `apply(map) -> bool` (several
 at once; refused: false and the reason in `statusText`), `zone` (map), `zoneText` ("MPE lower
 zone: master 1, members 2-16, bend ±48", "MPE, no master, members 2-16, ...", "No channel:
@@ -424,8 +540,12 @@ nothing playable"; 1-based), `scaleNames`, `tonicNames`, `layoutNames`,
 `EaseMpeDebug.TracePlot` that the bridge registers), `qtContact` / `touchContact(id, pressure,
 width, height)` (Qt's contact values where they are real: X11, eglfs); Python: `source` (its
 TouchSource), `log(text)`, `post_status(text)`, `detach()` (stop following the instrument).
-`grid`: the remote grid's SurfaceBridge (claimed while `Settings.surface` is "grid"; its options
-from `grid_client`, `grid_slide`, `grid_labels`, `grid_size`).
+`grid`: the remote grid's SurfaceBridge shown (`gridChanged`). `own_grid` True (the standalone):
+the bridge's own, claimed while `Settings.surface` is "grid", its options from `grid_client`,
+`grid_slide`, `grid_labels`, `grid_size`, ticked by the bridge's timer. `own_grid` False (a host
+with one surface per client): none until `set_grid(surface)` gives the host's shown one (None:
+none); the bridge neither sets its options nor ticks it, and `set_grid` makes it the instrument's
+shown host (`Instrument.set_grid_host`: the engine follows).
 
 ### EaseTheme (every one a property with a default)
 
@@ -519,6 +639,92 @@ class KeygridScreen(QObject):
   send functions are fine there.
 - **Snapshots / ZS3:** `to_dict()` per chain; restore with `from_dict` then `apply_channel_mode`.
 - **Single-touch screens:** `multitouch: Theme.multitouch` lets one finger play (no chords).
+
+### The ease-mpe view of zynthian's chains (several norns)
+
+What zynthian's Qt UI builds (zynthian-ui `zynqt/ease_view.py`, "the ease-mpe view of a chain,
+switched with the zynthian view"): one `Instrument` and one `EaseBridge` for the whole UI, the
+chain's own state in it while its view is shown, and a remote surface per norns chain. The names
+are zynthian's to choose.
+
+```python
+from ease_mpe import Instrument
+from ease_mpe.grid_host import GridHost
+from ease_mpe.qt_bridge import EaseBridge
+from ease_mpe.qt_surface import SurfaceBridge
+
+class EaseView(QObject):
+    def __init__(self, ui):
+        self.instrument = Instrument(ZynCoreMidiOut(lib_zyncore))       # one for the whole UI
+        self.bridge = EaseBridge(self.instrument, self, own_grid=False)  # QML: zyn.ease.bridge
+        self.hosts = {}                         # norns instance -> SurfaceBridge (its GridHost)
+        self.timer = QTimer(self, interval=16)  # the one tick driver of every host
+        self.timer.timeout.connect(self.tick)
+        self.ticks = 0
+
+    def chain_started(self, n):                 # a norns chain's start: claimed from now on
+        sb = SurfaceBridge(GridHost(choice=f"norns-{n}", name="zynthian"), parent=self)
+        sb.set_options(True, f"norns-{n}", True, True, "auto", self.instrument.settings)
+        self.hosts[n] = sb                      # set_options(True, ...): set_active(True)
+
+    def chain_stopped(self, n):
+        sb = self.hosts.pop(n)
+        if self.bridge.grid is sb:
+            self.bridge.set_grid(None)
+        sb.close()
+        sb.deleteLater()
+
+    def show(self, chain):                      # the chain's ease-mpe view shown
+        state = chain.ease.get("state")
+        if state:
+            self.instrument.from_dict(state)    # a norns chain's: surface "grid"
+        if self.instrument.settings.surface != "grid":
+            self.instrument.apply_channel_mode(self.chain_manager.mpe_input_mode(chain), send_config=False)
+        self.bridge.set_grid(self.hosts.get(norns_instance(chain)))  # the shown host: the engine follows
+
+    def hide(self, chain):
+        self.instrument.release_all()
+        chain.ease["state"] = self.instrument.to_dict()  # saved with the chain (snapshots, ZS3)
+
+    def tick(self):                             # the shown host every 16 ms, the others ~100 ms
+        self.ticks += 1
+        for sb in self.hosts.values():
+            if sb is self.bridge.grid or self.ticks % 6 == 0:
+                sb.tick()
+```
+
+```qml
+// over the chain's controllers while its ease-mpe view is shown
+EaseView {
+    engine: zyn.ease.bridge                // surface: engine.grid, the shown chain's
+    active: zyn.ease.shown && visible      // plays: the engine on, the surface visible to norns
+    multitouch: Theme.multitouch
+    theme: EaseTheme { background: Theme.background; ... }
+}
+```
+
+- **Visible:** `EaseView` sets the shown surface's `visible` while it plays (`active`) and clears
+  the one before when the shown chain changes; the hidden chains' hosts stay claimed (PLUGGED)
+  and not visible. A host showing a `RemoteSurface` without EaseView sets `surface.visible`
+  itself while it is shown.
+- **A controller thread** (the DBM controller showing a norns on a hardware controller) reads
+  a host with `snapshot()` and presses with `post_key` / `post_button` / `post_knob` /
+  `post_ring` / `post_ring_key` ("GridHost from other threads"), also for the chains not shown.
+- **The native engine:** one, attached to the one Instrument (`attach_native`); it writes for
+  the shown host only (`set_grid`); the input gate from zynthian's focus and page changes
+  (`Instrument.set_input_active`).
+
+Must-nots:
+
+- **One host from two threads**, except `snapshot()` and the posts: `tick`, `frame`, the touches,
+  `set_*` stay on the Qt thread (the controller thread never calls them).
+- **Two tick drivers for one host**: one timer ticks them all (a `SurfaceBridge(timer=True)` or
+  an `EaseBridge(own_grid=True)` ticking a host the common timer ticks too is two).
+- **Two native engines on one touchscreen**: one engine (one evdev reader, one JACK client) per
+  process, and not a second process's.
+- **The standalone keeper on a zynthian device** (`ease-mpe-keeper`, the `ease-mpe` user
+  service): a second ease-mpe would read the same touchscreen past the compositor and compete
+  for the norns' surface files (its `--grid-client auto` claims any unclaimed one).
 
 ## Packaging
 

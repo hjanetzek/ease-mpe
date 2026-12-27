@@ -1,6 +1,17 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-27):**
+- **Embedding in zynthian's Qt UI** (branch `embed-view`, 0.9.0, libeasempe 2.3.0;
+  EMBEDDING.md "EaseView", "GridHost from other threads", "Several hosts"): `EaseView` (QML), the
+  playing view split out of Main.qml (the keygrid, the pads or the remote surface with the rings,
+  the calibration, the touch debug view, the geometry for the native transform, `active`); the
+  standalone is one EaseView with its chrome. `GridHost.snapshot()` (lock-free, seqlocked, from
+  any thread) and `post_key` / `post_button` / `post_knob` / `post_ring` / `post_ring_key`
+  (thread-safe, written at once; a post is one more holder of a key as a finger is), every ring
+  write under the host's producer lock; `easempe_remote_grid_post` takes EV_KEY (2.3).
+  `Instrument.set_grid_host(host)` / `EaseBridge(own_grid=False).set_grid(surface)`: several
+  hosts in one process, the native engine writing for the shown one (the hand-over on a switch).
+  For zynthian's DBM controller (snapshot / posts from its thread) and its view per norns chain.
 - **The control socket on the combined view** (branch `ctl-surface`): in `--mode grid` `cell`
   (and `tap` / `down` / `move` / `up` / `glide` with a cell, `x`/`y` or the view's `px`/`py`)
   press the client's keys the way a finger does; `button`, `ring_key` (tap with `ms` or hold with
