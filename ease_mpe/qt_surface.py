@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Hannes Janetzek
 # Licensed under GPLv3 or later - see COPYING
 
-"""The remote grid in Qt (doc/CONTROL_SURFACE_PLAN.md, phase 2): ``SurfaceBridge``, the QObject
-``RemoteGrid.qml`` draws (the standalone window's ``ease.grid``; a host may make its own), and
-``GridLevels``, the QML item that shows the LED levels as one small texture.
+"""The remote surface in Qt (doc/CONTROL_SURFACE_PLAN.md, phases 2 and 4, §10): ``SurfaceBridge``,
+the QObject ``RemoteGrid.qml`` and ``RemoteSurface.qml`` draw (the standalone window's
+``ease.grid``; a host may make its own); ``GridLevels``, the QML item that shows the LED levels as
+one small texture; ``SurfaceDisplay``, the client's display (norns' screen) as a texture rendered
+only on a new frame or a resize; ``RingLevels``, an arc ring's 64 LEDs, painted only when they
+change.
 
 Rendering (the Thunder lessons, doc/STATUS.md "Rendering on weak GPUs"): nothing is converted per
 frame. ``tick()`` (16 ms) loads the blocks' seq words and copies a block only when its seq moved;
@@ -15,6 +18,16 @@ upload and one redraw, at most once per tick; no change, no redraw (``levelRevis
 ``GridLevels.paints``). The labels and groups are lists for Repeaters, rebuilt only when the
 labels block changes.
 
+The combined view (RemoteSurface.qml): the grid, the display, the buttons and knobs, the arc's
+rings, placed by the host's layout (``layout``: surface_layout.Layout.dict(), for the view's size
+``setViewSize``). One touch area over the whole view gives every touch normalised to the key area
+(``layout.key``); the host sends one landing on the keys to the grid and the others to the parts
+(grid_host, surface_parts), so the native engine's samples, the mouse and scripts take the same
+way. The display is drawn by norns-ease's renderer (``norns_host.display``, imported when a frame
+in its format comes: ease-mpe doesn't depend on it; without it the screen says so) at the item's
+pixel size, so it is sharp at any scale; GRAY8 and ARGB32 frames are textures of their pixels,
+scaled nearest. ``SurfaceDisplay.renders`` and ``lastRenderMs`` count and time the renders.
+
 Touches: RemoteGrid's touch area calls ``touchDown/touchMove/touchUp(id, x, y)`` (normalised to
 the key area, y from the top). In the standalone app they go through the instrument
 (``Instrument.touch`` → ``Instrument.grid_sink``: also the control socket's scripted touches and
@@ -23,9 +36,12 @@ instrument gets them straight to the ``GridHost``. The client is woken once per 
 after the touches (a zero timer), not per touch point.
 """
 
-from PySide6.QtCore import Property, QObject, QRectF, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QImage
-from PySide6.QtQuick import QQuickItem, QSGSimpleTextureNode, QSGTexture
+import math
+import time
+
+from PySide6.QtCore import Property, QObject, QPointF, QRectF, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtQuick import QQuickItem, QQuickPaintedItem, QSGSimpleTextureNode, QSGTexture
 
 from . import surface_shm as shm
 from .grid_host import GridHost
@@ -33,6 +49,11 @@ from .settings import GRID_SIZES
 from .touch import DOWN, MOVE, UP, TouchEvent
 
 TICK_MS = 16
+_FLAT_CAP = Qt.PenCapStyle.FlatCap
+_NO_PEN = Qt.PenStyle.NoPen
+
+
+NO_NORNS_HOST = "norns_host not installed"
 
 
 class SurfaceBridge(QObject):
@@ -41,6 +62,11 @@ class SurfaceBridge(QObject):
     labelsChanged = Signal()
     touchesChanged = Signal()
     optionsChanged = Signal()
+    layoutChanged = Signal()
+    controlsChanged = Signal()
+    partsChanged = Signal()
+    arcChanged = Signal()
+    displayChanged = Signal()
 
     def __init__(self, host: GridHost | None = None, route=None, timer: bool = False, parent=None):
         """``route``: a function of a TouchEvent the touch slots go through (the app: the
@@ -63,6 +89,17 @@ class SurfaceBridge(QObject):
         self._info = self.host.info()
         self._status_text = self.host.status_text()
         self._show_labels = True
+        self._layout: dict = {}
+        self._layout_revision = -1
+        self._buttons: list[dict] = []
+        self._knobs: list[dict] = []
+        self._parts_revision = -1
+        self._arc_revision = 0
+        self.arc_data = (0, 15, bytes(shm.RINGS * shm.RING_LEDS), (-1.0,) * shm.RINGS)
+        """(rings, intensity, levels [ring][led], dots): RingLevels reads it."""
+        self._ring_names: list[str] = [""] * shm.RINGS
+        self._display_revision = 0
+        self._display_error = ""
         self._flush_pending = False
         self._timer = None
         if timer:
@@ -94,6 +131,10 @@ class SurfaceBridge(QObject):
             if host.host is None:
                 self._set_levels(None)
                 self._set_labels(None)
+                self._set_arc(None)
+                self._set_controls()
+                self._display_revision += 1
+                self.displayChanged.emit()
             self.infoChanged.emit()
         grid, labels = host.frame()
         if grid:
@@ -104,6 +145,22 @@ class SurfaceBridge(QObject):
                 self.infoChanged.emit()
         if labels:
             self._set_labels(host.labels)
+        parts = host.frame_parts()
+        if "arc" in parts:
+            self._set_arc(host.arc)
+        if "controls" in parts:
+            self._set_controls()
+        if parts & {"display", "display_info"}:
+            self._display_revision += 1
+            self._check_display()
+            self.displayChanged.emit()
+        if host.layout_revision != self._layout_revision:
+            self._layout_revision = host.layout_revision
+            self._layout = host.layout.dict() if host.layout is not None else {}
+            self.layoutChanged.emit()
+        if host.parts.revision != self._parts_revision:
+            self._parts_revision = host.parts.revision
+            self.partsChanged.emit()
         if host.touch_revision != self._touch_revision:
             self._touch_revision = host.touch_revision
             self._touches = host.touches()
@@ -121,10 +178,66 @@ class SurfaceBridge(QObject):
         self._level_revision += 1
         self.levelsChanged.emit()
 
+    def _set_arc(self, a) -> None:
+        if a is None:
+            self.arc_data = (0, 15, bytes(shm.RINGS * shm.RING_LEDS), (-1.0,) * shm.RINGS)
+        else:
+            self.arc_data = (min(shm.RINGS, a.rings), min(15, a.intensity), a.level, a.dot)
+        self._arc_revision += 1
+        self.arcChanged.emit()
+
+    def _set_controls(self) -> None:
+        c = self.host.controls
+        self._buttons = [{"name": b.name, "led": -1 if b.led is None else b.led, "modifier": b.modifier}
+                         for b in (c.buttons if c is not None else [])]
+        self._knobs = [{"name": k.name, "steps": k.steps or 24} for k in (c.knobs if c is not None else [])]
+        self.controlsChanged.emit()
+
+    def _check_display(self) -> None:
+        """The display's error text: norns' format without norns_host (an import at use time)."""
+        info = self.host.display_info
+        error = ""
+        if info is not None and info.format == shm.DISPLAY_NORNS_ND:
+            try:
+                import norns_host.display  # noqa: F401 - only whether it is there
+            except ImportError:
+                error = NO_NORNS_HOST
+        self._display_error = error
+
+    def render_display(self, width: int, height: int):
+        """The latest frame as a QImage: norns' display list rendered at width x height device
+        pixels (sharp at any size), the pixel formats at their own size (the texture scales them
+        nearest). None: nothing to draw (no frame, an error: ``displayError``)."""
+        info, frame = self.host.display_info, self.host.display
+        if info is None or frame is None:
+            return None
+        data = frame[1]
+        if info.format == shm.DISPLAY_NORNS_ND:
+            try:
+                from norns_host import display as nd
+            except ImportError:
+                self._display_error = NO_NORNS_HOST
+                return None
+            try:
+                image = nd.render(data, width, height, 1.0, fonts_dir=info.resources or None)
+            except nd.DisplayListError as e:
+                self._display_error = f"display: {e}"
+                return None
+            self._display_error = ""
+            return image
+        w, h = info.width, info.height
+        if info.format == shm.DISPLAY_GRAY8 and w > 0 and h > 0 and len(data) >= w * h:
+            return QImage(data, w, h, w, QImage.Format_Grayscale8).copy()
+        if info.format == shm.DISPLAY_ARGB32 and w > 0 and h > 0 and len(data) >= 4 * w * h:
+            return QImage(data, w, h, 4 * w, QImage.Format_ARGB32_Premultiplied).copy()
+        return None
+
     def _set_labels(self, lb) -> None:
         if lb is None:
             labels, groups, title, script = [], [], "", ""
+            self._ring_names = [""] * shm.RINGS
         else:
+            self._ring_names = list(lb.rings)
             labels = [{"x": x, "y": y, "text": text} for (x, y), text in sorted(lb.keys.items())]
             groups = [{"x1": g.x1, "y1": g.y1, "x2": g.x2, "y2": g.y2, "style": g.style, "name": g.name,
                        "region": g.style == shm.GROUP_REGION} for g in lb.groups]
@@ -139,13 +252,16 @@ class SurfaceBridge(QObject):
         self.host.close()
 
     def set_options(self, active: bool, choice: str, slide: bool, labels: bool, size: str, settings=None) -> None:
-        """The settings (grid_client, grid_slide, grid_labels, grid_size) and whether the grid is
-        the surface (claimed while it is)."""
+        """The settings (grid_client, grid_slide, grid_labels, grid_size; grid_screen,
+        grid_controls, grid_arc from settings) and whether the grid is the surface (claimed while
+        it is)."""
         host = self.host
         host.settings = settings
         host.set_slide(slide)
         host.set_choice(choice)
         host.set_size(size)
+        if settings is not None:
+            host.set_show(settings.grid_screen, settings.grid_controls, settings.grid_arc)
         changed = host.set_active(active)
         if labels != self._show_labels:
             self._show_labels = labels
@@ -258,6 +374,117 @@ class SurfaceBridge(QObject):
     def touches(self):
         """The fingers: id, x, y (the key area's, 0..1), kx, ky (the key held, -1 none)."""
         return self._touches
+
+    # QML: the combined view
+
+    @Slot(float, float)
+    def setViewSize(self, width, height):
+        """The combined view's size: the layout (``layout``)."""
+        self.host.set_view(width, height)
+        if self.host.layout_revision != self._layout_revision:
+            self._layout_revision = self.host.layout_revision
+            self._layout = self.host.layout.dict() if self.host.layout is not None else {}
+            self.layoutChanged.emit()
+
+    @Property("QVariantMap", notify=layoutChanged)
+    def layout(self):
+        """surface_layout.Layout.dict(): key, grid, screen, controls, buttons, knobs, arc, rings
+        (rects {x, y, width, height}, circles {cx, cy, r, x, y, size}); {} before a size."""
+        return self._layout
+
+    @Property(bool, notify=infoChanged)
+    def starting(self):
+        """The client runs but is not ready (client_state STARTING): its controls may not
+        respond yet (drawn greyed, the screen dimmed; the events still go)."""
+        return self.host.host is not None and self._info.get("state") == shm.STARTING
+
+    def _offer(self, part):
+        return self.host.host is not None and self.host.offered()[part]
+
+    @Property(bool, notify=infoChanged)
+    def hasGrid(self):
+        return self.host.offered()["grid"]
+
+    @Property(bool, notify=layoutChanged)
+    def hasDisplay(self):
+        return self._offer("display")
+
+    @Property(bool, notify=layoutChanged)
+    def hasControls(self):
+        return self._offer("buttons") or self._offer("knobs")
+
+    @Property(bool, notify=layoutChanged)
+    def hasArc(self):
+        return self._offer("arc")
+
+    @Property(bool, notify=optionsChanged)
+    def showDisplay(self):
+        return self.host.show["display"]
+
+    @Property(bool, notify=optionsChanged)
+    def showControls(self):
+        return self.host.show["controls"]
+
+    @Property(bool, notify=optionsChanged)
+    def showArc(self):
+        return self.host.show["arc"]
+
+    @Property("QVariantList", notify=controlsChanged)
+    def buttons(self):
+        """The client's buttons: name, led (0-15, -1: none), modifier."""
+        return self._buttons
+
+    @Property("QVariantList", notify=controlsChanged)
+    def knobs(self):
+        """The client's knobs: name, steps (per turn, for the drawing)."""
+        return self._knobs
+
+    @Property(int, notify=partsChanged)
+    def heldButtons(self):
+        """Bit n while button n is held here."""
+        return self.host.parts.held_buttons()
+
+    @Property(int, notify=partsChanged)
+    def heldRingKeys(self):
+        return self.host.parts.held_ring_keys()
+
+    @Property("QVariantList", notify=partsChanged)
+    def knobPositions(self):
+        """The steps sent per knob (the drawing's angle)."""
+        pos = self.host.parts.knob_position
+        return [pos.get(i, 0) for i in range(len(self._knobs))]
+
+    @Property("QVariantList", notify=partsChanged)
+    def touchedParts(self):
+        """The fingers on the parts: target ("button", "knob", "ring", "ring_key", "rest"), index."""
+        return self.host.parts.touching()
+
+    @Property(int, notify=arcChanged)
+    def arcRevision(self):
+        return self._arc_revision
+
+    @Property(int, notify=arcChanged)
+    def ringCount(self):
+        return self.arc_data[0] if self.arc_data[0] else self.host.rings()
+
+    @Property("QStringList", notify=labelsChanged)
+    def ringNames(self):
+        return self._ring_names
+
+    @Property(int, notify=displayChanged)
+    def displayRevision(self):
+        """Bumped on a new frame or descriptor: SurfaceDisplay renders again."""
+        return self._display_revision
+
+    @Property(str, notify=displayChanged)
+    def displayError(self):
+        """Why the display isn't drawn ("norns_host not installed"), "" when it is."""
+        return self._display_error
+
+    @Property(bool, notify=displayChanged)
+    def displayFrame(self):
+        """A frame has come."""
+        return self.host.display is not None
 
     # QML: touches
 
@@ -389,13 +616,188 @@ class GridLevels(QQuickItem):
             self.update()
 
 
+def varibright(off: QColor, led: QColor, curve: float, level: int, intensity: int) -> QColor:
+    """A LED's colour: off mixed towards led by (level / 15 * intensity / 15) ** curve (GridLevels'
+    ramp)."""
+    level = min(15, level)
+    f = (level / 15 * intensity / 15) ** curve if level else 0.0
+    return QColor.fromRgbF(off.redF() + (led.redF() - off.redF()) * f,
+                           off.greenF() + (led.greenF() - off.greenF()) * f,
+                           off.blueF() + (led.blueF() - off.blueF()) * f,
+                           off.alphaF() + (led.alphaF() - off.alphaF()) * f)
+
+
+class SurfaceDisplay(QQuickItem):
+    """The client's display (a SurfaceBridge's): one texture, rendered again only when
+    ``revision`` (bind surface.displayRevision) or the size changes: norns' display list at the
+    item's device pixels (letterboxed 2:1 in black), GRAY8 / ARGB32 frames at their own pixels,
+    scaled nearest and letterboxed. ``paints`` counts the redraws, ``renders`` the renders,
+    ``lastRenderMs`` the last render's time (ms) and ``renderMs`` all of them (the cost per
+    frame)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFlag(QQuickItem.ItemHasContents, True)
+        self._surface = None
+        self._revision = 0
+        self._paints = 0
+        self._renders = 0
+        self._last_ms = 0.0
+        self.render_ms: list[float] = []
+        self._key = None
+        self._texture = None
+        self._image_size = (0, 0)
+
+    def _get_surface(self):
+        return self._surface
+
+    def _set_surface(self, surface):
+        self._surface = surface
+        self._key = None
+        self.update()
+
+    surface = Property(QObject, _get_surface, _set_surface)
+
+    def _get_revision(self):
+        return self._revision
+
+    def _set_revision(self, value):
+        if value != self._revision:
+            self._revision = value
+            self.update()
+
+    revision = Property(int, _get_revision, _set_revision)
+    paints = Property(int, lambda self: self._paints)
+    renders = Property(int, lambda self: self._renders)
+    lastRenderMs = Property(float, lambda self: self._last_ms)
+
+    def updatePaintNode(self, node, _data):
+        s = self._surface
+        w, h = self.width(), self.height()
+        win = self.window()
+        if s is None or w <= 0 or h <= 0 or win is None:
+            return None
+        dpr = win.effectiveDevicePixelRatio()
+        pw, ph = max(1, math.ceil(w * dpr)), max(1, math.ceil(h * dpr))
+        info = s.host.display_info
+        pixels = info is not None and info.format in (shm.DISPLAY_GRAY8, shm.DISPLAY_ARGB32)
+        key = (self._revision, None if pixels else (pw, ph))
+        if key != self._key:
+            self._key = key
+            t0 = time.perf_counter()
+            image = s.render_display(pw, ph)
+            if image is None:
+                self._texture = None
+                return None
+            texture = win.createTextureFromImage(image)
+            self._last_ms = (time.perf_counter() - t0) * 1000
+            self.render_ms.append(self._last_ms)
+            self._renders += 1
+            if node is None:
+                node = QSGSimpleTextureNode()
+            node.setTexture(texture)
+            self._texture = texture  # the previous one goes now (on this thread), the node holds this
+            self._image_size = (image.width(), image.height())
+        if self._texture is None:
+            return None
+        if node is None:
+            node = QSGSimpleTextureNode()
+            node.setTexture(self._texture)
+        node.setFiltering(QSGTexture.Nearest)
+        iw, ih = self._image_size
+        if pixels and iw > 0 and ih > 0:
+            f = min(w / iw, h / ih)
+            node.setRect(QRectF((w - iw * f) / 2, (h - ih * f) / 2, iw * f, ih * f))
+        else:
+            node.setRect(QRectF(0, 0, w, h))
+        self._paints += 1
+        return node
+
+    def geometryChange(self, new, old):
+        super().geometryChange(new, old)
+        if new.size() != old.size():
+            self.update()
+
+
+class RingLevels(QQuickPaintedItem):
+    """An arc ring of a SurfaceBridge: its 64 LEDs (0 at the top, clockwise) as segments in the
+    varibright colours, the dot where the knob points; painted again only when ``revision`` (bind
+    surface.arcRevision), a colour or the size changes (``paints`` counts)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._surface = None
+        self._ring = 0
+        self._revision = 0
+        self._led = QColor("#fff1d6")
+        self._off = QColor("#26272d")
+        self._dot = QColor("#ff9a3c")
+        self._curve = 0.8
+        self._paints = 0
+        self.setAntialiasing(True)
+
+    def _prop(name, kind, convert=lambda v: v):  # noqa: N805 - a property factory
+        def get(self):
+            return getattr(self, name)
+
+        def set_(self, value):
+            value = convert(value)
+            if value != getattr(self, name):
+                setattr(self, name, value)
+                self.update()
+        return Property(kind, get, set_)
+
+    surface = _prop("_surface", QObject)
+    ring = _prop("_ring", int, int)
+    revision = _prop("_revision", int, int)
+    ledColor = _prop("_led", QColor, QColor)
+    offColor = _prop("_off", QColor, QColor)
+    dotColor = _prop("_dot", QColor, QColor)
+    curve = _prop("_curve", float, float)
+    paints = Property(int, lambda self: self._paints)
+
+    def paint(self, painter: QPainter):
+        s = self._surface
+        if s is None:
+            return
+        rings, intensity, level, dots = s.arc_data
+        w, h = self.width(), self.height()
+        d = min(w, h)
+        if d <= 4:
+            return
+        thick = max(2.0, d * 0.11)
+        radius = d / 2 - thick / 2 - 1
+        rect = QRectF(w / 2 - radius, h / 2 - radius, 2 * radius, 2 * radius)
+        step = 360 / shm.RING_LEDS
+        span = step * 0.72
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        base = self._ring * shm.RING_LEDS
+        for i in range(shm.RING_LEDS):
+            pen = QPen(varibright(self._off, self._led, self._curve, level[base + i], intensity), thick)
+            pen.setCapStyle(_FLAT_CAP)
+            painter.setPen(pen)
+            centre = i * step  # clockwise from the top
+            painter.drawArc(rect, round((90 - centre + span / 2) * 16), round(-span * 16))
+        dot = dots[self._ring] if self._ring < len(dots) else -1.0
+        if dot is not None and dot >= 0:
+            a = math.radians(dot * 360 - 90)
+            r = radius - thick * 1.3
+            painter.setPen(_NO_PEN)
+            painter.setBrush(self._dot)
+            painter.drawEllipse(QPointF(w / 2 + r * math.cos(a), h / 2 + r * math.sin(a)), thick * 0.35, thick * 0.35)
+        self._paints += 1
+
+
 def register_types() -> None:
-    """The QML type RemoteGrid.qml needs (``import EaseMpeSurface``: GridLevels). Call once
-    before loading QML that shows the remote grid (EaseBridge does)."""
+    """The QML types RemoteGrid.qml and RemoteSurface.qml need (``import EaseMpeSurface``:
+    GridLevels, SurfaceDisplay, RingLevels). Call once before loading QML that shows the remote
+    surface (EaseBridge does)."""
     from PySide6.QtQml import qmlRegisterType
     global _registered
     if not _registered:
         qmlRegisterType(GridLevels, "EaseMpeSurface", 1, 0, "GridLevels")
+        qmlRegisterType(SurfaceDisplay, "EaseMpeSurface", 1, 0, "SurfaceDisplay")
+        qmlRegisterType(RingLevels, "EaseMpeSurface", 1, 0, "RingLevels")
         _registered = True
 
 

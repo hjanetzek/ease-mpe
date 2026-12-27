@@ -493,12 +493,14 @@ class InstrumentGridTest(GridCase):
         self.assertTrue(rec.messages)  # the MPE configuration
 
     def test_state(self):
-        s = Settings().updated(surface="grid", grid_slide=False, grid_client="norns-1", grid_size="16x16")
+        s = Settings().updated(surface="grid", grid_slide=False, grid_client="norns-1", grid_size="16x16",
+                               grid_arc=False)
         state = s.state()
-        self.assertEqual(state["version"], 11)
+        self.assertEqual(state["version"], 12)
         back = Settings.from_state(state)
         self.assertEqual((back.surface, back.grid_slide, back.grid_client, back.grid_size, back.grid_labels),
                          ("grid", False, "norns-1", "16x16", True))
+        self.assertEqual((back.grid_screen, back.grid_controls, back.grid_arc), (True, True, False))
         old = dict(state, version=10, settings={k: v for k, v in state["settings"].items()
                                                 if not k.startswith("grid_")})
         self.assertTrue(Settings.from_state(old).grid_slide)
@@ -517,6 +519,9 @@ class InstrumentGridTest(GridCase):
                          ("grid", False, "norns-0", False, "8x8"))
         s = settings_from_args(parse_args(["--mode", "grid"]))
         self.assertTrue(s.grid_slide)
+        self.assertEqual((s.grid_screen, s.grid_controls, s.grid_arc), (True, True, True))
+        s = settings_from_args(parse_args(["--mode", "grid", "--no-grid-screen", "--no-grid-controls", "--no-grid-arc"]))
+        self.assertEqual((s.grid_screen, s.grid_controls, s.grid_arc), (False, False, False))
         saved = Settings().updated(grid_slide=False)
         self.assertFalse(settings_from_args(parse_args(["--mode", "grid"]), saved).grid_slide)
         self.assertTrue(settings_from_args(parse_args(["--grid-slide"]), saved).grid_slide)

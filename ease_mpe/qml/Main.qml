@@ -33,11 +33,17 @@ ApplicationWindow {
     // grid (a client's keys: its key area)
     readonly property bool remote: ease.surface === "grid"
     readonly property bool pads: ease.surface !== "keygrid" && !remote
-    readonly property Item playing_surface: remote ? remoteGrid.keyArea : pads ? padSurface : keyGrid
-    // The remote grid is shown (its client sees GRID_VISIBLE; hidden, also while the input gate
-    // pauses the device: every key up)
+    readonly property Item playing_surface: remote ? remoteSurface.keyArea : pads ? padSurface : keyGrid
+    // The remote surface is shown (its client sees GRID_VISIBLE and its other parts' VISIBLE;
+    // hidden, also while the input gate pauses the device: every key, button and ring key up)
     Binding { target: ease.grid; property: "visible"; value: window.playing && window.remote && !ease.inputPaused }
     function pushGeometry() {
+        if (remote) {  // the key area by the layout (the grid item may not have moved yet)
+            var k = remoteSurface.keyRect
+            var q = remoteSurface.mapToItem(null, k.x, k.y)
+            ease.setGridGeometry(q.x, q.y, k.width, k.height, window.width, window.height)
+            return
+        }
         var item = playing_surface
         var p = item.mapToItem(null, 0, 0)
         ease.setGridGeometry(p.x, p.y, item.width, item.height, window.width, window.height)
@@ -115,16 +121,18 @@ ApplicationWindow {
         anchors.fill: keyGrid
     }
 
-    RemoteGrid {
-        id: remoteGrid
-        objectName: "remoteGrid"
+    // The remote surface: the client's grid, and its screen, buttons, knobs and arc when it has
+    // them (the key area is the native transform's grid rect; the other parts' touches come back
+    // from the engine as samples outside it)
+    RemoteSurface {
+        id: remoteSurface
+        objectName: "remoteSurface"
         visible: window.remote
         surface: ease.grid
         theme: easeTheme
         inputEnabled: !ease.nativeInput && visible
-        onKeySizeChanged: window.pushGeometry()
-        onColumnsChanged: window.pushGeometry()
-        onRowsChanged: window.pushGeometry()
+        onKeyRectChanged: window.pushGeometry()
+        onKeyAreaChanged: window.pushGeometry()
         onXChanged: window.pushGeometry()
         onYChanged: window.pushGeometry()
         onWidthChanged: window.pushGeometry()

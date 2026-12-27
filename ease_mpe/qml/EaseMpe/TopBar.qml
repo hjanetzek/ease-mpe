@@ -2,8 +2,9 @@
 // Licensed under GPLv3 or later - see COPYING
 
 // The standalone settings bar above the grid, off the playing surface: what is played (keygrid,
-// drums, handpan, hands, thunder, the remote grid: its client, state, title, slide, labels and
-// size; per surface its own settings, the thunder's preset, feather bend
+// drums, handpan, hands, thunder, the remote grid: its client, state, title, slide, labels,
+// size, and its screen, controls and arc shown when it has them;
+// per surface its own settings, the thunder's preset, feather bend
 // and hit areas, the handpan's and the hands' hit areas, the
 // hands' notes, rows, row spacing, size, rotation, gap and fan, their calibration, the pads'
 // curve and timbre margin); the
@@ -149,6 +150,41 @@ Rectangle {
                 currentIndex: model.indexOf(bar.s.grid_size)
                 onActivated: (i) => bar.engine.set("grid_size", model[i])
                 width: 100
+            }
+        }
+        // The client's other parts, each when it has them: its screen, its buttons and knobs,
+        // its arc (a part hidden lets go of what it holds)
+        Group {
+            visible: bar.grid && (bar.engine.grid.hasDisplay || bar.engine.grid.hasControls || bar.engine.grid.hasArc)
+            CheckBox {
+                objectName: "gridScreenBox"
+                visible: bar.engine.grid.hasDisplay
+                text: "Screen"
+                height: bar.target
+                checked: bar.s.grid_screen
+                onToggled: bar.engine.set("grid_screen", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            CheckBox {
+                objectName: "gridControlsBox"
+                visible: bar.engine.grid.hasControls
+                text: "Controls"
+                height: bar.target
+                checked: bar.s.grid_controls
+                onToggled: bar.engine.set("grid_controls", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
+            }
+            CheckBox {
+                objectName: "gridArcBox"
+                visible: bar.engine.grid.hasArc
+                text: "Arc"
+                height: bar.target
+                checked: bar.s.grid_arc
+                onToggled: bar.engine.set("grid_arc", checked)
+                palette.windowText: bar.theme.text
+                font.pixelSize: bar.theme.fontSize
             }
         }
         // The drums: the grid's size and the pads' shape

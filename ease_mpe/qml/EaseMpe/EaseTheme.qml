@@ -74,6 +74,19 @@ QtObject {
     property color gridRegion: "#283f8fd8"
     property color gridGroupText: "#f2c14e"
     property color gridGap: "#121316"          // between the keys where background is transparent
+    // The remote surface's other parts (RemoteSurface): the screen's frame, a button (norns' key)
+    // and its pressed face, a button's light (its level mixes gridKeyOff towards gridLed), a
+    // knob's face, rim and pointer, a ring's dot and its key pressed, the parts greyed while the
+    // client starts (its controls may not respond yet: surfaceStartingOpacity)
+    property color surfaceScreenEdge: "#3a3c45"
+    property color surfaceButton: "#2c2e35"
+    property color surfaceButtonPressed: "#f2c14e"
+    property color surfaceKnob: "#24262c"
+    property color surfaceKnobRim: "#4a4d58"
+    property color surfaceKnobPointer: "#f4f4f8"
+    property color surfaceRingDot: "#ff9a3c"
+    property color surfaceRingKey: "#806f5a3c"
+    property real surfaceStartingOpacity: 0.4
     // The bars around the grid (settings, status)
     property color bar: "#1b1c20"
 

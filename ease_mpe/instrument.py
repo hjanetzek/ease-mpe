@@ -71,7 +71,7 @@ SAMPLES = 4096
 LIT_TOLERANCE = 0.05
 # The settings of the MIDI channels: a change sends the configuration again
 DISPLAY_KEYS = ("touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents", "grid_client",
-                "grid_slide", "grid_labels", "grid_size")
+                "grid_slide", "grid_labels", "grid_size", "grid_screen", "grid_controls", "grid_arc")
 """Settings only the surfaces' drawing (and the remote grid's host) reads: changing them keeps
 the held notes."""
 CHANNEL_KEYS = ("mode", "master", "member_count", "member_channels", "exclude_channels", "channel",

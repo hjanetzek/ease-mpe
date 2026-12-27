@@ -64,7 +64,7 @@ PAD_VELOCITY_DISTANCE = "distance"
 PAD_VELOCITIES = (PAD_VELOCITY_FIXED, PAD_VELOCITY_DISTANCE)
 PAD_BENDS = ("off", "radial", "vertical", "horizontal")
 STATE_FORMAT = "ease-mpe-settings"
-STATE_VERSION = 11
+STATE_VERSION = 12
 """2: the surfaces (surface, drum_*, pad_*, handpan_*); 3: the hit areas (drum_hit_scale,
 handpan_hit_scale, handpan_hit_max, pad_timbre_margin, handpan_show_hit, handpan_fill); 4: the
 expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "minor" and
@@ -72,8 +72,8 @@ expression mapping (velocity_curve, velocity_out_min/max, the velocity sources "
 (hands_*); 7: the hands turned and fanned (hands_rotate, hands_row_fan), hands_spread the gap
 between the hands, the calibration in mm; 8: the thunder layout (thunder_*); 9: the tunings (tuning, tuning_root,
 tuning_reference_hz, tuning_show_cents, host_tuning, host_tuning_name; scale may name a tuning); 10: the glide steps (glide_quantize, glide_magnet,
-glide_slew_ms); 11: the remote grid (grid_client, grid_slide, grid_labels, grid_size). An older state
-gets the newer keys' defaults."""
+glide_slew_ms); 11: the remote grid (grid_client, grid_slide, grid_labels, grid_size); 12: the combined view's
+parts (grid_screen, grid_controls, grid_arc). An older state gets the newer keys' defaults."""
 
 
 class SettingsError(ValueError):
@@ -321,6 +321,13 @@ class Settings:
     grid_size: str = "auto"
     """The remote grid's size the host asks the client for (grid_request_*): auto (what the
     client wants), 8x8, 16x8 or 16x16."""
+    grid_screen: bool = True
+    """The remote surface's display (norns' screen) shown next to the grid, when the client has
+    one (README "Remote grid")."""
+    grid_controls: bool = True
+    """The remote surface's buttons and knobs (norns' K1-K3, E1-E3) shown, when it has them."""
+    grid_arc: bool = True
+    """The remote surface's arc rings shown, when it has them."""
     touch_rings: bool = True
     """Display only: around each touch a ring per expression dimension it sends (Z, CC74, the
     extra CC, the bend as an arc, the velocity's flash at the strike)."""
@@ -720,7 +727,7 @@ def _convert(key: str, value):
             return float(value)
         if key in ("show_outside", "snap", "send_config", "handpan_show_hit", "handpan_fill", "z_continuous",
                    "touch_rings", "touch_ring_labels", "hands_show_degrees", "tuning_show_cents", "grid_slide",
-                   "grid_labels"):
+                   "grid_labels", "grid_screen", "grid_controls", "grid_arc"):
             return _bool(value)
         if key in ("grid_client", "grid_size"):
             text = str(value).strip()

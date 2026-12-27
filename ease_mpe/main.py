@@ -65,7 +65,7 @@ SETTING_ARGS = ("scale", "tonic", "octave", "layout", "row_offset", "row_unit", 
                 "hands_thumb", "hands_hit_scale", "hands_show_degrees", "hands_rotate", "hands_row_fan",
                 "thunder_preset", "thunder_hex_cc", "thunder_button_cc", "thunder_feather_bend", "thunder_hit_scale",
                 "tuning", "tuning_root", "tuning_reference_hz", "glide_quantize", "glide_magnet", "glide_slew_ms",
-                "grid_client", "grid_slide", "grid_labels", "grid_size")
+                "grid_client", "grid_slide", "grid_labels", "grid_size", "grid_screen", "grid_controls", "grid_arc")
 
 
 NO_CHANNEL = -1
@@ -135,6 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="grid: the client's key labels on the keys (where there is room)")
     sf.add_argument("--grid-size", default=d.grid_size, choices=GRID_SIZES,
                     help="grid: the size asked of the client (auto: what it wants)")
+    sf.add_argument("--grid-screen", action=argparse.BooleanOptionalAction, default=d.grid_screen,
+                    help="grid: the client's display (norns' screen) next to the grid, when it has one")
+    sf.add_argument("--grid-controls", action=argparse.BooleanOptionalAction, default=d.grid_controls,
+                    help="grid: the client's buttons and knobs (norns' K1-K3, E1-E3), when it has them")
+    sf.add_argument("--grid-arc", action=argparse.BooleanOptionalAction, default=d.grid_arc,
+                    help="grid: the client's arc rings, when it has them")
     sf.add_argument("--drum-columns", type=int, default=d.drum_columns, help="drums: pads per row")
     sf.add_argument("--drum-rows", type=int, default=d.drum_rows, help="drums: rows of pads")
     sf.add_argument("--drum-gap", type=float, default=d.drum_gap, help="drums: the gap, a part of a pad cell's side")
@@ -652,9 +658,11 @@ class HeadlessGrid:
             self.host.set_slide(s.grid_slide)
             self.host.set_choice(s.grid_client)
             self.host.set_size(s.grid_size)
+            self.host.set_show(s.grid_screen, s.grid_controls, s.grid_arc)
             self.host.set_active(s.surface == "grid")
         self.host.tick()
         self.host.frame()
+        self.host.frame_parts()
         self.host.flush()
         status = self.host.status_text()
         if status != self._status and self.host.active:

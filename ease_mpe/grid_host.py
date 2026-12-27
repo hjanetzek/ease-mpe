@@ -18,6 +18,18 @@ turns touches into key events.
   EV_KEY down / up (and EV_KEY_MOVE when the client asks), the held block before each event;
   ``flush()`` wakes the client after a frame's touches.
 
+The other parts (version 1.1, the combined view): the arc's rings, the buttons and knobs and the
+display. ``frame_parts()`` copies the arc, controls and display blocks when they moved (the display
+when its frame counter moved and it is shown); ``set_view(w, h)`` and ``set_show(...)`` (the
+user's switches: display, controls, arc) lay the view out (surface_layout: ``layout``,
+``layout_revision``). A touch is the grid's when it lands in the key area (and the client has a
+grid), else the other parts' (surface_parts.Parts: buttons, knobs, rings; in the view's pixels,
+mapped back from the key area's coordinates through ``layout.key``); its moves and its lift
+follow it there. The parts' events go to the ring as the grid's do, or, while the native engine
+has the ring, to the engine (``easempe_remote_grid_post``): one producer either way. The host
+flags: ``*_PLUGGED`` for what the client offers (GRID, ARC, BUTTONS, KNOBS, DISPLAY), ``*_VISIBLE``
+while it is shown (the grid visible, the user's switch on).
+
 Sliding (``slide``, the default): a finger that moves onto another key releases the one it held
 and presses the one it entered (painting steps, runs). Without it a finger keeps its key until it
 lifts (no accidental steps when it rolls; may suit small screens). Either way a key is down while
@@ -41,6 +53,8 @@ from dataclasses import dataclass, field
 
 from . import expression as ex
 from . import surface_shm as shm
+from .surface_layout import Layout, Parts as LayoutParts, layout as make_layout
+from .surface_parts import Parts
 from .touch import CANCEL, DOWN, MOVE, UP
 
 SCAN_MS = 1000
@@ -128,6 +142,24 @@ class GridHost:
         self._owner = False
         self._native_sent = None
         self._native_pos: dict[tuple[bool, int], tuple[float, float]] = {}
+        # the other parts (1.1)
+        self.arc: shm.Arc | None = None
+        self.controls: shm.Controls | None = None
+        self.display_info: shm.DisplayInfo | None = None
+        self.display: tuple[int, bytes] | None = None
+        """The latest display frame read: (frame number, bytes)."""
+        self._arc_seq = self._controls_seq = self._display_seq = None
+        self._display_frame = None
+        self.show = {"display": True, "controls": True, "arc": True}
+        """The user's switches: the parts shown when the client offers them."""
+        self.view: tuple[float, float] | None = None
+        self.layout: Layout | None = None
+        self.layout_revision = 0
+        self._layout_parts = None
+        self.parts = Parts(self._part_event)
+        self._offer_seen = None
+        self._routes: dict[int, str] = {}
+        self._sample_routes: dict[tuple[bool, int], str] = {}
 
     # -- the client
 
@@ -186,7 +218,7 @@ class GridHost:
             return False
         now = self.clock()
         before = (self.status, self.clients, self.client.get("id"), self.client.get("title"),
-                  self.client.get("grid"))
+                  self.client.get("grid"), self.client.get("state"), self.client.get("features"))
         scan_due = self._last_scan is None or now - self._last_scan >= SCAN_MS
         if scan_due:
             self._last_scan = now
@@ -205,9 +237,13 @@ class GridHost:
                 self._flags()
             self.status = READY if alive else WAITING
             self._offer()
+            if (self.features, self.client.get("arc")) != self._offer_seen:
+                self._offer_seen = (self.features, self.client.get("arc"))
+                self._relayout()
+                self._flags()
         self._sync_native()
         return before != (self.status, self.clients, self.client.get("id"), self.client.get("title"),
-                          self.client.get("grid"))
+                          self.client.get("grid"), self.client.get("state"), self.client.get("features"))
 
     def _scan(self) -> None:
         found = shm.scan(self.directory)
@@ -247,12 +283,14 @@ class GridHost:
         self._inode = os.fstat(host._fd).st_ino
         self._grid_seq = self._labels_seq = None
         self.grid = self.labels = None
+        self._forget_parts()
         self._alive = host.client_alive() and not self._client_exited()
         self._last_beat = self.clock()
         self.client = host.client
         self.status = READY if self._alive else WAITING
         self._touches.clear()
         self._count.clear()
+        self._relayout()
         self._flags()
         self._offer()
         host.wake()
@@ -271,6 +309,14 @@ class GridHost:
         self.client = {}
         self.grid = self.labels = None
         self._grid_seq = self._labels_seq = None
+        self._forget_parts()
+        self._relayout()
+
+    def _forget_parts(self) -> None:
+        self.arc = self.controls = self.display_info = self.display = None
+        self._arc_seq = self._controls_seq = self._display_seq = None
+        self._display_frame = None
+        self.parts.forget()
 
     def _client_exited(self) -> bool:
         """The client's process is gone (kill(pid, 0): ESRCH), so it lapsed now and not 2 s later
@@ -289,12 +335,172 @@ class GridHost:
         return False
 
     def _flags(self) -> None:
+        """PLUGGED for what the client offers (while active), VISIBLE for what is shown now (the
+        grid visible, the client alive, the user's switch on)."""
         if self.host is None:
             return
-        flags = shm.GRID_PLUGGED if self.active else 0
-        if self.visible and self._alive:
-            flags |= shm.GRID_VISIBLE
-        self.host.set_flags(flags)
+        offer = self.offered()
+        shown = self.visible and self._alive
+        flags = 0
+        for part, plugged, visible in (("grid", shm.GRID_PLUGGED, shm.GRID_VISIBLE),
+                                       ("arc", shm.ARC_PLUGGED, shm.ARC_VISIBLE),
+                                       ("buttons", shm.BUTTONS_PLUGGED, shm.BUTTONS_VISIBLE),
+                                       ("knobs", shm.KNOBS_PLUGGED, shm.KNOBS_VISIBLE),
+                                       ("display", shm.DISPLAY_PLUGGED, shm.DISPLAY_VISIBLE)):
+            if not (self.active and offer[part]):
+                continue
+            flags |= plugged
+            switch = {"buttons": "controls", "knobs": "controls"}.get(part, part)
+            if shown and self.show.get(switch, True):
+                flags |= visible
+        if self.host.s.header.host_flags != flags:
+            self.host.set_flags(flags)
+
+    @property
+    def features(self) -> int:
+        return self.client.get("features", 0) if self.client else 0
+
+    def offered(self) -> dict:
+        """What the client has: the grid (also before a client: the waiting grid), the arc (with
+        rings: its block's or arc_wanted_rings), the buttons, the knobs, the display (its
+        features)."""
+        f = self.features
+        return {"grid": not self.client or bool(f & shm.F_GRID), "arc": bool(f & shm.F_ARC) and self.rings() > 0,
+                "buttons": bool(f & shm.F_BUTTONS), "knobs": bool(f & shm.F_KNOBS),
+                "display": bool(f & shm.F_DISPLAY)}
+
+    # -- the other parts and the view
+
+    def set_view(self, width: float, height: float) -> None:
+        """The combined view's size in px: the layout."""
+        view = (float(width), float(height))
+        if view != self.view:
+            self.view = view
+            self._relayout()
+
+    def set_show(self, display: bool | None = None, controls: bool | None = None, arc: bool | None = None) -> None:
+        """The user's switches; a part hidden lets go of what it holds (BUTTON up, ENC_KEY up)."""
+        changed = False
+        for part, on in (("display", display), ("controls", controls), ("arc", arc)):
+            if on is None or bool(on) == self.show[part]:
+                continue
+            self.show[part] = bool(on)
+            changed = True
+            if not on and part != "display":
+                self.parts.release(part)
+        if changed:
+            self.parts.flush()
+            self.flush()
+            self._relayout()
+            self._flags()
+
+    def rings(self) -> int:
+        """The arc's rings shown: the arc block's, else what the client wants (1-4)."""
+        if self.arc is not None and self.arc.rings:
+            n = self.arc.rings
+        else:
+            n = self.client.get("arc", 0) if self.client else 0
+        return max(0, min(shm.RINGS, n))
+
+    def _layout_spec(self) -> LayoutParts:
+        offer = self.offered()
+        c = self.controls
+        screen = None
+        if offer["display"] and self.show["display"]:
+            info = self.display_info
+            screen = info.width / info.height if info is not None and info.width > 0 and info.height > 0 else 2.0
+        controls = self.show["controls"]
+        buttons = len(c.buttons) if c is not None and offer["buttons"] and controls else 0
+        knobs = len(c.knobs) if c is not None and offer["knobs"] and controls else 0
+        rings = self.rings() if offer["arc"] and self.show["arc"] else 0  # offer: rings() > 0
+        return LayoutParts(self.shape if offer["grid"] else None, screen, buttons, knobs, rings)
+
+    def _relayout(self) -> None:
+        p = self.parts
+        p.show_controls, p.show_arc = self.show["controls"], self.show["arc"]
+        p.knob_steps = [k.steps for k in self.controls.knobs] if self.controls is not None else []
+        spec = self._layout_spec()
+        if self.view is None:
+            lay = None
+        elif (spec, self.view) == self._layout_parts:
+            return
+        else:
+            lay = make_layout(self.view[0], self.view[1], spec)
+        self._layout_parts = (spec, self.view) if lay is not None else None
+        self.layout = lay
+        self.layout_revision += 1
+        p.set_layout(lay)
+
+    def frame_parts(self) -> set[str]:
+        """The other parts' blocks copied when they moved: "arc", "controls", "display_info",
+        "display" (a new frame; read only while the display is shown)."""
+        h = self.host
+        if h is None:
+            return set()
+        changed = set()
+        offer = self.offered()
+        for name, attr, read in (("arc", "_arc_seq", h.read_arc), ("controls", "_controls_seq", h.read_controls),
+                                 ("display", "_display_seq", h.read_display_info)):
+            seq = h.seq(name)
+            if seq == getattr(self, attr) or seq & 1:
+                continue
+            value = read()
+            if value is None:
+                continue
+            setattr(self, attr, value.seq)
+            if name == "display":
+                self.display_info = value
+                changed.add("display_info")
+            else:
+                setattr(self, name, value)
+                changed.add(name)
+        if offer["display"] and self.show["display"]:
+            frame = h.display_frame()
+            if frame and frame != self._display_frame:
+                got = h.read_display()
+                if got is not None:
+                    self._display_frame = got[0]
+                    self.display = got
+                    changed.add("display")
+        if changed - {"display"}:
+            self._relayout()
+            self._flags()
+        return changed
+
+    def _parts_touch(self, kind, touch_id, x, y, time_us) -> None:
+        lay = self.layout
+        if lay is None or x is None or y is None:
+            px = py = None
+        else:
+            px, py = lay.key.x + x * lay.key.w, lay.key.y + y * lay.key.h
+        if px is None and kind == DOWN:
+            return
+        self.parts.touch(kind, touch_id, px, py, _ns(time_us))
+
+    def _on_grid(self, x, y) -> bool:
+        """A touch landing here is the grid's (the key area, the client has a grid)."""
+        return x is not None and y is not None and self.offered()["grid"] and 0 <= x <= 1 and 0 <= y <= 1
+
+    def _part_event(self, kind, index, value, finger, flags, time_ns) -> None:
+        """A part's event (surface_parts.Parts.emit): to the engine while it has the ring, else
+        into it here (the held buttons and ring keys first, as the engine does)."""
+        if self.host is None or not self._alive:
+            return
+        if self._owner:
+            self.native.remote_grid_post(kind, index, value, finger, flags, time_ns)
+        else:
+            h = self.host
+            extra = {"touch": finger, "time_ns": time_ns}
+            if kind == shm.EV_BUTTON:
+                h.button(index, bool(value), **extra)
+            elif kind == shm.EV_ENC_KEY:
+                h.ring_key(index, bool(value), **extra)
+            elif kind == shm.EV_KNOB:
+                h.knob(index, value, fine=bool(flags & shm.EV_F_FINE), **extra)
+            elif kind == shm.EV_ENC:
+                h.turn(index, value, fine=bool(flags & shm.EV_F_FINE), **extra)
+            self._wake = True
+        self.events_pushed += 1
 
     def _offer(self) -> None:
         """The size the host shows: the user's (grid_size) or, auto, what the client wants."""
@@ -327,7 +533,8 @@ class GridHost:
                 "instance": c.get("instance", 0), "title": c.get("title", ""),
                 "label": client_label(c["name"], c["instance"]) if c else "", "choice": self.choice,
                 "shape": self.shape, "request": self.size or self.wanted(),
-                "state": c.get("state", shm.STOPPED)}  # STARTING: usable, its controls may not respond yet
+                "state": c.get("state", shm.STOPPED),  # STARTING: usable, its controls may not respond yet
+                "features": self.features}
 
     def status_text(self) -> str:
         """For people: "norns-0: ready", "waiting for norns-0…"."""
@@ -366,6 +573,7 @@ class GridHost:
                 labels = True
         if grid:
             self._sync_native()  # the shape
+            self._relayout()
         return grid, labels
 
     # -- the native engine
@@ -394,7 +602,7 @@ class GridHost:
         """The engine writes while there is one and a live client; its config follows the shape,
         the slide and z."""
         engine = self.native
-        if engine is None or engine.closed or self.host is None or not self._alive:
+        if engine is None or engine.closed or self.host is None or not self._alive or not self.offered()["grid"]:
             if self._owner:
                 self._take_back()
             return
@@ -421,6 +629,7 @@ class GridHost:
         elif self.host is not None:
             self.host.reset()  # the engine went without letting go: its keys up here
             self.host.wake()
+        self.parts.forget()  # the engine's release put them up
         if self._touches or self._count:
             self._touches.clear()
             self._count.clear()
@@ -440,6 +649,16 @@ class GridHost:
             x, y = self._native_pos.get(key, (None, None))
             if smp["kind"] in (UP, CANCEL):
                 self._native_pos.pop(key, None)
+            if smp["device"]:
+                # the device's touches landing outside the grid (no GRID flag) are the other parts'
+                if smp["kind"] == DOWN:
+                    self._sample_routes[key] = "grid" if smp.get("grid") or self._on_grid(x, y) else "parts"
+                route = self._sample_routes.get(key, "grid")
+                if smp["kind"] in (UP, CANCEL):
+                    self._sample_routes.pop(key, None)
+                if route == "parts":
+                    self._parts_touch(smp["kind"], touch_id, x, y, smp["time"])
+                    continue
             if x is None or bool(smp.get("grid")) != self._owner:
                 continue  # taken by the other writer (around a hand-over)
             self._touch(smp["kind"], touch_id, x, y, smp["time"], smp["pressure"], smp["touch_major"],
@@ -455,8 +674,17 @@ class GridHost:
 
     def touch(self, kind: str, touch_id: int, x: float | None, y: float | None, time_us: int | None = None,
               pressure=None, size=None, minor=None) -> None:
-        """A touch (kind touch.DOWN / MOVE / UP / CANCEL) in the key area's coordinates; to the
-        native engine while it writes."""
+        """A touch (kind touch.DOWN / MOVE / UP / CANCEL) in the key area's coordinates: one landing
+        on the keys is the grid's (to the native engine while it writes), one landing outside
+        them the other parts' (``parts``)."""
+        if kind == DOWN:
+            self._routes[touch_id] = "grid" if x is None or self._on_grid(x, y) else "parts"
+        route = self._routes.get(touch_id, "grid")
+        if kind in (UP, CANCEL):
+            self._routes.pop(touch_id, None)
+        if route == "parts":
+            self._parts_touch(kind, touch_id, x, y, time_us)
+            return
         if self._owner:
             if x is None and kind == MOVE:
                 return
@@ -557,10 +785,12 @@ class GridHost:
         self._wake = True
 
     def release_all(self) -> None:
-        """Every key up (EV_RESET and the held block cleared), the touches forgotten."""
-        had = bool(self._touches or self._count)
+        """Every key, button and ring key up (EV_RESET and the held blocks cleared), the touches
+        forgotten."""
+        had = bool(self._touches or self._count or self.parts.holding())
         self._touches.clear()
         self._count.clear()
+        self.parts.forget()
         if self._owner:
             self.native.remote_grid_release()  # the engine's keys (it decides about EV_RESET)
         elif self.host is not None and had:
@@ -571,7 +801,9 @@ class GridHost:
             self.touch_revision += 1
 
     def flush(self) -> None:
-        """Wake the client after the pushes of a frame of touches."""
+        """The frame's turns (the parts'), then wake the client after the pushes of a frame of
+        touches."""
+        self.parts.flush()
         if self._wake and self.host is not None:
             self.host.wake()
         self._wake = False
