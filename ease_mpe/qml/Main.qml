@@ -38,6 +38,9 @@ ApplicationWindow {
     // hidden, also while the input gate pauses the device: every key, button and ring key up)
     Binding { target: ease.grid; property: "visible"; value: window.playing && window.remote && !ease.inputPaused }
     function pushGeometry() {
+        // a resize can come before the surface exists (startup): it pushes again when it's there
+        if (remote ? !remoteSurface : !playing_surface)
+            return
         if (remote) {  // the key area by the layout (the grid item may not have moved yet)
             var k = remoteSurface.keyRect
             var q = remoteSurface.mapToItem(null, k.x, k.y)
@@ -48,6 +51,7 @@ ApplicationWindow {
         var p = item.mapToItem(null, 0, 0)
         ease.setGridGeometry(p.x, p.y, item.width, item.height, window.width, window.height)
     }
+    onPlaying_surfaceChanged: pushGeometry()
     onPadsChanged: pushGeometry()
     onRemoteChanged: pushGeometry()
     onWidthChanged: pushGeometry()
