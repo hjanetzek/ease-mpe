@@ -488,7 +488,9 @@ enum easempe_sample_flags {
     EASEMPE_SAMPLE_PLAYING = 1 << 7,      /* the model holds the touch: the fields below are valid */
     EASEMPE_SAMPLE_POSITION = 1 << 8,     /* x, y valid (the transform had a device range) */
     EASEMPE_SAMPLE_GRID = 1 << 9,         /* the remote grid took it (easempe_set_remote_grid): the
-                                           * engine, not the host, wrote its key events */
+                                           * engine, not the host, wrote its key events; a touch
+                                           * the grid doesn't have (it landed outside the grid
+                                           * rect) has it not: the host's other parts take it */
 };
 typedef struct easempe_sample {
     uint64_t time_us;
@@ -656,9 +658,21 @@ void easempe_remote_grid_init(easempe_remote_grid *grid);  /* 16 x 8, sliding, n
  * block cleared, an EV_RESET if it held any, a wake), its touches forgotten; touches down at the
  * change are ignored until they lift. */
 int easempe_set_remote_grid(easempe *engine, void *surface, size_t length, const easempe_remote_grid *grid);
-/* Every key up (the held block cleared, EV_RESET if any was held), the touches forgotten: the
- * host hid the grid or lost its client. */
+/* Every key, ring key and button up (the held blocks cleared, EV_RESET if any was held, also a
+ * posted ring key or button), the touches forgotten: the host hid the grid or lost its client. */
 int easempe_remote_grid_release(easempe *engine);
+/* (2.2) The host's events for the surface's other parts (its buttons, knobs, arc rings: the host
+ * reads those touches itself) written by the engine while it has the grid, so the ring keeps one
+ * producer: `event` (easempe_surface.h) is queued with the touches and pushed in order, its
+ * time_ns as given; the client is woken with the batch's wake. EASEMPE_EV_BUTTON (x < 8, value 1
+ * or 0): the held buttons (easempe_surface_buttons_held) updated first, as
+ * easempe_surface_push_button; EASEMPE_EV_ENC_KEY (x < 4, value 1 or 0): the held block's
+ * ring_keys first; EASEMPE_EV_KNOB (x < 8), EASEMPE_EV_ENC (x < 4) as they are. Other kinds (the
+ * keys, RESET) or indexes: -EINVAL. Without a grid when it runs, it is dropped (the host posts only
+ * while the engine has its memory). easempe_remote_grid_release and the grid's end also release
+ * the posted ring keys and buttons. */
+struct easempe_surface_event;
+int easempe_remote_grid_post(easempe *engine, const struct easempe_surface_event *event);
 
 /* Pure helpers (no engine). */
 /* The grid position of a raw device position: 0, or -EINVAL for a degenerate range. */

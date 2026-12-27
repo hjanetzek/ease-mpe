@@ -318,6 +318,7 @@ def _bind(lib) -> None:
         "easempe_remote_grid_init": (None, [c.POINTER(RemoteGrid)]),
         "easempe_set_remote_grid": (c.c_int, [eng, c.c_void_p, c.c_size_t, c.POINTER(RemoteGrid)]),
         "easempe_remote_grid_release": (c.c_int, [eng]),
+        "easempe_remote_grid_post": (c.c_int, [eng, c.c_void_p]),
     }
     for name, (restype, argtypes) in sigs.items():
         fn = getattr(lib, name)
@@ -823,8 +824,19 @@ class NativeEngine:
                                                  ctypes.byref(g) if address else None), "set_remote_grid")
 
     def remote_grid_release(self) -> None:
-        """Every key of the remote grid up (EV_RESET if any was held), its touches forgotten."""
+        """Every key of the remote grid up, also the posted ring keys and buttons (EV_RESET if any
+        was held), its touches forgotten."""
         self._lib.easempe_remote_grid_release(self.handle)
+
+    def remote_grid_post(self, kind: int, x: int, value: int, touch: int = 0xFF, flags: int = 0,
+                         time_ns: int | None = None) -> None:
+        """An event of the surface's other parts (surface_shm.EV_BUTTON, EV_KNOB, EV_ENC,
+        EV_ENC_KEY) for the engine to write while it has the grid (easempe_remote_grid_post: in
+        order with the touches; the held buttons and ring keys before a BUTTON and an ENC_KEY)."""
+        from .surface_shm import SurfaceEvent, now_ns
+        ev = SurfaceEvent(now_ns() if time_ns is None else int(time_ns), int(kind), int(touch), int(x), 0,
+                          int(value), 0, 0, 0, int(flags))
+        _check(self._lib.easempe_remote_grid_post(self.handle, ctypes.byref(ev)), "remote_grid_post")
 
     def connect(self, port: str) -> None:
         _check(self._lib.easempe_connect(self.handle, port.encode()), f"connect to {port}")

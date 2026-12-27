@@ -54,9 +54,9 @@ int rg_has(const remote_grid *g, int32_t id, int from_device)
 
 /* ---- Writing ------------------------------------------------------------------------------ */
 
-/* The held block from the key counts (Host._write_held: the keys and ring_keys, only if they
- * changed), before a key event */
-static void write_held(remote_grid *g)
+/* The held block from the key counts and ring_keys (Host._write_held: only if they changed),
+ * before a key or ring key event */
+static void write_held_rings(remote_grid *g, uint32_t ring_keys)
 {
     easempe_surface_held *h = &g->s->held;
     uint32_t words[EASEMPE_SURFACE_GRID_ROWS + 1];
@@ -67,8 +67,14 @@ static void write_held(remote_grid *g)
                 bits |= 1u << x;
         words[y] = bits;
     }
-    words[EASEMPE_SURFACE_GRID_ROWS] = h->ring_keys;  /* the arc's (not this one's) */
+    words[EASEMPE_SURFACE_GRID_ROWS] = ring_keys;
     easempe_surface_update(&h->h, h->key, words, sizeof words);
+}
+
+/* The held block with the ring keys as they are (the posted ENC_KEYs') */
+static void write_held(remote_grid *g)
+{
+    write_held_rings(g, g->s->held.ring_keys);
 }
 
 static void push(remote_grid *g, int kind, int touch, int x, int y, int32_t value, uint16_t fx, uint16_t fy,
@@ -104,12 +110,52 @@ void rg_release(remote_grid *g)
     for (int y = 0; y < EASEMPE_SURFACE_GRID_ROWS && !had; y++)
         for (int x = 0; x < EASEMPE_SURFACE_GRID_COLS; x++)
             had |= g->count[y][x] != 0;
+    if (g->s != NULL)  /* the posted ring keys and buttons count too (Host.reset clears them) */
+        had |= easempe_surface_load(&g->s->held.ring_keys) != 0 || easempe_surface_buttons_held_mask(g->s) != 0;
     g->ntouches = 0;
     memset(g->count, 0, sizeof g->count);
     if (g->s != NULL && had) {
-        write_held(g);
+        write_held_rings(g, 0);
+        easempe_surface_set_buttons_held(g->s, 0);
         push(g, EASEMPE_EV_RESET, EASEMPE_EV_NO_TOUCH, 0, 0, 0, 0, 0, 0, 0, easempe_surface_now_ns());
     }
+}
+
+int rg_post_check(const easempe_surface_event *ev)
+{
+    if (ev == NULL)
+        return -EINVAL;
+    switch (ev->kind) {
+    case EASEMPE_EV_BUTTON:
+        return ev->x < EASEMPE_SURFACE_BUTTONS && (ev->value == 0 || ev->value == 1) ? 0 : -EINVAL;
+    case EASEMPE_EV_KNOB:
+        return ev->x < EASEMPE_SURFACE_KNOBS ? 0 : -EINVAL;
+    case EASEMPE_EV_ENC:
+        return ev->x < EASEMPE_SURFACE_RINGS ? 0 : -EINVAL;
+    case EASEMPE_EV_ENC_KEY:
+        return ev->x < EASEMPE_SURFACE_RINGS && (ev->value == 0 || ev->value == 1) ? 0 : -EINVAL;
+    default:
+        return -EINVAL;  /* the keys are the grid's (its touches), RESET the release's */
+    }
+}
+
+void rg_post(remote_grid *g, const easempe_surface_event *ev)
+{
+    if (g->s == NULL)
+        return;
+    if (ev->kind == EASEMPE_EV_BUTTON) {
+        /* the held buttons first (Host.button, easempe_surface_push_button) */
+        uint32_t mask = easempe_surface_buttons_held_mask(g->s);
+        mask = ev->value ? (mask | (1u << ev->x)) : (mask & ~(1u << ev->x));
+        easempe_surface_set_buttons_held(g->s, mask);
+    } else if (ev->kind == EASEMPE_EV_ENC_KEY) {
+        /* the held block's ring keys first (Host.ring_key) */
+        uint32_t rings = g->s->held.ring_keys;
+        write_held_rings(g, ev->value ? (rings | (1u << ev->x)) : (rings & ~(1u << ev->x)));
+    }
+    easempe_surface_push(g->s, ev);
+    g->pending = 1;
+    g->pushed++;
 }
 
 void rg_set(remote_grid *g, easempe_surface *s, const easempe_remote_grid *cfg)

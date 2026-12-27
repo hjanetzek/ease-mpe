@@ -265,9 +265,139 @@ static void test_latency(void)
     munmap(s, sizeof *s);
 }
 
+static easempe_surface_event post_event(int kind, int x, int32_t value, uint16_t flags, uint64_t time_ns)
+{
+    easempe_surface_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = (uint8_t)kind;
+    ev.touch = 3;
+    ev.x = (uint8_t)x;
+    ev.value = value;
+    ev.flags = flags;
+    ev.time_ns = time_ns;
+    return ev;
+}
+
+/* The host's events for the other parts (buttons, knobs, rings) posted to the engine: in order
+ * with the touches, the held buttons and ring keys written before, released with the grid; the
+ * device's touches outside the grid rect come as samples without the GRID flag */
+static void test_post(void)
+{
+    easempe_surface *s = client();
+    easempe *e = engine();
+    easempe_transform t;  /* the grid: the right half of a 1600 x 800 screen */
+    easempe_transform_init(&t);
+    t.screen_width = 1600;
+    t.screen_height = 800;
+    t.grid_x = 800;
+    t.grid_width = 800;
+    t.grid_height = 800;
+    easempe_set_transform(e, &t);
+    easempe_set_device_input(e, 1);
+    easempe_set_sampling(e, 1);
+    easempe_remote_grid g;
+    easempe_remote_grid_init(&g);
+    g.cols = g.rows = 8;
+    easempe_surface_event p = post_event(EASEMPE_EV_BUTTON, 0, 1, 0, 1);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);  /* no grid yet: dropped */
+    easempe_sync(e);
+    CHECK_EQ(s->ring.head, 0);
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), 0);
+
+    frame(e, 20000000, 9, 850, 50);  /* key (0, 0) */
+    p = post_event(EASEMPE_EV_BUTTON, 0, 1, 0, 111);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);
+    p = post_event(EASEMPE_EV_ENC_KEY, 1, 1, 0, 222);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);
+    p = post_event(EASEMPE_EV_KNOB, 2, -3, EASEMPE_EV_F_FINE, 333);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);
+    p = post_event(EASEMPE_EV_ENC, 3, 40, 0, 444);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);
+    p = post_event(EASEMPE_EV_BUTTON, 2, 1, 0, 555);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);
+    frame(e, 20100000, -1, 0, 0);
+    easempe_sync(e);
+    CHECK_EQ(easempe_surface_buttons_held_mask(s), 5);
+    CHECK_EQ(s->held.ring_keys, 2);
+    easempe_surface_event evs[16];
+    int n = pop(s, evs, 16);
+    CHECK_EQ(n, 7);
+    int want[7][3] = {{EASEMPE_EV_KEY, 0, 1}, {EASEMPE_EV_BUTTON, 0, 1}, {EASEMPE_EV_ENC_KEY, 1, 1},
+                      {EASEMPE_EV_KNOB, 2, -3}, {EASEMPE_EV_ENC, 3, 40}, {EASEMPE_EV_BUTTON, 2, 1},
+                      {EASEMPE_EV_KEY, 0, 0}};
+    for (int i = 0; i < n && i < 7; i++) {
+        CHECK_EQ(evs[i].kind, want[i][0]);
+        CHECK_EQ(evs[i].x, want[i][1]);
+        CHECK_EQ(evs[i].value, want[i][2]);
+    }
+    CHECK_EQ(evs[1].time_ns, 111);
+    CHECK_EQ(evs[1].touch, 3);
+    CHECK_EQ(evs[3].flags, EASEMPE_EV_F_FINE);
+
+    /* the button up: its mask bit first */
+    p = post_event(EASEMPE_EV_BUTTON, 0, 0, 0, 666);
+    easempe_remote_grid_post(e, &p);
+    easempe_sync(e);
+    CHECK_EQ(easempe_surface_buttons_held_mask(s), 4);
+    CHECK_EQ(pop(s, evs, 16), 1);
+
+    /* a touch on the left half (outside the grid rect): a sample without GRID, no key */
+    easempe_sample smp[16];
+    easempe_read_samples(e, smp, 16);  /* the ones before */
+    frame(e, 21000000, 10, 400, 400);
+    frame(e, 21010000, -2, 420, 400);
+    frame(e, 21020000, -1, 0, 0);
+    frame(e, 21100000, 11, 1200, 400);  /* and one on the grid */
+    frame(e, 21110000, -1, 0, 0);
+    easempe_sync(e);
+    size_t ns = easempe_read_samples(e, smp, 16);
+    CHECK_EQ(ns, 5);
+    for (size_t i = 0; i < ns; i++) {
+        int on_grid = smp[i].id == 11;
+        CHECK_EQ((smp[i].flags & EASEMPE_SAMPLE_GRID) != 0, on_grid);
+        CHECK((smp[i].flags & EASEMPE_SAMPLE_POSITION) || smp[i].kind == EASEMPE_UP);
+    }
+    CHECK(smp[0].x < 0);
+    CHECK_EQ(pop(s, evs, 16), 2);  /* the grid touch's key down and up only */
+
+    /* the release: the ring key and the button count (EV_RESET), their held words cleared */
+    easempe_remote_grid_release(e);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 1);
+    CHECK_EQ(evs[0].kind, EASEMPE_EV_RESET);
+    CHECK_EQ(easempe_surface_buttons_held_mask(s), 0);
+    CHECK_EQ(s->held.ring_keys, 0);
+    easempe_remote_grid_release(e);  /* nothing held: no RESET */
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 0);
+
+    /* the arguments */
+    CHECK_EQ(easempe_remote_grid_post(e, NULL), -EINVAL);
+    int bad[][3] = {{EASEMPE_EV_KEY, 0, 1}, {EASEMPE_EV_KEY_MOVE, 0, 0}, {EASEMPE_EV_RESET, 0, 0},
+                    {EASEMPE_EV_NONE, 0, 0}, {EASEMPE_EV_BUTTON, 8, 1}, {EASEMPE_EV_BUTTON, 0, 2},
+                    {EASEMPE_EV_KNOB, 8, 1}, {EASEMPE_EV_ENC, 4, 1}, {EASEMPE_EV_ENC_KEY, 4, 1},
+                    {EASEMPE_EV_ENC_KEY, 0, -1}, {99, 0, 0}};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        p = post_event(bad[i][0], bad[i][1], bad[i][2], 0, 1);
+        CHECK_EQ(easempe_remote_grid_post(e, &p), -EINVAL);
+    }
+
+    /* the grid's end releases the posted ones too */
+    p = post_event(EASEMPE_EV_BUTTON, 1, 1, 0, 777);
+    easempe_remote_grid_post(e, &p);
+    easempe_set_remote_grid(e, NULL, 0, NULL);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 2);
+    CHECK_EQ(evs[1].kind, EASEMPE_EV_RESET);
+    CHECK_EQ(easempe_surface_buttons_held_mask(s), 0);
+    easempe_destroy(e);
+    munmap(s, sizeof *s);
+}
+
 int main(void)
 {
     test_device_keys();
+    test_post();
     test_arguments();
     test_latency();
     printf("%d checks, %d failures\n", checks, failures);

@@ -264,7 +264,7 @@ enum {
 #define EASEMPE_EV_F_FINE (1u << 2) /* ENC, KNOB: turned with the fine modifier (already scaled) */
 #define EASEMPE_EV_NO_TOUCH 0xffu   /* touch: not from a finger (a script, the mouse) */
 
-typedef struct {
+typedef struct easempe_surface_event { /* tagged: easempe.h declares it (easempe_remote_grid_post) */
     uint64_t time_ns;             /*  0 CLOCK_MONOTONIC (the touch's evdev time) */
     uint8_t kind;                 /*  8 EASEMPE_EV_* */
     uint8_t touch;                /*  9 the finger (0-254) that made it, EASEMPE_EV_NO_TOUCH */
