@@ -5,6 +5,7 @@
 MultiPointTouchArea reach the instrument, a scripted run writes a screenshot."""
 
 import os
+import time
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class SurfaceTest(unittest.TestCase):
+    def lit(self, pad, state, ms=1000):
+        """Wait until the bridge's timer (16 ms, later on a busy machine) shows the pad's state."""
+        deadline = time.monotonic() + ms / 1000
+        while self.bridge.padLit(pad) != state and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertEqual(self.bridge.padLit(pad), state)
+
     @classmethod
     def setUpClass(cls):
         cls.app = QGuiApplication.instance() or QGuiApplication([])
@@ -145,7 +153,7 @@ class SurfaceTest(unittest.TestCase):
         QTest.touchEvent(self.window, device).press(0, self.pad_point(5)).commit()
         QTest.qWait(40)
         self.assertEqual(self.notes_on(), [(1, 41)])
-        self.assertEqual(self.bridge.padLit(5), "held")
+        self.lit(5, "held")
         self.assertLess(self.instrument.touches[0].distance, 0.05)
         QTest.touchEvent(self.window, device).release(0, self.pad_point(5)).commit()
         QTest.qWait(20)
@@ -246,7 +254,7 @@ class SurfaceTest(unittest.TestCase):
             QTest.touchEvent(self.window, device).press(0, self.pad_point(7)).commit()  # the right middle finger
             QTest.qWait(40)
             self.assertEqual(self.notes_on(), [(1, 60)])
-            self.assertEqual(self.bridge.padLit(7), "held")
+            self.lit(7, "held")
             QTest.touchEvent(self.window, device).release(0, self.pad_point(7)).commit()
             QTest.qWait(20)
             self.sent.clear()
@@ -294,7 +302,7 @@ class SurfaceTest(unittest.TestCase):
             QTest.touchEvent(self.window, device).press(0, self.pad_point(19)).commit()  # the feather D
             QTest.qWait(40)
             self.assertEqual(self.notes_on(), [(1, 50)])
-            self.assertEqual(self.bridge.padLit(19), "held")
+            self.lit(19, "held")
             QTest.touchEvent(self.window, device).release(0, self.pad_point(19)).commit()
             QTest.qWait(20)
             self.sent.clear()
@@ -348,8 +356,8 @@ class SurfaceTest(unittest.TestCase):
             self.assertEqual(self.bridge.litRevision, lit_revision)
             QTest.touchEvent(self.window, device).release(0, p + QPoint(0, 10)).commit()
             QTest.qWait(40)
+            self.lit(19, "")
             self.assertGreater(self.bridge.litRevision, lit_revision)
-            self.assertEqual(self.bridge.padLit(19), "")
             panel = self.window.findChild(QtQuick.QQuickItem, "thunderPanel")
             self.assertTrue(panel.isVisible())
             surface.setProperty("showPanel", False)
