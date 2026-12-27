@@ -292,13 +292,17 @@ def _top(w: float, h: float, p: Parts, rings_at: str, m: "Mins") -> Layout | Non
             return None
     if p.grid:
         cols, grows = p.grid
-        grid, k = _keys(Rect(area.x, area.y, area.w, area.h), cols, grows)
-        if rings_at != "below":
-            grid = Rect(grid.x, area.y, grid.w, grid.h)  # under the strip; the rest left below
+        grid, k = _keys(area, cols, grows)
+        grid = Rect(grid.x, area.y, grid.w, grid.h)  # under the strip
         key = grid
+        if outside is not None and rings_at == "below":  # the rings right under the grid
+            dy = grid.y + grid.h + MARGIN - arc.y
+            arc = _shift_y(arc, dy)
+            rings = [Circle(c.x, c.y + dy, c.r) for c in rings]
     lay = Layout(w, h, key, grid, k, screen, ctrl, buttons, knobs, arc, rings, "top")
-    if grid is not None and rings_at == "strip":
-        _move(lay, 0, round((h - (grid.y + grid.h)) / 2))  # the strip and the grid centred
+    if grid is not None and rings_at in ("strip", "below"):  # the stack centred in the height
+        bottom = arc.y + arc.h if rings_at == "below" else grid.y + grid.h
+        _move(lay, 0, max(0, round((h - bottom) / 2)))
     return lay
 
 
@@ -375,12 +379,16 @@ def _side(w: float, h: float, p: Parts, rings_at: str, m: "Mins") -> Layout | No
     if p.grid:
         cols, grows = p.grid
         grid, k = _keys(area, cols, grows)
-        if rings_at != "right":
-            grid = Rect(area.x, grid.y, grid.w, grid.h)  # next to the strip; the rest left right
+        grid = Rect(area.x, grid.y, grid.w, grid.h)  # next to the strip
         key = grid
+        if outside is not None and rings_at == "right":  # the rings right of the grid
+            dx = grid.x + grid.w + MARGIN - arc.x
+            arc = _shift(arc, dx)
+            rings = [Circle(c.x + dx, c.y, c.r) for c in rings]
     lay = Layout(w, h, key, grid, k, screen, ctrl, buttons, knobs, arc, rings, "side")
-    if grid is not None and rings_at == "strip":
-        _move(lay, round((w - (grid.x + grid.w)) / 2), 0)
+    if grid is not None and rings_at in ("strip", "right"):  # the row centred in the width
+        right_end = arc.x + arc.w if rings_at == "right" else grid.x + grid.w
+        _move(lay, max(0, round((w - right_end) / 2)), 0)
     if ctrl is not None or screen is not None:  # the strip's content centred in its height
         bottom = max(r.y + r.h for r in (screen, ctrl, arc if strip_rings else None) if r is not None)
         dy = max(0, round((h - bottom) / 2))
