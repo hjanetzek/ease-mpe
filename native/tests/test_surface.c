@@ -18,11 +18,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "easempe_surface.h"
@@ -540,11 +542,13 @@ static void test_display(void)
     free(s);
 }
 
-/* two threads: the client publishes DISPLAY_FRAMES frames of varying size as fast as it can
+/* two threads: the client publishes frames of varying size as fast as it can (see below for how many)
  * (one copy each, from 16 prepared patterns), the host copies the latest one over and over; no
  * torn copy is accepted (frame k is every byte DISPLAY_BYTE(k): frames k and k + 2 share a
  * buffer and differ in every byte, and in length) */
 #define DISPLAY_FRAMES 200000
+#define DISPLAY_READS 100
+#define DISPLAY_SECONDS 30
 #define DISPLAY_BYTE(k) ((uint8_t)(((k) & 15u) * 16u + 3u))
 
 static int display_done, display_bad, display_busy, display_reads, display_backwards;
@@ -569,7 +573,7 @@ static void *display_reader(void *arg)
         if (f < last)
             display_backwards++;
         last = f;
-        display_reads++;
+        __atomic_fetch_add(&display_reads, 1, __ATOMIC_RELAXED);
     }
     return NULL;
 }
@@ -582,16 +586,32 @@ static void test_display_threads(void)
         memset(in[t], DISPLAY_BYTE(t), sizeof in[t]);
     pthread_t reader;
     pthread_create(&reader, NULL, display_reader, s);
-    for (uint32_t k = 1; k <= DISPLAY_FRAMES; k++)
+    /* at least DISPLAY_FRAMES frames, and on until the host has taken DISPLAY_READS copies: a busy
+     * machine (a CI runner) may let the writer overtake nearly every read, so past DISPLAY_FRAMES
+     * the writer yields now and then; at most DISPLAY_SECONDS */
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint32_t k = 0;
+    for (;;) {
+        k++;
         easempe_surface_display_publish(s, in[k & 15u], frame_length(k));
+        if (k < DISPLAY_FRAMES || (k & 255u))
+            continue;
+        if (__atomic_load_n(&display_reads, __ATOMIC_RELAXED) >= DISPLAY_READS)
+            break;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if (t.tv_sec - t0.tv_sec >= DISPLAY_SECONDS)
+            break;
+        sched_yield();
+    }
     __atomic_store_n(&display_done, 1, __ATOMIC_RELEASE);
     pthread_join(reader, NULL);
     CHECK_EQ(display_bad, 0);
     CHECK_EQ(display_backwards, 0);
-    CHECK(display_reads > 100);
-    CHECK_EQ(easempe_surface_display_frame(s), DISPLAY_FRAMES);
-    printf("display: %d frames published, %d copies taken, %d reads overtaken every time\n", DISPLAY_FRAMES,
-           display_reads, display_busy);
+    CHECK(display_reads >= DISPLAY_READS);
+    CHECK_EQ(easempe_surface_display_frame(s), k);
+    printf("display: %u frames published, %d copies taken, %d reads overtaken every time\n", k, display_reads,
+           display_busy);
     free(s);
 }
 
