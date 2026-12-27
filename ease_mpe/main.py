@@ -325,6 +325,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the touch panel's rotation relative to the screen, clockwise")
     n.add_argument("--flip-x", action="store_true", help="mirror the touch X")
     n.add_argument("--flip-y", action="store_true", help="mirror the touch Y")
+    n.add_argument("--no-input-gate", action="store_true",
+                   help="the touch device plays also while the window isn't active or its niri workspace isn't "
+                        "shown (a kiosk where the app is the only window; doc/NATIVE.md \"The input gate\")")
     n.add_argument("--calibration", default=None, metavar="'A B C D E F'",
                    help="a libinput calibration matrix (LIBINPUT_CALIBRATION_MATRIX)")
     r = p.add_argument_group("runs and tests")
@@ -767,6 +770,37 @@ def start_screen_fit(app, window, bridge, loop):
     return fit
 
 
+def start_input_gate(app, window, bridge, loop, enabled: bool = True):
+    """With the native engine reading a touch device: its touches play only while the window is
+    shown and active (inputgate.py; Qt's window state, and niri's event stream under niri). The
+    gate (InputGate, with ``close()``), None without a device."""
+    engine = bridge.instrument.native
+    if engine is None or not engine.device:
+        return None
+    from PySide6.QtGui import QWindow
+
+    from .inputgate import InputGate, NiriFocusWatcher
+    from .screenfit import niri_socket
+    gate = InputGate(bridge.instrument.set_input_active, loop.call_later, enabled=enabled)
+
+    def qt_changed(*_):
+        try:
+            hidden = not window.isVisible() or window.visibility() in (QWindow.Hidden, QWindow.Minimized)
+            active = window.isActive()
+        except RuntimeError:  # the window is going away (the end)
+            return
+        gate.set_qt(active, hidden)
+
+    window.activeChanged.connect(qt_changed)
+    window.visibilityChanged.connect(qt_changed)
+    qt_changed()
+    path = niri_socket()
+    if enabled and path:
+        gate.watcher = NiriFocusWatcher(path, lambda active, reason: loop.post(lambda: gate.set_niri(active, reason)),
+                                        app_id=app.desktopFileName(), log=bridge.log).start()
+    return gate
+
+
 def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
     from PySide6.QtCore import QTimer, QUrl
     from PySide6.QtQml import QQmlApplicationEngine
@@ -790,6 +824,7 @@ def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
     if args.fullscreen:
         window.showFullScreen()
     fit = start_screen_fit(app, window, bridge, loop)
+    gate = start_input_gate(app, window, bridge, loop, enabled=not args.no_input_gate)
 
     def grab(path: str) -> None:
         window.grabWindow().save(path)
@@ -822,6 +857,8 @@ def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
         return app.exec()
     finally:
         session.finish()
+        if gate is not None:
+            gate.close()
         cleanup()
 
 

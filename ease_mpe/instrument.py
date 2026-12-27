@@ -31,10 +31,13 @@ Expression (doc/ARCHITECTURE.md "Expression"):
 The host's API (doc/EMBEDDING.md): ``Instrument(output, settings)``; ``touch(event)`` (or a
 ``TouchSource`` connected to it); ``apply_settings(**changes)``, ``apply_channel_mode(dict)``;
 ``output`` (swappable at runtime); ``to_dict()`` / ``from_dict()``; ``add_listener(fn)`` for
-change notifications ("cells", "touches", "settings", "midi", "output", "playable", "calibration");
+change notifications ("cells", "touches", "settings", "midi", "output", "playable", "calibration",
+"input");
 ``playable``
 (False: no engine takes the notes, the grid plays silently); ``attach_native(engine)``: the native
-realtime path (native.py, doc/NATIVE.md) plays instead, fed with this instrument's table. Every
+realtime path (native.py, doc/NATIVE.md) plays instead, fed with this instrument's table;
+``set_input_active(active, reason)``: the input gate (the device's touches play only while the
+surface is shown and has the focus, doc/NATIVE.md "The input gate"). Every
 public method takes
 the instrument's lock, so the instrument may be driven from the UI thread or another one; the
 listeners and the output are called on the thread that made the change, with the lock held.
@@ -146,7 +149,8 @@ class Instrument:
         self.settings = settings or Settings()
         self.listeners: list[Listener] = []
         """Called with what changed: "cells" (the layout), "touches", "settings", "midi",
-        "output", "playable" (playable changed), "calibration" (the hands' calibration)."""
+        "output", "playable" (playable changed), "calibration" (the hands' calibration), "input"
+        (the input gate or the device input: input_paused, input_reason)."""
         self.monitor: Callable[[bytes, str], None] | None = None
         """Called with every message sent and its description (the MIDI monitor)."""
         self.velocity_curve: VelocityCurve | None = None
@@ -171,6 +175,12 @@ class Instrument:
         self.calibration_note = ""
         """The last calibration's outcome for the status line ("" none)."""
         self._native_enabled = True
+        self._device_input = True
+        self._input_active = True
+        self.input_reason = ""
+        """Why the input is paused (set_input_active), "" while active."""
+        self._device_down: set = set()
+        self._gate_ignored: set = set()
         self.clock: Callable[[], float] = time.monotonic
         """The calibration's clock (seconds; tests replace it)."""
         self._output = as_output(output)
@@ -223,15 +233,31 @@ class Instrument:
     def _engine_state(self, force: bool = False) -> None:
         """The native engine is quiet while a calibration runs or the remote grid is shown (it
         only records its touches, for those; on the remote grid it writes the key events itself,
-        ``grid_engine``); after that, or with ``force`` (set_native_enabled), it plays as the
-        screen says."""
+        ``grid_engine``) and while the input gate pauses it (input_paused); after that, or with
+        ``force`` (set_native_enabled), it plays as the screen says. The device's touches play
+        while the host wants them (set_device_input) and the gate is open: closing, the engine is
+        disabled first (its held notes end with the rest values, new touches are ignored), then
+        the device input goes off (the remote grid's device touches go up); opening, the other
+        way round (fingers already down are ignored until they lift)."""
         quiet = self.calibration is not None or self.remote_grid
+        off = quiet or self.input_paused
+        device = self._device_input and self._input_active
         self.native.set_sampling(self._sampling or quiet)
-        if quiet:
-            self.native.enable(False)
-        elif force or self._engine_quiet:
-            self.native.enable(self._native_enabled)
-        self._engine_quiet = quiet
+
+        def enable():
+            if off:
+                self.native.enable(False)
+            elif force or self._engine_quiet:
+                self.native.enable(self._native_enabled)
+        if device:
+            if not self.native.device_input:
+                self.native.set_device_input(True)
+            enable()
+        else:
+            enable()
+            if self.native.device_input:
+                self.native.set_device_input(False)
+        self._engine_quiet = off
         self._grid_native()
 
     @property
@@ -366,6 +392,84 @@ class Instrument:
         self._changed("calibration")
         self._changed("settings")
 
+    # The input gate (doc/NATIVE.md "The input gate")
+
+    def set_device_input(self, on: bool) -> None:
+        """Whether the native engine's touch device plays (default on; off: the Qt touch
+        fallback, screenfit.py), as far as the input gate lets it."""
+        with self.lock:
+            if bool(on) == self._device_input:
+                return
+            self._device_input = bool(on)
+            if self.native is not None:
+                self._engine_state(force=True)
+            self._changed("input")
+
+    @property
+    def device_input(self) -> bool:
+        """The host wants the device's touches (set_device_input), whatever the gate says."""
+        return self._device_input
+
+    def set_input_active(self, active: bool, reason: str = "") -> None:
+        """The input gate: the surface is shown and has the focus (True), or not (False, with
+        the reason for the status line, e.g. "window not active"). The native engine reads its
+        touch device past the compositor, so while inactive the device's touches must not play:
+        its held notes end (Note Offs, then the rest values), the remote grid's device touches go
+        up, the calibration and the touch samples (the debug view) get no device touches, and
+        nothing new plays until active again; then fingers already down are ignored until they
+        lift. While paused (input_paused: the native engine attached and its device wanted,
+        set_device_input) the engine plays nothing, also not the touches given to ``touch``; in
+        the Qt touch fallback (set_device_input(False)) and on the Python path the gate changes
+        nothing (the compositor routes Qt's touches to the shown window only)."""
+        with self.lock:
+            active = bool(active)
+            reason = "" if active else (reason or "inactive")
+            if active == self._input_active and reason == self.input_reason:
+                return
+            closing = self._input_active and not active
+            self._input_active = active
+            self.input_reason = reason
+            if closing:
+                self._gate_ignored |= self._device_down
+                if self.calibration is not None:
+                    for key in [k for k in self.calibration.touches if isinstance(k, tuple) and k[0]]:
+                        self._calibration_touch(CANCEL, key, None, None)
+            if self.native is not None:
+                self._engine_state(force=True)
+            self._changed("input")
+
+    @property
+    def input_active(self) -> bool:
+        return self._input_active
+
+    @property
+    def input_paused(self) -> bool:
+        """The gate holds the native engine back now: attached, its device's touches wanted
+        (set_device_input) and the gate closed (set_input_active)."""
+        return not self._input_active and self.native is not None and self._device_input
+
+    def _gate(self, samples: list[dict]) -> list[dict]:
+        """The native engine's samples through the gate: while closed, the device's downs and
+        moves are left out (its ups pass: the engine's own release of the device touches), and
+        a device touch down while closed stays left out until it lifts."""
+        out = []
+        for smp in samples:
+            if not smp["device"]:
+                out.append(smp)
+                continue
+            key = (True, smp["id"])
+            if smp["kind"] in (UP, CANCEL):
+                self._device_down.discard(key)
+                self._gate_ignored.discard(key)
+                out.append(smp)
+                continue
+            self._device_down.add(key)
+            if not self._input_active:
+                self._gate_ignored.add(key)
+            if key not in self._gate_ignored:
+                out.append(smp)
+        return out
+
     def set_native_enabled(self, enabled: bool) -> None:
         """The native engine plays (the screen is shown and on top); while calibrating it stays off
         and takes this when the calibration ends."""
@@ -377,7 +481,7 @@ class Instrument:
     def _drain_native(self) -> None:
         """The native engine's samples: to the calibration (while it runs) and, while sampling, kept
         for read_samples (one reader of the engine's ring: this)."""
-        samples = self.native.read_samples()
+        samples = self._gate(self.native.read_samples())
         if self.remote_grid:
             self._grid_samples(samples)
         if self.calibration is not None:
@@ -420,6 +524,8 @@ class Instrument:
             self.native = engine
             self._native_seq = -1
             self._engine_quiet = False
+            self._device_down.clear()
+            self._gate_ignored.clear()
             engine.set_table(self.grid, self.settings, self.pads, self.glide)
             self._engine_state()
             if send_config:

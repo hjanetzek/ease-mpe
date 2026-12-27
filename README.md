@@ -616,7 +616,12 @@ from SSH"):
 
 With `--native-device` the window must cover the screen: if the compositor didn't make it
 fullscreen, the app asks niri (its IPC), else maps the touches through the window or falls back
-to Qt's touch input, with a note in the status line (doc/NATIVE.md "Fullscreen").
+to Qt's touch input, with a note in the status line (doc/NATIVE.md "Fullscreen"). evdev reads
+the touchscreen past the compositor, so the device plays only while the window is active and,
+under niri, on the shown workspace (niri's event stream): on another workspace, or with another
+window focused, the held notes end and the status line says "Input paused (workspace not
+shown)" or the like; `--no-input-gate` turns that off for a kiosk where the app is the only
+window (doc/NATIVE.md "The input gate").
 
 To keep it running across session restarts (e.g. zynthian's niri kiosk on the Duet), there is a
 user service in `tools/session/`. `ease-mpe-keeper` checks every 3 s: if niri runs and ease-mpe

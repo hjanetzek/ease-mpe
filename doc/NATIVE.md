@@ -542,6 +542,48 @@ When the window covers the screen again, the device plays again (fingers already
 until they lift). Tests: `tests/test_screenfit.py` (a fake niri socket),
 `tests/test_native.py` `ScreenFitBridgeTest`.
 
+### The input gate (`ease_mpe/inputgate.py`, `Instrument.set_input_active`)
+
+evdev has no notion of windows: without a grab the engine reads every touch, also those meant
+for another window or another niri workspace (zynthian on workspace 1, ease-mpe fullscreen on
+workspace 2: ease-mpe went on playing from zynthian's touches). So the device plays only while
+the window is shown and active:
+
+- **Qt:** the window's `active` and `visibility` (hidden or minimized: closed). Under niri,
+  touching another window moves the focus there, so ease-mpe goes inactive.
+- **niri** (`NIRI_SOCKET`): a background thread follows niri's IPC **event stream** (the request
+  `"EventStream"`; `WorkspacesChanged`, `WorkspaceActivated`, `WindowsChanged`,
+  `WindowOpenedOrChanged`, `WindowClosed`, `WindowFocusChanged`, `OverviewOpenedOrClosed`) and
+  decides: our window (by PID, else the only one with the app id `ease-mpe`) has the focus, its
+  workspace is the active one of its output, and the overview is closed. That also covers
+  workspace switches by gesture or key, without a touch of ours, and an activation state a
+  client may keep while its workspace is hidden.
+- The two are **ANDed**: closed when either says so, with its reason ("window not active",
+  "window hidden", "workspace not shown", "another window has the focus", "niri overview open").
+  While niri can't tell (not running, the socket gone after a niri restart, our window not
+  found) Qt alone decides; the thread connects again every second (to the same `NIRI_SOCKET`: a
+  new niri also means a new Wayland connection, i.e. a new app).
+- **Debounce:** closing waits 50 ms (activation flickers during a fullscreen toggle must not cut
+  the notes); opening is immediate.
+
+What closing does (`Instrument.set_input_active(False, reason)`, also the host API, EMBEDDING.md):
+`easempe_enable(engine, 0)` first (every held note ends: its Note Off, then the rest values,
+"What is sent"; new device touches are ignored), then `easempe_set_device_input(engine, 0)`
+(the remote grid's device touches go up as key events; the grid is also hidden, Main.qml, which
+sends `EV_RESET` if a key was still held; nothing more reaches its ring). The hands' calibration
+loses its device touches (a CANCEL each) and gets none while closed, and the touch debug view's
+samples leave out the device's downs and moves (ups pass). Opening: device input on, then
+enabled; fingers down meanwhile are ignored until they lift (by the engine, and by the samples
+for the calibration and the debug view). The status line shows "Input paused (reason)". The gate
+holds the engine back only while the device's touches are wanted: in the Qt touch fallback
+(screen fit `MODE_QT`) the compositor routes Qt's touches and the gate changes nothing; without
+a touch device the app doesn't start it.
+
+`--no-input-gate`: the gate stays open (a kiosk where the app is the only window). Tests:
+`tests/test_inputgate.py` (a fake niri event stream with focus and workspace sequences and a
+restart; the debounce; the engine: the release with the rest values, nothing while closed, a
+finger across the reopening; the samples, the calibration, the remote grid; the window offscreen).
+
 ### Starting it from SSH (`ease-mpe-session`)
 
 A program started from an SSH shell dies with the session unless detached, lacks the session's
@@ -707,7 +749,14 @@ def show(self, chain):
 
 def hide(self, chain):
     self.engine.enable(False)       # releases everything (see "What is sent")
+
+def focus_changed(self, shown):     # the grid shown in zynthian's window, which has the focus
+    self.instrument.set_input_active(shown, "zynthian: grid not in front")
 ```
+
+- **The input gate** ("The input gate"): evdev reads past the compositor, so when another window
+  or workspace is shown, `Instrument.set_input_active(False, reason)` holds the device's touches
+  back (the held notes end; fingers down meanwhile are ignored until they lift).
 
 - **The port** is an MPE input device for zynthian, routed like a hardware controller in MULTI
   mode (the channels are kept): zynthian's side (the electra-engine session) adds a device entry

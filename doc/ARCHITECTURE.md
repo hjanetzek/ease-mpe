@@ -64,6 +64,7 @@ window drives.
 | `app_settings.py` | the standalone app's saved settings (`~/.config/ease-mpe/settings.json`): load, the atomic write, `AutoSave` (debounced on the settings changes); not used by hosts |
 | `ctl.py` | `ease-mpe-ctl`: one command to a running instance's control socket (`--control auto`) |
 | `screenfit.py` | the window must cover the screen while evdev plays: niri's IPC client (`NiriIpc`), `ScreenFit` (ask niri for fullscreen, else map through the window or fall back to Qt's touches) |
+| `inputgate.py` | the input gate: evdev plays only while the window is active and shown (`InputGate`: Qt's window state ANDed with niri's event stream, `NiriFocusWatcher`; debounced; `Instrument.set_input_active`) |
 | `session.py` | `ease-mpe-session`: start in the running session (niri spawn, `systemd-run --user`, setsid), the pid file, `--status` |
 | `touch_probe.py` | `ease-mpe-touch-probe`: what a touchscreen reports through evdev |
 | `touchdebug.py` | the touch debug view's model (Qt-free): the history per finger (a column per value), statistics and histogram, the strike's and the settled value, the replay of a probe CSV through a silent copy of the instrument |

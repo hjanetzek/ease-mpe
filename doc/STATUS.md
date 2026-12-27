@@ -1,6 +1,15 @@
 # ease-mpe: status
 
-**Where to pick up (2026-12-26):**
+**Where to pick up (2026-12-27):**
+- **Input gate** (branch `input-gate`; NATIVE.md "The input gate"): on the Duet under niri,
+  ease-mpe fullscreen on another workspace kept playing from touches meant for zynthian (evdev
+  past the compositor). Now the device plays only while the window is active (Qt) and, under
+  niri, focused on its output's active workspace with the overview closed (niri's event stream
+  in a thread; a niri restart falls back to Qt and reconnects); closing is debounced 50 ms,
+  releases the held notes with the rest values, lifts the remote grid's keys and keeps the
+  calibration and the debug view's samples free of device touches; fingers down across the
+  reopening wait until they lift. Status line "Input paused (reason)", `--no-input-gate`, host
+  API `Instrument.set_input_active(active, reason)`. No C change. **Not yet seen on the Duet.**
 - **Remote grid** (branch `control-surface`, phase 2 of doc/CONTROL_SURFACE_PLAN.md):
   `--mode grid` hosts a client's monome-like grid through the shared memory of
   `easempe_surface.h`: discovery in `$EASEMPE_SURFACE_DIR` / `$XDG_RUNTIME_DIR/ease-mpe`, the

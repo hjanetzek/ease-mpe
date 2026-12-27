@@ -48,7 +48,7 @@ engine.addImportPath(ease_mpe.qml_import_path())
 
 Importable without PySide6; `tests/test_no_qt.py` imports every core module and plays a note with
 PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `instrument`,
-`settings`, `touch`, `control`, `loop`, `state`, `alsa_seq`, `main`, `touch_probe`. Only
+`settings`, `touch`, `control`, `loop`, `state`, `alsa_seq`, `main`, `touch_probe`, `screenfit`, `inputgate`. Only
 `qt_bridge` needs Qt (and `loop.QtLoop`, which imports it when made).
 
 ### `Instrument`
@@ -66,8 +66,10 @@ PySide6 blocked. Modules: `scaler`, `mapper`, `voices`, `mpe_out`, `output`, `in
 | `apply_channel_mode(info, avoid_shared=True, **more)` | zynthian's `mpe_input_mode(chain)` dict as it is ("zynthian's channel modes" below); `more`: other settings in the same change, e.g. `send_config=False` |
 | `playable` | False when no MIDI goes out (channel mode with `channel` None: no engine takes the notes); the grid still plays and lights; listeners get `"playable"` when it changes |
 | `to_dict()` / `from_dict(state)` | the versioned state (below) |
-| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"`, `"calibration"` |
+| `add_listener(fn)` / `remove_listener(fn)` | `fn(what)`, what: `"cells"` (the layout), `"settings"`, `"touches"`, `"midi"`, `"output"`, `"playable"`, `"calibration"`, `"input"` |
 | `start_calibration(hand)`, `cancel_calibration()`, `reset_calibration()`, `calibration_info()` | the hands' calibration (README "Hands"): nothing plays while it runs; `poll()` advances it (call it at the frame rate); `set_surface_mm(height)` gives the surface's height in mm, `set_native_enabled(on)` the native engine's on state (kept off while calibrating) |
+| `set_input_active(active, reason="")`, `input_active`, `input_paused`, `input_reason` | the input gate (NATIVE.md "The input gate"): False while the surface isn't shown or its window hasn't the focus (another window, another workspace), with the reason for the status line. The native engine reads its touch device past the compositor, so while paused (`input_paused`: an engine attached, its device wanted, the gate closed) it plays nothing: its held notes end (Note Offs, then the rest values), the remote grid's device touches go up, the calibration and the touch samples get no device touches; active again, fingers down meanwhile are ignored until they lift. Listeners get `"input"`. The standalone app drives it from Qt's window state and niri's event stream (`inputgate.py`); a host showing the grid in its own window calls it on its own focus and page changes |
+| `set_device_input(on)`, `device_input` | the native engine's touch device plays (default on); off: the host's own touches (`touch`) play instead (the Qt touch fallback, `screenfit.py`); the gate changes nothing then |
 | `select_preset(n)` | the thunder layout's preset 1..9 (`thunder_preset` with its MIDI mode; README "Thunder layout"); the programmer's bar and a key 1..9 do the same, also with the native engine (`poll()` picks it up) |
 | `velocity_curve` | hook: `fn(touch_down_event, fixed_velocity) -> velocity` (clamped 1..127); None: the fixed `velocity` (or the mapped one, `velocity_source`) |
 | `set_sampling(on)` / `read_samples()` | the touch samples for a debug view (README "Touch debug and expression mapping"): every event's raw values and the expression it gave, as dicts; the native engine's ring while attached |
@@ -240,7 +242,8 @@ With `libeasempe` available (`ease_mpe.native.available()`), a host attaches a
 `native.NativeEngine` to the instrument (`instrument.attach_native(engine)`): the touches come
 from evdev on the library's thread, the MIDI goes to a JACK port, the instrument keeps computing
 the table and shows the engine's touches (`instrument.poll()` at the frame rate; the bridge's
-timer does it). Enable it only while the grid screen is on top. API, what is sent on
+timer does it). Enable it only while the grid screen is on top (`set_native_enabled`), and gate
+its device input by the window's focus (`set_input_active`, above). API, what is sent on
 enable/disable/reset, the JACK names and the zynthian sketch: [NATIVE.md](NATIVE.md).
 
 `release_all()` (also on settings changes, `stop()` and output swaps) sends the Note Offs, then

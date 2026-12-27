@@ -23,18 +23,20 @@ ApplicationWindow {
 
     EaseTheme { id: easeTheme }
 
-    // The native engine (doc/NATIVE.md): it plays while the window is shown and on top (with a
-    // touch device; without one, touches come from here and the scripts), and needs the grid's
-    // rect on the screen (fullscreen: window coordinates are screen coordinates)
-    readonly property bool playing: visible && (active || !ease.nativeInput) && !(ease.debug.visible && ease.debug.panel)
+    // The native engine (doc/NATIVE.md): it plays while the window is shown and the touch debug
+    // panel isn't, and needs the grid's rect on the screen (fullscreen: window coordinates are
+    // screen coordinates). Its touch device plays only while the window is active and, under
+    // niri, on the shown workspace: the input gate (ease_mpe/inputgate.py, ease.inputPaused)
+    readonly property bool playing: visible && !(ease.debug.visible && ease.debug.panel)
     onPlayingChanged: ease.setScreenActive(playing)
     // The playing surface: the keygrid, the pads (drums, handpan, hands, thunder) or the remote
     // grid (a client's keys: its key area)
     readonly property bool remote: ease.surface === "grid"
     readonly property bool pads: ease.surface !== "keygrid" && !remote
     readonly property Item playing_surface: remote ? remoteGrid.keyArea : pads ? padSurface : keyGrid
-    // The remote grid is shown (its client sees GRID_VISIBLE; hidden: every key up)
-    Binding { target: ease.grid; property: "visible"; value: window.playing && window.remote }
+    // The remote grid is shown (its client sees GRID_VISIBLE; hidden, also while the input gate
+    // pauses the device: every key up)
+    Binding { target: ease.grid; property: "visible"; value: window.playing && window.remote && !ease.inputPaused }
     function pushGeometry() {
         var item = playing_surface
         var p = item.mapToItem(null, 0, 0)

@@ -222,6 +222,9 @@ class EaseBridge(QObject):
         if "output" in dirty:
             self._push_transform()
             self.nativeChanged.emit()
+        if "input" in dirty:
+            self.nativeChanged.emit()
+            self.statusChanged.emit()
         if "cells" in dirty:
             self._rebuild_cells()
             self.layoutChanged.emit()
@@ -424,9 +427,16 @@ class EaseBridge(QObject):
     @Property(bool, notify=nativeChanged)
     def nativeInput(self):
         """True while the native engine reads a touch device and plays its touches: KeyGrid's own
-        input goes off (false in the Qt touch fallback, screenfit.MODE_QT)."""
+        input goes off (false in the Qt touch fallback, screenfit.MODE_QT; the input gate
+        doesn't change it: inputPaused)."""
         engine = self.instrument.native
-        return engine is not None and bool(engine.device) and engine.device_input
+        return engine is not None and bool(engine.device) and self.instrument.device_input
+
+    @Property(bool, notify=nativeChanged)
+    def inputPaused(self):
+        """The input gate holds the touch device's touches back (the window isn't active or not
+        shown: Instrument.input_paused); the status line says why."""
+        return self.instrument.input_paused
 
     def set_fit(self, mode: str, geometry, note: str) -> None:
         """The screen fit's decision (screenfit.ScreenFit): MODE_DEVICE (the window covers the
@@ -443,7 +453,7 @@ class EaseBridge(QObject):
             self._fit_screen = None
         engine = self.instrument.native
         if engine is not None and engine.device:
-            engine.set_device_input(mode != MODE_QT)
+            self.instrument.set_device_input(mode != MODE_QT)
         self._push_transform()
         if note:
             self.log(note)
@@ -667,6 +677,8 @@ class EaseBridge(QObject):
         parts = [self._midi_status, self.zoneText]
         if self.instrument.settings.surface == "grid":
             parts = [self._midi_status, f"Remote grid (no MIDI): {self._grid.statusText}"]
+        if self.instrument.input_paused:
+            parts.append(f"Input paused ({self.instrument.input_reason})")
         if self._fit_note:
             parts.append(self._fit_note)
         note = self._calibration.get("note")
