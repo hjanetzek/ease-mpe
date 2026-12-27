@@ -41,9 +41,9 @@ jobs:
 
   packages:
     needs: build-test
-    # Off until arch-builds and nura-builds have their ease-mpe-release receivers (then: drop "false &&").
-    # A push to main, or a run started by hand on main.
-    if: false && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    # a push to main, or a run started by hand on main (a published, older or docs-only commit is a
+    # green no-op there; the version comes from native/meson.build)
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - name: Dispatch ease-mpe-release to arch-builds and nura-builds
