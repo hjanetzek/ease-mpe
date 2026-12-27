@@ -1,0 +1,64 @@
+name: ci
+
+# libeasempe (meson, gcc and clang, warnings as errors) and the Python tests (offscreen Qt), in an
+# Arch container. After a push to main whose tests pass: the package builds of
+# hjanetzek/arch-builds and hjanetzek/nura-builds (ease-mpe-release, with the commit). Their runs:
+#   gh run list -R hjanetzek/arch-builds -w ease-mpe-release.yml --json displayTitle,databaseId
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Packages
+        run: |
+          pacman -Syu --noconfirm --needed git gcc clang meson ninja pkgconf jack2 alsa-lib \
+            python pyside6 qt6-declarative qt6-shadertools
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Build and test (gcc)
+        run: |
+          meson setup -Dwerror=true build-gcc native
+          ninja -C build-gcc
+          meson test -C build-gcc --print-errorlogs
+      - name: Build and test (clang)
+        run: |
+          CC=clang CXX=clang++ meson setup -Dwerror=true build-clang native
+          ninja -C build-clang
+          meson test -C build-clang --print-errorlogs
+      - name: Python tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          EASE_MPE_LIBRARY: ${{ github.workspace }}/build-gcc/libeasempe.so
+        run: python -m unittest discover -s tests -t .
+
+  packages:
+    needs: build-test
+    # Off until arch-builds and nura-builds have their ease-mpe-release receivers (then: drop "false &&").
+    # A push to main, or a run started by hand on main.
+    if: false && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dispatch ease-mpe-release to arch-builds and nura-builds
+        env:
+          ARCH_TOKEN: ${{ secrets.ARCH_DISPATCH_TOKEN }}
+          NURA_TOKEN: ${{ secrets.NURA_DISPATCH_TOKEN }}
+        run: |
+          body="{\"event_type\":\"ease-mpe-release\",\"client_payload\":{\"ref\":\"$GITHUB_SHA\"}}"
+          for target in "arch-builds:$ARCH_TOKEN" "nura-builds:$NURA_TOKEN"; do
+            repo=${target%%:*}
+            token=${target#*:}
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $token" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/hjanetzek/$repo/dispatches" -d "$body"
+            echo "dispatched ease-mpe-release $GITHUB_SHA to $repo"
+          done
