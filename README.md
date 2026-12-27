@@ -448,6 +448,13 @@ With the native engine on the device the engine writes the grid's keys (as befor
 other parts' events, which ease-mpe hands it (doc/NATIVE.md "The remote grid"); a touch outside
 the grid comes back from the engine as a sample and is played by the same code as a mouse click.
 
+**Scripted** (automated runs, e.g. a headless norns with `ease-mpe --mode grid --no-alsa
+--control PATH` offscreen): the control socket presses the client's keys (`cell`, and `tap` /
+`down` / `up` with a cell, the way a finger goes: sliding, the held keys, the native engine),
+presses and turns K1–K3, E1–E3 and the rings (`button`, `knob`, `ring`, `ring_key`), and `dump`
+has the surface's state (the client, the held keys and buttons, the LED levels and the rings, the
+display's frame); `screenshot_display` saves norns' screen as a PNG ("Control socket" below).
+
 ## Touch debug and expression mapping
 
 **The debug view** (key **D**, "Debug" in the settings bar, `--touch-debug [overlay|panel]`)
@@ -603,6 +610,54 @@ done:
 
 An optional `"req"` is echoed in the response (`"id"` is the touch id).
 
+**On the remote surface** (`--mode grid`; "The whole norns on one screen") the commands address
+the client's surface. Indices and keys are **0-based**: `button` 0 is K1 (as EV_BUTTON's x),
+`knob` 0 is E1, `ring` 0 the first ring; a key is x 0..cols−1 from the left, y 0..rows−1 from the
+top (the client's own coordinates).
+
+    {"cmd": "cell", "x": 3, "y": 4, "ms": 100}      the key 3,4 tapped: down, 100 ms (default 200), up
+    {"cmd": "cell", "x": 3, "y": 4, "down": true}   held (until "down": false); optional fx, fy, id
+    {"cmd": "tap", "cell": [3, 4]}  {"cmd": "down", "id": 1, "cell": [0, 0]}  {"cmd": "move", "id": 1, "cell": [1, 0]}
+    {"cmd": "down", "id": 2, "px": 640, "py": 90}   a point of the view in its pixels (the dump's "layout")
+    {"cmd": "button", "index": 1, "ms": 150}        K2 tapped; {"cmd": "button", "index": 0, "down": true} holds K1
+    {"cmd": "knob", "index": 2, "steps": 3, "fine": false}   E3 by 3 detents (+ clockwise): one EV_KNOB
+    {"cmd": "ring", "index": 0, "ticks": 128, "fine": false}  the first ring by 128 ticks (1024 a turn): one EV_ENC
+    {"cmd": "ring_key", "index": 0, "ms": 150}      the ring's key; "down": true / false to hold
+    {"cmd": "screenshot_display", "path": "/tmp/norns.png", "scale": 4}   the display's frame, 4 x its size
+    {"cmd": "dump"}                                  with "remote_surface" (below)
+
+- **Touches** (`cell`, and `tap` / `down` / `move` / `up` / `glide` with `cell`, `x`/`y` or
+  `px`/`py`) go the way a finger goes (`Instrument.touch` → `GridHost.touch`): sliding, two holders
+  of a key one press, the held block, and with the native engine the engine writes them. `x`/`y`
+  are normalised to the grid's key area (outside 0..1: whatever part is there), `px`/`py` are the
+  view's pixels. A `cell` without `id` uses its own touch id (65536 + y × 256 + x), so its down and
+  up match. `fx`/`fy`: the point in the key, from its left / top (default 0.5).
+- **Buttons, knobs, rings** are pressed and turned without a finger: a button or ring key held
+  by the socket counts as one more finger on it (one down for the first holder, one up for the
+  last), a knob or ring turn is queued as a drag's turn and sent at once as one event, flagged
+  `EV_F_FINE` with `"fine": true` (the value is sent as given). They take the gestures' writer:
+  the client's ring, or while the native engine has it, the engine (`easempe_remote_grid_post`).
+  The events carry no finger (touch 255). `release_all` lets go of what the socket holds.
+- **Errors** say why: `no client (waiting for norns-0…)`, `norns-0 has no knobs`, `the buttons are
+  hidden (grid_controls off)`, `no button 3: buttons 0..2 (0-based: K1 is 0)`, `no key 16,0: the
+  client's grid is 16x8, x 0..15, y 0..7 (from the top left)`; on another surface `button: the
+  remote surface's (--mode grid)`.
+- **Latency**: every touch-like reply has `time_ns`, the CLOCK_MONOTONIC time written into its
+  event (`up_ns` the release's of a tap or hold): poll `dump` until the LEDs change and compare
+  with its `now_ns`, or with the time the client writes its own file.
+- **`dump`** has `"remote_surface"`: `status`, `client`, `instance`, `label`, `title`, `state`
+  (`STARTING`, `READY`), `features` (`["grid", "arc", ...]`), `offered`, `show`, `writer`
+  (`python` or `native`), `grid` (`cols`, `rows`, `intensity`, `seq`, `levels`: rows top first,
+  read from the client's block when asked), `held` (`keys` [[x, y]], `buttons`, `ring_keys`,
+  `control`: what the socket holds), `touches`, `arc` (`rings`, `levels` [ring][64]),
+  `knob_positions`, `ring_positions`, `controls` (the names), `display` (`frame`: the latest,
+  `read`: the one shown, `format`, `width`, `height`), `layout` (the view's rects and circles in
+  pixels) and `now_ns`. `--dump` and SIGUSR1 write it too.
+- **`screenshot_display`** renders the frame shown with norns_host.display (norns' display list;
+  the pixel formats scaled) at `scale` (default 4) × the display's size; it needs the window
+  (offscreen is fine), not `--no-gui`. Without the window (`--no-gui`) the view is laid out as
+  1280 × 800, so `px`/`py` and the parts work there too.
+
 `--control auto` is `$XDG_RUNTIME_DIR/ease-mpe.sock` (`/run/user/UID`); the session keeper and
 `ease-mpe-session` pass it, and a second instance runs on without the socket. **Querying a
 running instance**, e.g. over SSH on the Duet, with `ease-mpe-ctl` (or `python3 -m ease_mpe.ctl`
@@ -612,6 +667,11 @@ from the source tree; `--socket PATH` for another socket):
     ease-mpe-ctl dump                          # the state (as --dump)
     ease-mpe-ctl set z_curve=1.4 z_smooth=80   # change settings (saved, as from the GUI)
     ease-mpe-ctl tap cell=3,2                  # any command, its fields as KEY=VALUE
+    ease-mpe-ctl cell 3 4 --ms 100             # --mode grid: the client's key 3,4 (0-based, from the top left)
+    ease-mpe-ctl button 1 --ms 150             # K2 (0-based); --down / --up to hold and let go
+    ease-mpe-ctl knob 2 3                      # E3 by 3 detents (--fine)
+    ease-mpe-ctl ring 0 128                    # the first ring by 128 ticks; ring_key 0 --down
+    ease-mpe-ctl screenshot_display /tmp/norns.png --scale 4
     echo '{"cmd": "settings"}' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/ease-mpe.sock
 
 ### Saved settings

@@ -51,7 +51,7 @@ window drives.
 | `settings.py` | `Settings` (frozen dataclass; MIDI channels 0-based) and its checked `updated(**changes)` for CLI, socket, QML and hosts; the members of a zone; the versioned state |
 | `instrument.py` | `Instrument`: touches → notes; the expression (below); the output (swappable), settings, `apply_channel_mode`, `to_dict`/`from_dict`, listeners, the lock; `lit()`, `dump_state()` |
 | `touch.py` | `TouchEvent`, `TouchSource` (sinks), the `--touch` script parser |
-| `control.py` | `Controller` (commands), `ControlServer` (Unix socket, JSON lines), `Session` (scripted touches, `--dump` and SIGUSR1, `--control`, `auto` = `$XDG_RUNTIME_DIR/ease-mpe.sock`) |
+| `control.py` | `Controller` (commands; in `--mode grid` the remote surface's: keys, buttons, knobs, rings, its dump, `screenshot_display`), `ControlServer` (Unix socket, JSON lines), `Session` (scripted touches, `--dump` and SIGUSR1, `--control`, `auto` = `$XDG_RUNTIME_DIR/ease-mpe.sock`) |
 | `loop.py` | `PlainLoop` (no Qt) / `QtLoop`: timers and posted calls on one thread |
 | `alsa_seq.py` | ctypes ALSA sequencer client: output ports, direct sends, connect, port lookup; `AlsaSeqOut` |
 | `qt_bridge.py` | `EaseBridge`, the QObject of the QML module (the standalone window's `ease`, a host's `KeyGrid.engine`): cells, lit cells, touches, settings, zone, status, monitor, touch slots |
@@ -62,7 +62,7 @@ window drives.
 | `grid_demo.py` | `ease-mpe-grid-demo`: the reference client of the remote grid (a step sequencer with a running playhead, labels, groups) |
 | `main.py` | the command line, the GUI and headless runs; the saved settings with the options given on top |
 | `app_settings.py` | the standalone app's saved settings (`~/.config/ease-mpe/settings.json`): load, the atomic write, `AutoSave` (debounced on the settings changes); not used by hosts |
-| `ctl.py` | `ease-mpe-ctl`: one command to a running instance's control socket (`--control auto`) |
+| `ctl.py` | `ease-mpe-ctl`: one command to a running instance's control socket (`--control auto`); `cell X Y`, `button N`, `knob N STEPS`, `ring N TICKS` take their fields in order |
 | `screenfit.py` | the window must cover the screen while evdev plays: niri's IPC client (`NiriIpc`), `ScreenFit` (ask niri for fullscreen, else map through the window or fall back to Qt's touches) |
 | `inputgate.py` | the input gate: evdev plays only while the window is active and shown (`InputGate`: Qt's window state ANDed with niri's event stream, `NiriFocusWatcher`; debounced; `Instrument.set_input_active`) |
 | `session.py` | `ease-mpe-session`: start in the running session (niri spawn, `systemd-run --user`, setsid), the pid file, `--status` |

@@ -1,6 +1,17 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-27):**
+- **The control socket on the combined view** (branch `ctl-surface`): in `--mode grid` `cell`
+  (and `tap` / `down` / `move` / `up` / `glide` with a cell, `x`/`y` or the view's `px`/`py`)
+  press the client's keys the way a finger does; `button`, `ring_key` (tap with `ms` or hold with
+  `down`), `knob`, `ring` press and turn the other parts (0-based; `surface_parts.Parts.press` /
+  `turn`: the gestures' writer, the engine's post while it has the ring); clear errors (no
+  client, not offered, hidden, out of range); `dump` has `remote_surface` (client, state,
+  features, held, LED levels and rings read now, the display's frame, the layout, `now_ns`);
+  `screenshot_display` (the window's, offscreen too); the replies' `time_ns` (the event's) for
+  latency; `ease-mpe-ctl cell 3 4 --ms 100`, `button 1`, `knob 2 3`, `ring 0 128`. Headless, the
+  view is laid out as 1280 × 800 so the parts are reachable. For automated runs against a real
+  headless norns (norns-noodles' VM).
 - **The combined surface view** (branch `norns-view`; CONTROL_SURFACE_PLAN.md §2, §10, phase 4):
   `--mode grid` shows what the client offers: the grid, norns' screen (norns_host.display,
   optional at runtime; GRAY8 / ARGB32 as textures), K1–K3 and E1–E3 in norns' order beside it, the

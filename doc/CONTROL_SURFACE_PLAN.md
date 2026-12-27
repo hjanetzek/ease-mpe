@@ -354,7 +354,10 @@ inline helpers *are* the API.
   `Host.wake()` on the Qt thread. Slower (the Qt event loop, the GIL) but the same events. As
   built: the touches go through the instrument (`Instrument.touch` → `Instrument.grid_sink` →
   `GridHost.touch`), so scripted touches (`--touch`, the control socket) press keys too; nothing
-  plays meanwhile. The client is woken once per event-loop pass after the touches (a zero timer),
+  plays meanwhile. The control socket addresses the surface in its own terms (README "Control
+  socket": `cell` the client's key, `button` / `knob` / `ring` / `ring_key` by 0-based index
+  through `GridHost.press` / `turn`, the parts' writer; `dump`'s `remote_surface`; the replies'
+  `time_ns` for latency checks). The client is woken once per event-loop pass after the touches (a zero timer),
   not per touch point. In phase 2 the native engine's device touches came this way too (from its
   sample ring, at `Instrument.poll`'s 16 ms); phase 3 writes them in the engine's thread.
 - **The hand-over (one producer):** `GridHost.set_native(engine)` (the instrument calls it
