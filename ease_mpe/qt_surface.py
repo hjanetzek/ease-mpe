@@ -232,6 +232,32 @@ class SurfaceBridge(QObject):
             return QImage(data, w, h, 4 * w, QImage.Format_ARGB32_Premultiplied).copy()
         return None
 
+    def save_display(self, path: str, scale: float = 4) -> dict:
+        """The control socket's ``screenshot_display``: the current frame rendered at scale x the
+        display's size (norns' display list by norns_host.display, the pixel formats scaled
+        nearest) to a PNG; path, frame, width, height. grid_host.SurfaceError: no display, hidden,
+        no frame yet, not drawable (``displayError``), not written."""
+        from .grid_host import SurfaceError
+        host = self.host
+        if host.host is None:
+            raise SurfaceError(f"no client ({host.status_text()})")
+        if not host.offered()["display"]:
+            raise SurfaceError(f"{host.info()['label']} has no display")
+        if not host.show["display"]:
+            raise SurfaceError("the display is hidden (grid_screen off)")
+        info, frame = host.display_info, host.display
+        if info is None or frame is None:
+            raise SurfaceError("no display frame yet")
+        w, h = max(1, round(info.width * scale)), max(1, round(info.height * scale))
+        image = self.render_display(w, h)
+        if image is None:
+            raise SurfaceError(self._display_error or "the frame can't be drawn")
+        if (image.width(), image.height()) != (w, h):
+            image = image.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+        if not image.save(path, "PNG"):
+            raise SurfaceError(f"can't write {path}")
+        return {"path": path, "frame": frame[0], "width": w, "height": h}
+
     def _set_labels(self, lb) -> None:
         if lb is None:
             labels, groups, title, script = [], [], "", ""

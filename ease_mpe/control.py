@@ -11,6 +11,16 @@ protocol (one JSON request per line, e.g. ``{"cmd": "down", "id": 1, "x": 0.3, "
 JSON response line, ``{"ok": true, "cmd": ...}`` or ``{"ok": false, "error": ...}``; a command
 answers when it is done), with touch commands instead of the controllers' buttons. An optional
 request id to echo is ``"req"`` here, as ``"id"`` is the touch id.
+
+In ``--mode grid`` (the remote surface: ``surface``, the GridHost) the touch commands are the
+surface's: a ``cell`` is the client's key (x, y from the top left), ``x``/``y`` a point
+normalised to the grid's key area (outside 0..1: the other parts there), ``px``/``py`` a point of
+the view in its pixels (the layout's, as the dump has it); all go the way a finger goes
+(``Instrument.touch`` → the host's ``touch``: sliding, the held block, the native engine).
+``button``, ``ring_key``, ``knob`` and ``ring`` press and turn the other parts without a finger
+(GridHost.press / turn). Every touch-like reply has ``time_ns``, the CLOCK_MONOTONIC time of its
+(first) event as written into the event (``up_ns`` the release's of a hold), for latency
+measurements against ``dump``.
 """
 
 import json
@@ -18,11 +28,12 @@ import os
 import signal
 import socket
 import threading
+import time
 from typing import Callable
 
 from . import state as ease_state
 from .settings import SettingsError
-from .touch import ScriptError, TouchSource
+from .touch import DOWN, MOVE, UP, ScriptError, TouchEvent, TouchSource
 
 Reply = Callable[[dict], None]
 
@@ -41,14 +52,19 @@ def socket_path(value: str | None) -> str | None:
         return default_socket_path()
     return value
 
+CELL_TOUCH = 1 << 16
+"""The touch id of a ``cell`` command without one: this + y * 256 + x (its down and up match)."""
+SCREENSHOT_SCALE = 4
+
 COMMANDS = {
-    "down": "down id=N (x, y | cell=[C, R], fx, fy): a finger lands",
+    "down": "down id=N (x, y | cell=[C, R], fx, fy | px, py): a finger lands (--mode grid: cell the client's key "
+            "[X, Y] from the top left, x/y normalised to its keys, px/py the view's pixels)",
     "move": "move id=N (x, y | cell, fx, fy): it moves",
     "up": "up id=N [x, y | cell]: it lifts",
     "glide": "glide id=N (x, y | cell) [ms=300] [steps=10]: move there in steps; answers at the end",
     "tap": "tap (x, y | cell) [id=N] [ms=200]: down, hold, up",
     "wait": "wait ms=MS: answers after MS",
-    "release_all": "release_all: lift every finger",
+    "release_all": "release_all: lift every finger (and the buttons and ring keys the socket holds)",
     "config": "config: send the MPE configuration again (for a synth connected after the start)",
     "set": "set KEY=VALUE ...: change settings (e.g. {\"cmd\": \"set\", \"scale\": \"minor\", \"tonic\": \"D\"})",
     "settings": "settings: the current settings",
@@ -58,11 +74,48 @@ COMMANDS = {
               "select one; nothing: 12-TET",
     "calibrate": "calibrate [action=start|cancel|reset|status] [hand=auto|right|left] [wait=true]: the hands' "
                  "calibration (start: three fingers held still; wait: answer when it ends)",
-    "dump": "dump: the state (the --dump JSON)",
+    "cell": "cell x=X y=Y [ms=200 | down=true|false] [fx, fy] [id=N]: (--mode grid) the client's key X, Y "
+            "(0-based from the top left): tapped (held ms), or held / let go",
+    "button": "button index=N [ms=200 | down=true|false]: (--mode grid) press K(N+1) (0-based: K1 is 0, as "
+              "EV_BUTTON's x): tapped (held ms), or held / let go",
+    "ring_key": "ring_key index=N [ms=200 | down=true|false]: (--mode grid) the arc ring N's key (0-based)",
+    "knob": "knob index=N steps=S [fine=false]: (--mode grid) turn E(N+1) (0-based: E1 is 0) by S detents "
+            "(+ clockwise): one EV_KNOB",
+    "ring": "ring index=N ticks=T [fine=false]: (--mode grid) turn arc ring N (0-based) by T ticks (1024 a turn): "
+            "one EV_ENC",
+    "screenshot_display": "screenshot_display path=PATH [scale=4]: (--mode grid, not with --no-gui) the client's "
+                          "display's current frame as a PNG, scale x its size",
+    "dump": "dump: the state (the --dump JSON; in --mode grid with \"remote_surface\")",
     "screenshot": "screenshot path=PATH: grab the window to a PNG (not with --no-gui)",
     "help": "help: the commands",
     "quit": "quit: end the program",
 }
+
+
+def _flag(request: dict, key: str) -> bool:
+    value = request.get(key, False)
+    if value in (True, 1, "1", "true", "yes"):
+        return True
+    if value in (False, 0, "0", "false", "no"):
+        return False
+    raise ScriptError(f"{key!r} must be true or false, got {value!r}")
+
+
+def _int(request: dict, key: str, default=None) -> int:
+    value = request.get(key, default)
+    if value is None:
+        raise ScriptError(f"missing {key!r}")
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or isinstance(value, str) and not \
+            value.strip().lstrip("+-").isdigit():
+        raise ScriptError(f"{key!r} must be an integer, got {value!r}")
+    return int(value)
+
+
+def _now_ns() -> int:
+    """A touch's time: CLOCK_MONOTONIC (the events' time_ns), on whole microseconds (TouchEvent's)."""
+    return time.monotonic_ns() // 1000 * 1000
 
 
 def _number(request: dict, key: str, default=None) -> float:
@@ -86,23 +139,87 @@ class Controller:
         self.log = log
         self.screenshot = screenshot
         self.quit_hook = quit
+        self.surface = None
+        """The remote surface's host (grid_host.GridHost) in --mode grid; None: none (the
+        commands for it refuse)."""
+        self.render_display = None
+        """``screenshot_display``: a function (path, scale) -> dict (path, frame, width, height)
+        that saves the client's display (the window's SurfaceBridge.save_display); None without
+        the GUI."""
         self.source = TouchSource()
         self.source.connect(instrument.touch)
         self._last: dict[int, tuple[float, float]] = {}
 
+    def state(self) -> dict:
+        """The --dump state; in --mode grid with the surface's (``remote_surface``: GridHost.dump,
+        after the instrument's, which takes the native engine's samples first)."""
+        state = ease_state.full_state(self.instrument)
+        if self._remote() and self.surface is not None:
+            state["remote_surface"] = self.surface.dump()
+        return state
+
     # Positions
+
+    def _remote(self) -> bool:
+        """--mode grid: the touches are the remote surface's."""
+        return bool(getattr(self.instrument, "remote_grid", False))
+
+    def _host(self):
+        if self.surface is None:
+            raise ScriptError("no remote surface here (--mode grid without its host)")
+        return self.surface
+
+    @staticmethod
+    def _cell(request: dict) -> tuple[int, int]:
+        cell = request["cell"]
+        if isinstance(cell, str):
+            cell = cell.split(",")
+        try:
+            col, row = (int(v) for v in cell)
+        except (TypeError, ValueError):
+            raise ScriptError(f"cell must be [C, R], got {request['cell']!r}") from None
+        return col, row
+
+    def _where(self, request: dict, required: bool = True) -> Callable[[], tuple[float, float] | None]:
+        """The position of a request as a function called when it runs: on the keygrid checked
+        now (``position``); in --mode grid read then (the client's grid may change its size
+        meanwhile, and --touch is checked before the surface's host is there)."""
+        if not self._remote():
+            pos = self.position(request, required)
+            return lambda: pos
+        from .grid_host import SurfaceError
+
+        def surface(fn, *args):
+            def resolve():
+                try:
+                    return fn(*args)
+                except SurfaceError as ex:
+                    raise ScriptError(str(ex)) from None
+            return resolve
+        if "cell" in request:
+            col, row = self._cell(request)
+            fx, fy = _number(request, "fx", 0.5), _number(request, "fy", 0.5)
+            return lambda: surface(self._host().key_point, col, row, fx, fy)()
+        if "px" in request or "py" in request:
+            px, py = _number(request, "px"), _number(request, "py")
+            return lambda: surface(self._host().view_point, px, py)()
+        if "x" in request or "y" in request:
+            pos = _number(request, "x"), _number(request, "y")
+            return lambda: pos
+        if required:
+            raise ScriptError("a position: cell [X, Y] (the client's key), x and y (normalised to the grid's keys) "
+                              "or px and py (the view's pixels)")
+        return lambda: None
 
     def position(self, request: dict, required: bool = True) -> tuple[float, float] | None:
         """(x, y) normalised (y from the top) of x/y or cell=[C, R] with fx/fy (0..1, fy from the
-        bottom)."""
+        bottom). In --mode grid the touch point of the surface (the key area's): a cell is the
+        client's key [X, Y] (from the top left, fx/fy from its left / top), x/y as they are,
+        px/py a point of the view in its pixels."""
+        if self._remote():
+            return self._where(request, required)()
         if "cell" in request:
-            cell = request["cell"]
-            if isinstance(cell, str):
-                cell = cell.split(",")
-            try:
-                col, row = (int(v) for v in cell)
-            except (TypeError, ValueError):
-                raise ScriptError(f"cell must be [C, R], got {request['cell']!r}") from None
+            col, row = self._cell(request)
             fx, fy = _number(request, "fx", 0.5), _number(request, "fy", 0.5)
             pads = self.instrument.pads
             if pads is not None:
@@ -177,18 +294,115 @@ class Controller:
         else:
             fn()
 
-    def _down(self, touch_id: int, pos: tuple[float, float]) -> None:
-        self._last[touch_id] = pos
-        self.source.down(touch_id, *pos)
+    def _emit(self, kind: str, touch_id: int, pos: tuple[float, float]) -> int:
+        """A touch event, stamped now; its time (ns)."""
+        now = _now_ns()
+        self.source.emit(TouchEvent(kind, touch_id, pos[0], pos[1], time=now // 1000))
+        return now
 
-    def _move(self, touch_id: int, pos: tuple[float, float]) -> None:
+    def _down(self, touch_id: int, pos: tuple[float, float]) -> int:
         self._last[touch_id] = pos
-        self.source.move(touch_id, *pos)
+        return self._emit(DOWN, touch_id, pos)
 
-    def _up(self, touch_id: int, pos: tuple[float, float] | None) -> None:
+    def _move(self, touch_id: int, pos: tuple[float, float]) -> int:
+        self._last[touch_id] = pos
+        return self._emit(MOVE, touch_id, pos)
+
+    def _up(self, touch_id: int, pos: tuple[float, float] | None) -> int:
         pos = pos or self._last.get(touch_id, (0.0, 0.0))
         self._last.pop(touch_id, None)
-        self.source.up(touch_id, *pos)
+        return self._emit(UP, touch_id, pos)
+
+    def _hold(self, request: dict, press: Callable[[bool], int]) -> Callable[[Callable], None]:
+        """A press: ``down`` true / false holds or lets go, else down, ``ms`` (200), up.
+        ``press(down)`` does it and gives the time (ns)."""
+        if "down" in request:
+            if "ms" in request:
+                raise ScriptError("either 'down' (hold / let go) or 'ms' (a tap)")
+            down = _flag(request, "down")
+            return lambda answer: answer({"time_ns": press(down), "down": down})
+        seconds = self._ms(request, 200)
+
+        def tap(answer):
+            t = press(True)
+
+            def up():
+                try:
+                    answer({"time_ns": t, "up_ns": press(False)})
+                except ScriptError as ex:
+                    answer(error=str(ex))
+            self._later(seconds, up)
+        return tap
+
+    def _index(self, request: dict) -> int:
+        index = _int(request, "index")
+        if index < 0:
+            raise ScriptError(f"'index' must be >= 0 (0-based), got {index}")
+        return index
+
+    def _part(self, cmd: str, request: dict) -> Callable[[Callable], None]:
+        """button, ring_key, knob, ring (--mode grid): checked when it runs (GridHost.check_part)."""
+        from .grid_host import SurfaceError
+        if not self._remote():
+            raise ScriptError(f"{cmd}: the remote surface's (--mode grid)")
+        index = self._index(request)
+
+        def guard(fn):
+            def run(*args):
+                try:
+                    return fn(*args)
+                except SurfaceError as ex:
+                    raise ScriptError(f"{cmd}: {ex}") from None
+            return run
+
+        if cmd in ("button", "ring_key"):
+            def press(down: bool) -> int:
+                now = _now_ns()
+                guard(self._host().press)(cmd, index, down, now)
+                return now
+            return self._hold(request, press)
+        value = _int(request, "steps" if cmd == "knob" else "ticks")
+        fine = _flag(request, "fine")
+
+        def turn(answer):
+            now = _now_ns()
+            guard(self._host().turn)(cmd, index, value, fine, now)
+            answer({"time_ns": now})
+        return turn
+
+    def _cell_command(self, request: dict) -> Callable[[Callable], None]:
+        """cell x=X y=Y: the client's key, as a finger on it (--mode grid)."""
+        if not self._remote():
+            raise ScriptError("cell: the remote grid's key (--mode grid); on the keygrid: tap cell=C,R")
+        x, y = _int(request, "x"), _int(request, "y")
+        where = self._where({"cell": [x, y], "fx": request.get("fx", 0.5), "fy": request.get("fy", 0.5)})
+        touch_id = self._id(request, CELL_TOUCH + (y & 0xFF) * 256 + (x & 0xFF))
+
+        def press(down: bool) -> int:
+            if down:
+                return self._down(touch_id, where())
+            return self._up(touch_id, None)
+        return self._hold(request, press)
+
+    def _screenshot_display(self, request: dict) -> Callable[[Callable], None]:
+        path = request.get("path")
+        if not path:
+            raise ScriptError("missing 'path'")
+        scale = _number(request, "scale", SCREENSHOT_SCALE)
+        if not 0 < scale <= 16:
+            raise ScriptError("'scale' must be > 0 and at most 16")
+        if not self._remote():
+            raise ScriptError("screenshot_display: the remote surface's display (--mode grid)")
+        if self.render_display is None:
+            raise ScriptError("screenshot_display: needs the window (Qt), not with --no-gui")
+        from .grid_host import SurfaceError
+
+        def shot(answer):
+            try:
+                answer(self.render_display(str(path), scale))
+            except SurfaceError as ex:
+                raise ScriptError(f"screenshot_display: {ex}") from None
+        return shot
 
     def _calibrate(self, request) -> Callable[[Callable], None]:
         action = str(request.get("action", "start"))
@@ -231,16 +445,16 @@ class Controller:
             raise ScriptError("a request is a JSON object with \"cmd\"")
         cmd = request.get("cmd")
         if cmd == "down":
-            touch_id, pos = self._id(request), self.position(request)
-            return lambda answer: (self._down(touch_id, pos), answer())
+            touch_id, where = self._id(request), self._where(request)
+            return lambda answer: answer({"time_ns": self._down(touch_id, where())})
         if cmd == "move":
-            touch_id, pos = self._id(request), self.position(request)
-            return lambda answer: (self._move(touch_id, pos), answer())
+            touch_id, where = self._id(request), self._where(request)
+            return lambda answer: answer({"time_ns": self._move(touch_id, where())})
         if cmd == "up":
-            touch_id, pos = self._id(request), self.position(request, required=False)
-            return lambda answer: (self._up(touch_id, pos), answer())
+            touch_id, where = self._id(request), self._where(request, required=False)
+            return lambda answer: answer({"time_ns": self._up(touch_id, where())})
         if cmd == "glide":
-            touch_id, pos = self._id(request), self.position(request)
+            touch_id, where = self._id(request), self._where(request)
             seconds = self._ms(request, 300)
             steps = max(1, int(_number(request, "steps", 10)))
 
@@ -249,24 +463,33 @@ class Controller:
                 if start is None:
                     answer(error=f"touch {touch_id} is not down")
                     return
+                pos = where()
+                first = []
 
                 def step(i):
                     t = i / steps
-                    self._move(touch_id, (start[0] + (pos[0] - start[0]) * t, start[1] + (pos[1] - start[1]) * t))
+                    first.append(self._move(touch_id, (start[0] + (pos[0] - start[0]) * t,
+                                                       start[1] + (pos[1] - start[1]) * t)))
                     if i < steps:
                         self._later(seconds / steps, lambda: step(i + 1))
                     else:
-                        answer()
+                        answer({"time_ns": first[0]})
                 self._later(seconds / steps, lambda: step(1))
             return glide
         if cmd == "tap":
-            touch_id, pos = self._id(request, 1), self.position(request)
+            touch_id, where = self._id(request, 1), self._where(request)
             seconds = self._ms(request, 200)
 
             def tap(answer):
-                self._down(touch_id, pos)
-                self._later(seconds, lambda: (self._up(touch_id, None), answer()))
+                t = self._down(touch_id, where())
+                self._later(seconds, lambda: answer({"time_ns": t, "up_ns": self._up(touch_id, None)}))
             return tap
+        if cmd == "cell":
+            return self._cell_command(request)
+        if cmd in ("button", "ring_key", "knob", "ring"):
+            return self._part(cmd, request)
+        if cmd == "screenshot_display":
+            return self._screenshot_display(request)
         if cmd == "wait":
             seconds = self._ms(request, 0)
             return lambda answer: self._later(seconds, answer)
@@ -275,6 +498,8 @@ class Controller:
                 for touch_id in list(self._last):
                     self._up(touch_id, None)
                 self.instrument.release_all()
+                if self._remote() and self.surface is not None:
+                    self.surface.release_presses(_now_ns())
                 answer()
             return release
         if cmd == "config":
@@ -321,7 +546,7 @@ class Controller:
         if cmd == "calibrate":
             return self._calibrate(request)
         if cmd == "dump":
-            return lambda answer: answer({"state": ease_state.full_state(self.instrument)})
+            return lambda answer: answer({"state": self.state()})
         if cmd == "screenshot":
             path = request.get("path")
             if not path:
@@ -481,13 +706,13 @@ class Session:
     def write_dump(self) -> None:
         path = getattr(self.args, "dump", None)
         if path:
-            ease_state.write_dump(path, ease_state.full_state(self.controller.instrument))
+            ease_state.write_dump(path, self.controller.state())
 
     def signal_dump(self) -> None:
         """SIGUSR1: the state to --dump, else to the default path (logged)."""
         path = getattr(self.args, "dump", None) or ease_state.default_dump_path()
         try:
-            ease_state.write_dump(path, ease_state.full_state(self.controller.instrument))
+            ease_state.write_dump(path, self.controller.state())
         except OSError as ex:
             if self.controller.log:
                 self.controller.log(f"dump: can't write {path} ({ex})")

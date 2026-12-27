@@ -28,6 +28,12 @@ The gestures:
 
 ``emit(kind, index, value, touch, flags, time_ns)`` writes an event: the Python host's ring or,
 while the native engine has it, a post to the engine (grid_host).
+
+The control socket (control.py) presses and turns them without a finger: ``press`` holds a button
+or a ring's key as one more finger would (one down for the first holder, one up for the last; a
+hidden part lets go of it too), ``turn`` queues detents or ticks as a drag's result is queued
+(one event per knob and ring at the next ``flush``, the drawing's position follows). Their events
+carry no finger (``EV_NO_TOUCH``).
 """
 
 import math
@@ -80,7 +86,8 @@ class Parts:
         """Steps per turn of each knob (the controls block's; 0: KNOB_STEPS)."""
         self.show_controls = True
         self.show_arc = True
-        self._touches: dict[int, _Touch] = {}
+        self._touches: dict = {}
+        """The fingers by touch id; the control socket's presses by ("ctl", target, index)."""
         self._buttons: dict[int, int] = {}   # fingers per held button
         self._ring_keys: dict[int, int] = {}  # fingers per held ring key
         self._pending: dict[tuple[int, int], list] = {}  # (kind, index) -> [value, flags, touch, time_ns]
@@ -138,6 +145,38 @@ class Parts:
         for key in [k for k in self._pending if k[0] in kinds]:
             del self._pending[key]
 
+    # -- the control socket (no finger)
+
+    def press(self, target: str, index: int, down: bool, time_ns: int | None) -> bool:
+        """Hold (down) or let go of button or ring key ``index`` (target "button", "ring_key") as
+        a finger would. False: it was held (down) or not held (up) by this already."""
+        key = ("ctl", target, index)
+        if not down:
+            if key not in self._touches:
+                return False
+            self._lift(key, time_ns)
+            return True
+        if key in self._touches:
+            return False
+        self._touches[key] = _Touch(shm.EV_NO_TOUCH, target, index)
+        held = self._buttons if target == "button" else self._ring_keys
+        n = held.get(index, 0) + 1
+        held[index] = n
+        if n == 1:
+            self.emit(shm.EV_BUTTON if target == "button" else shm.EV_ENC_KEY, index, 1, shm.EV_NO_TOUCH, 0, time_ns)
+        self.revision += 1
+        return True
+
+    def pressed(self) -> list[tuple[str, int]]:
+        """The control socket's presses: (target, index)."""
+        return [(k[1], k[2]) for k in self._touches if isinstance(k, tuple)]
+
+    def turn(self, target: str, index: int, value: int, fine: bool, time_ns: int | None) -> None:
+        """Knob ``index`` by ``value`` detents or ring ``index`` by ``value`` ticks (target "knob",
+        "ring"), flagged fine: queued as a drag's turn (sent by ``flush``)."""
+        kind = shm.EV_KNOB if target == "knob" else shm.EV_ENC
+        self._queue(kind, index, int(value), shm.EV_F_FINE if fine else 0, shm.EV_NO_TOUCH, time_ns)
+
     # -- touches (view pixels)
 
     def touch(self, kind: str, touch_id: int, x: float | None, y: float | None, time_ns: int | None) -> None:
@@ -146,7 +185,7 @@ class Parts:
                 self._lift(touch_id, time_ns)
             if x is None or y is None or self.layout is None:
                 return
-            used = {t.finger for t in self._touches.values()}
+            used = {t.finger for t in self._touches.values() if t.finger != shm.EV_NO_TOUCH}
             finger = min(254, next(i for i in range(len(used) + 1) if i not in used))
             t = self._hit(x, y, finger)
             self._touches[touch_id] = t
@@ -240,17 +279,20 @@ class Parts:
         if whole == 0:
             return
         t.acc -= whole
-        key = (kind, t.index)
-        flags = shm.EV_F_FINE if fine else 0
+        self._queue(kind, t.index, whole, shm.EV_F_FINE if fine else 0, t.finger, time_ns)
+
+    def _queue(self, kind: int, index: int, value: int, flags: int, finger: int, time_ns) -> None:
+        """A turn for the frame's event (flush): added to the one pending."""
+        key = (kind, index)
         p = self._pending.get(key)
         if p is not None and p[1] != flags:
             self._send(key)  # the fine state changed within a frame: what came before goes first
             p = None
         if p is None:
-            self._pending[key] = [whole, flags, t.finger, time_ns]
+            self._pending[key] = [value, flags, finger, time_ns]
         else:
-            p[0] += whole
-            p[2], p[3] = t.finger, time_ns
+            p[0] += value
+            p[2], p[3] = finger, time_ns
 
     def _lift(self, touch_id: int, time_ns) -> None:
         t = self._touches.pop(touch_id)

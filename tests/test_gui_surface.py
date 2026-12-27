@@ -23,7 +23,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Fusion")
 
 try:
     from PySide6.QtCore import QPoint, Qt, QUrl, qInstallMessageHandler
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtGui import QColor, QGuiApplication
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtTest import QTest
     from PySide6 import QtQuick  # noqa: F401
@@ -345,6 +345,70 @@ class ScreenshotTest(SurfaceViewCase):
         out = os.environ.get("EASE_MPE_SCREENSHOTS")
         if out:
             image.save(os.path.join(out, "surface-norns-800x480.png"))
+
+
+class ControlTest(SurfaceViewCase):
+    """The control socket's commands in the window (as run_gui wires them): a cell through the
+    instrument and the bridge's sink, a button, the dump, screenshot_display."""
+
+    def setUp(self):
+        super().setUp()
+        from ease_mpe.control import Controller
+
+        class Loop:
+            def call_later(self, seconds, fn):
+                fn()
+
+            def post(self, fn):
+                fn()
+        self.ctl = Controller(self.instrument, Loop())
+        self.ctl.surface = self.grid.host
+        self.ctl.render_display = self.grid.save_display
+
+    def ask(self, request):
+        out = []
+        self.ctl.handle(request, out.append)
+        return out[0]
+
+    def test_cell_button_dump(self):
+        self.norns.ready()
+        self.assertTrue(self.ask({"cmd": "cell", "x": 2, "y": 1, "ms": 0})["ok"])
+        self.assertTrue(self.ask({"cmd": "button", "index": 2, "ms": 0})["ok"])
+        QTest.qWait(20)
+        self.assertEqual([(k, x, v) for k, x, v, f in self.events()],
+                         [(shm.EV_KEY, 2, 1), (shm.EV_KEY, 2, 0), (shm.EV_BUTTON, 2, 1), (shm.EV_BUTTON, 2, 0)])
+        s = self.ask({"cmd": "dump"})["state"]["remote_surface"]
+        self.assertEqual((s["label"], s["visible"], s["layout"]["arrangement"]), ("norns-0", True, "top"))
+
+    def test_screenshot_display(self):
+        path = os.path.join(self.dir, "display.png")
+        self.assertEqual(self.ask({"cmd": "screenshot_display", "path": path})["error"],
+                         "screenshot_display: no display frame yet")
+        self.c.set_display(shm.DISPLAY_GRAY8, 4, 2)
+        self.c.publish_display(bytes([0, 64, 128, 255, 255, 128, 64, 0]))
+        self.wait_for(lambda: self.grid.host.display is not None and self.grid.host.display_info.format ==
+                      shm.DISPLAY_GRAY8)
+        r = self.ask({"cmd": "screenshot_display", "path": path, "scale": 3})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["width"], r["height"], r["frame"]), (12, 6, 1))
+        from PySide6.QtGui import QImage
+        image = QImage(path)
+        self.assertEqual((image.width(), image.height()), (12, 6))
+        self.assertEqual(QColor(image.pixel(11, 0)).red(), 255)
+        self.grid.host.set_show(display=False)
+        self.assertEqual(self.ask({"cmd": "screenshot_display", "path": path})["error"],
+                         "screenshot_display: the display is hidden (grid_screen off)")
+
+    @unittest.skipUnless(HAVE_NORNS_HOST and fonts_dir(), "norns_host or norns' fonts not here")
+    def test_screenshot_norns_display(self):
+        self.norns.ready()
+        self.norns.publish(3)
+        self.wait_for(lambda: self.grid.host.display is not None)
+        path = os.path.join(self.dir, "norns.png")
+        r = self.ask({"cmd": "screenshot_display", "path": path})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["width"], r["height"]), (512, 256))
+        self.assertTrue(os.path.getsize(path) > 0)
 
 
 if __name__ == "__main__":

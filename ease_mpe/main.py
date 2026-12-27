@@ -596,6 +596,7 @@ def main(argv=None) -> int:
     grid = None
     if args.no_gui:
         grid = HeadlessGrid(instrument, log)
+        controller.surface = grid.host
 
         # The native engine's touches and MIDI, the hands' calibration, the remote grid's presence
         # (the GUI's bridge polls there)
@@ -627,13 +628,15 @@ def main(argv=None) -> int:
 
 class HeadlessGrid:
     """The remote grid without a window (--no-gui --mode grid): claimed and plugged but not
-    visible; the scripted touches (--touch, the control socket) press its keys."""
+    visible; the scripted touches (--touch, the control socket) press its keys and reach its
+    other parts, laid out as in a window of grid_host.HEADLESS_VIEW."""
 
     def __init__(self, instrument, log):
-        from .grid_host import GridHost
+        from .grid_host import HEADLESS_VIEW, GridHost
         self.instrument = instrument
         self.log = log
         self.host = GridHost()
+        self.host.set_view(*HEADLESS_VIEW)
         self._status = None
         self._dirty = True
         instrument.grid_sink = self.sink
@@ -838,6 +841,8 @@ def run_gui(app, loop, bridge, controller, session, args, cleanup) -> int:
         window.grabWindow().save(path)
 
     controller.screenshot = grab
+    controller.surface = bridge.grid.host
+    controller.render_display = bridge.grid.save_display
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     # Let Python handle signals while Qt runs

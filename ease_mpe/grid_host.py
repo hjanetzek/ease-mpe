@@ -30,6 +30,14 @@ has the ring, to the engine (``easempe_remote_grid_post``): one producer either 
 flags: ``*_PLUGGED`` for what the client offers (GRID, ARC, BUTTONS, KNOBS, DISPLAY), ``*_VISIBLE``
 while it is shown (the grid visible, the user's switch on).
 
+The control socket (control.py, README "Control socket"): ``key_point`` and ``view_point`` give
+the touch point of a key (the client's x, y) and of a point of the view (its pixels), for
+``touch`` as a finger's; ``press`` and ``turn`` hold the buttons and ring keys and turn the knobs
+and rings without a finger (surface_parts.Parts.press / turn: the parts' writer, the engine's
+post while it has the ring), after ``check_part`` (SurfaceError: not offered, hidden, out of
+range); ``dump()`` is the surface's state (the client, the held keys and buttons, the LED levels
+read now, the display's frame number, the layout).
+
 Sliding (``slide``, the default): a finger that moves onto another key releases the one it held
 and presses the one it entered (painting steps, runs). Without it a finger keeps its key until it
 lifts (no accidental steps when it rolls; may suit small screens). Either way a key is down while
@@ -61,6 +69,28 @@ SCAN_MS = 1000
 """The surface directory scanned this often (no client, or watching for a restarted one)."""
 DEFAULT_SIZE = (16, 8)
 """Shown before the client says anything."""
+
+HEADLESS_VIEW = (1280.0, 800.0)
+"""The view laid out without a window (--no-gui): the parts have their places as in a window of
+this size, so scripted touches and the control socket reach them."""
+
+STATE_NAMES = {shm.STARTING: "STARTING", shm.READY: "READY", shm.STOPPED: "STOPPED"}
+FEATURE_NAMES = (("grid", shm.F_GRID), ("arc", shm.F_ARC), ("labels", shm.F_LABELS), ("buttons", shm.F_BUTTONS),
+                 ("knobs", shm.F_KNOBS), ("display", shm.F_DISPLAY))
+PARTS = {
+    # part: (what the client offers, the user's switch, the layout's list, the first one's name)
+    "button": ("buttons", "controls", "buttons", "K1"),
+    "knob": ("knobs", "controls", "knobs", "E1"),
+    "ring": ("arc", "arc", "rings", "the first ring"),
+    "ring_key": ("arc", "arc", "rings", "the first ring's key"),
+}
+"""The parts the control socket presses and turns (``check_part``)."""
+
+
+class SurfaceError(ValueError):
+    """The control socket's request can't reach the surface (no client, a part not offered or
+    hidden, an index out of range); the text says why."""
+
 
 # The host's state (info()["status"])
 OFF = "off"            # not active (another surface is shown)
@@ -548,6 +578,122 @@ class GridHost:
         if self.status == TAKEN:
             return f"{self.choice if self.choice != 'auto' else 'every client'}: taken by another host"
         return f"waiting for {'a client' if self.choice in ('', 'auto') else self.choice}…"
+
+    # -- the control socket
+
+    def _need_client(self) -> None:
+        if self.host is None or not self._alive:
+            raise SurfaceError(f"no client ({self.status_text()})")
+
+    def key_point(self, x: int, y: int, fx: float = 0.5, fy: float = 0.5) -> tuple[float, float]:
+        """The touch point (the key area's) of the client's key x, y (0-based, y from the top) at
+        fx, fy inside it (0..1 from its left / top)."""
+        self._need_client()
+        if not self.offered()["grid"]:
+            raise SurfaceError(f"{self.info()['label']} has no grid")
+        cols, rows = self.shape
+        if not (0 <= x < cols and 0 <= y < rows):
+            raise SurfaceError(f"no key {x},{y}: the client's grid is {cols}x{rows}, x 0..{cols - 1}, "
+                               f"y 0..{rows - 1} (from the top left)")
+        return (x + fx) / cols, (y + fy) / rows
+
+    def view_point(self, px: float, py: float) -> tuple[float, float]:
+        """The touch point (the key area's) of a point of the view in its pixels (the layout's
+        coordinates, as ``dump()["layout"]`` gives them): whatever part is there takes it."""
+        lay = self.layout
+        if lay is None:
+            raise SurfaceError("no layout yet (the view has no size)")
+        k = lay.key
+        return (px - k.x) / k.w, (py - k.y) / k.h
+
+    def check_part(self, part: str, index: int) -> None:
+        """SurfaceError unless ``part`` (PARTS) ``index`` (0-based) is there to press or turn: a
+        client alive, offering it, the user's switch on, the index in range."""
+        offer, switch, attr, first = PARTS[part]
+        self._need_client()
+        noun = {"buttons": "buttons", "knobs": "knobs", "rings": "arc"}[attr]
+        if not self.offered()[offer]:
+            raise SurfaceError(f"{self.info()['label']} has no {noun}")
+        if not self.show[switch]:
+            raise SurfaceError(f"the {noun} {'is' if noun == 'arc' else 'are'} hidden (grid_{switch} off)")
+        lay = self.layout
+        if lay is None:
+            raise SurfaceError("no layout yet (the view has no size)")
+        n = len(getattr(lay, attr))
+        what = part.replace("_", " ")
+        if not 0 <= index < n:
+            raise SurfaceError(f"no {what} {index}: {what}s 0..{n - 1} (0-based: {first} is 0)" if n else
+                               f"no {what} {index}: none shown")
+
+    def press(self, part: str, index: int, down: bool, time_ns: int | None = None) -> bool:
+        """Hold or let go of a button or a ring's key ("button", "ring_key") without a finger;
+        the event is written (or posted to the engine) now. False: no change (held already / not
+        held by the control socket)."""
+        if down:
+            self.check_part(part, index)
+        changed = self.parts.press(part, index, down, time_ns)
+        self.flush()
+        return changed
+
+    def turn(self, part: str, index: int, value: int, fine: bool = False, time_ns: int | None = None) -> None:
+        """Turn a knob by detents or a ring by ticks ("knob", "ring"; + clockwise) without a
+        finger: one event, written (or posted to the engine) now."""
+        self.check_part(part, index)
+        if value:
+            self.parts.turn(part, index, value, fine, time_ns)
+        self.flush()
+
+    def release_presses(self, time_ns: int | None = None) -> None:
+        """The control socket's held buttons and ring keys up."""
+        for part, index in self.parts.pressed():
+            self.parts.press(part, index, False, time_ns)
+        self.flush()
+
+    def dump(self) -> dict:
+        """The surface's state (the control socket's ``dump``): the client (name, instance, state,
+        features), what it offers and what is shown, the held keys, buttons and ring keys (and
+        which the control socket holds), the touches, the LED levels and the arc's rings read
+        now (rows top first; [ring][led]), the knobs' and rings' positions sent, the display's
+        frame number (the latest and the one read), the layout, who writes the events
+        ("python" or "native") and the monotonic time now (ns)."""
+        c = self.client
+        h = self.host
+        features = self.features
+        out = {"status": self.status, "status_text": self.status_text(), "client": c.get("name", ""),
+               "instance": c.get("instance", 0), "label": self.info()["label"], "title": c.get("title", ""),
+               "state": STATE_NAMES.get(c.get("state"), "") if c else "",
+               "features": [name for name, bit in FEATURE_NAMES if features & bit],
+               "offered": self.offered(), "show": dict(self.show), "visible": self.visible,
+               "writer": "native" if self._owner else "python", "events_pushed": self.events_pushed,
+               "now_ns": shm.now_ns()}
+        cols, rows = self.shape
+        grid = (h.read_grid() if h is not None else None) or self.grid
+        out["grid"] = {"cols": cols, "rows": rows, "seq": grid.seq if grid else None,
+                       "intensity": grid.intensity if grid else None,
+                       "levels": [[grid.level[y * shm.GRID_COLS + x] for x in range(cols)] for y in range(rows)]
+                       if grid else None}
+        out["held"] = {"keys": [list(k) for k in sorted(self.held())],
+                       "buttons": [i for i in range(shm.BUTTONS) if self.parts.held_buttons() >> i & 1],
+                       "ring_keys": [i for i in range(shm.RINGS) if self.parts.held_ring_keys() >> i & 1],
+                       "control": [[part, index] for part, index in self.parts.pressed()]}
+        out["touches"] = self.touches()
+        out["parts_touches"] = self.parts.touching()
+        arc = (h.read_arc() if h is not None else None) or self.arc
+        n = min(shm.RINGS, arc.rings) if arc else 0
+        out["arc"] = {"rings": n, "seq": arc.seq if arc else None, "intensity": arc.intensity if arc else None,
+                      "levels": [list(arc.level[r * shm.RING_LEDS:(r + 1) * shm.RING_LEDS]) for r in range(n)]}
+        ctl = self.controls
+        out["knob_positions"] = [self.parts.knob_position.get(i, 0) for i in range(len(ctl.knobs) if ctl else 0)]
+        out["ring_positions"] = [self.parts.ring_position.get(i, 0) for i in range(self.rings())]
+        out["controls"] = {"buttons": [b.name for b in ctl.buttons] if ctl else [],
+                           "knobs": [{"name": k.name, "steps": k.steps} for k in ctl.knobs] if ctl else []}
+        info = self.display_info
+        out["display"] = {"frame": h.display_frame() if h is not None else 0,
+                          "read": self.display[0] if self.display else 0,
+                          "format": info.format if info else None, "width": info.width if info else None,
+                          "height": info.height if info else None}
+        out["layout"] = self.layout.dict() if self.layout is not None else None
+        return out
 
     # -- the blocks
 
