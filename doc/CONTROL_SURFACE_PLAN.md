@@ -146,6 +146,9 @@ bits (never 0), renewed every 250 ms (`EASEMPE_SURFACE_HEARTBEAT_MS`). A heartbe
 
 - the client writes `client_heartbeat_ms`, `client_state` (starting, ready, stopped), what it has
   (`grid_wanted_cols/rows`, `arc_wanted_rings`) and what it takes (`events_wanted`);
+- `client_state` **STARTING**: the client runs; its controls may not respond yet. Hosts keep the surface
+  usable (grid and arc plugged, shown and played) and may show the controls (buttons, knobs) as disabled.
+  **READY**: everything responds. **STOPPED** (or a lapse): the client is gone;
 - the host writes `host_pid`, `host_id` (new at every attach), `host_heartbeat_ms` and
   `host_flags`: `GRID_PLUGGED` (it offers the grid: the client plugs its virtual device),
   `GRID_VISIBLE` (and shows it now), the same for the arc; and the size requests;

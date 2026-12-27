@@ -103,6 +103,30 @@ class DiscoveryTest(GridCase):
         h2.tick()
         self.assertEqual(h2.status, READY)
 
+    def test_starting_client(self):
+        """STARTING (a client still starting, e.g. norns before its startup is over): the surface is usable,
+        the grid plugged and played; only STOPPED (or a lapse) ends it."""
+        c = self.client()
+        c.set_state(shm.STARTING)
+        h = self.host()
+        h.set_active(True)
+        h.set_visible(True)
+        self.assertEqual(h.status, READY)
+        self.assertEqual(c.host_flags, shm.GRID_PLUGGED | shm.GRID_VISIBLE)
+        self.assertEqual(h.info()["state"], shm.STARTING)
+        c.pop_all()
+        h.touch(DOWN, 1, 1.5 / 16, 2.5 / 8)
+        h.touch(UP, 1, 1.5 / 16, 2.5 / 8)
+        self.assertEqual(self.keys(c.pop_all()), [(shm.EV_KEY, 1, 2, 1), (shm.EV_KEY, 1, 2, 0)])
+        c.set_state(shm.READY)
+        h.tick()
+        self.assertEqual(h.info()["state"], shm.READY)
+        self.assertEqual(h.status, READY)
+        c.set_state(shm.STOPPED)
+        self.later(SCAN_MS)
+        h.tick()
+        self.assertNotEqual(h.status, READY)
+
     def test_choice(self):
         self.client("norns", 0)
         self.client("norns", 1)

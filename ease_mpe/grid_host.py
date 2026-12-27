@@ -326,7 +326,8 @@ class GridHost:
         return {"status": self.status, "clients": list(self.clients), "client": c.get("name", ""),
                 "instance": c.get("instance", 0), "title": c.get("title", ""),
                 "label": client_label(c["name"], c["instance"]) if c else "", "choice": self.choice,
-                "shape": self.shape, "request": self.size or self.wanted()}
+                "shape": self.shape, "request": self.size or self.wanted(),
+                "state": c.get("state", shm.STOPPED)}  # STARTING: usable, its controls may not respond yet
 
     def status_text(self) -> str:
         """For people: "norns-0: ready", "waiting for norns-0…"."""
