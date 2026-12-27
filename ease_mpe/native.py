@@ -829,12 +829,14 @@ class NativeEngine:
         self._lib.easempe_remote_grid_release(self.handle)
 
     def remote_grid_post(self, kind: int, x: int, value: int, touch: int = 0xFF, flags: int = 0,
-                         time_ns: int | None = None) -> None:
+                         time_ns: int | None = None, y: int = 0) -> None:
         """An event of the surface's other parts (surface_shm.EV_BUTTON, EV_KNOB, EV_ENC,
-        EV_ENC_KEY) for the engine to write while it has the grid (easempe_remote_grid_post: in
-        order with the touches; the held buttons and ring keys before a BUTTON and an ENC_KEY)."""
+        EV_ENC_KEY) or a key held without a finger (EV_KEY at x, y; 2.3) for the engine to write
+        while it has the grid (easempe_remote_grid_post: in order with the touches; the held
+        buttons, ring keys and keys before a BUTTON, an ENC_KEY and a KEY; a posted key is one
+        more holder besides the fingers)."""
         from .surface_shm import SurfaceEvent, now_ns
-        ev = SurfaceEvent(now_ns() if time_ns is None else int(time_ns), int(kind), int(touch), int(x), 0,
+        ev = SurfaceEvent(now_ns() if time_ns is None else int(time_ns), int(kind), int(touch), int(x), int(y),
                           int(value), 0, 0, 0, int(flags))
         _check(self._lib.easempe_remote_grid_post(self.handle, ctypes.byref(ev)), "remote_grid_post")
 

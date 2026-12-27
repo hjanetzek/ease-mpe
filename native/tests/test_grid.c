@@ -373,7 +373,7 @@ static void test_post(void)
 
     /* the arguments */
     CHECK_EQ(easempe_remote_grid_post(e, NULL), -EINVAL);
-    int bad[][3] = {{EASEMPE_EV_KEY, 0, 1}, {EASEMPE_EV_KEY_MOVE, 0, 0}, {EASEMPE_EV_RESET, 0, 0},
+    int bad[][3] = {{EASEMPE_EV_KEY, 32, 1}, {EASEMPE_EV_KEY, 0, 2}, {EASEMPE_EV_KEY_MOVE, 0, 0}, {EASEMPE_EV_RESET, 0, 0},
                     {EASEMPE_EV_NONE, 0, 0}, {EASEMPE_EV_BUTTON, 8, 1}, {EASEMPE_EV_BUTTON, 0, 2},
                     {EASEMPE_EV_KNOB, 8, 1}, {EASEMPE_EV_ENC, 4, 1}, {EASEMPE_EV_ENC_KEY, 4, 1},
                     {EASEMPE_EV_ENC_KEY, 0, -1}, {99, 0, 0}};
@@ -394,10 +394,96 @@ static void test_post(void)
     munmap(s, sizeof *s);
 }
 
+/* (2.3) Keys posted without a finger: one more holder of the key besides the fingers (down for
+ * the first holder, up for the last, EV_NO_TOUCH), the held block before each event, a post
+ * twice once, released with the grid */
+static void test_post_key(void)
+{
+    easempe_surface *s = client();
+    easempe *e = engine();  /* the grid rect is the whole 1600 x 800 screen */
+    easempe_remote_grid g;
+    easempe_remote_grid_init(&g);  /* 16 x 8: a key is 100 x 100 */
+    CHECK_EQ(easempe_set_remote_grid(e, s, sizeof *s, &g), 0);
+    easempe_surface_event p = post_event(EASEMPE_EV_KEY, 2, 1, 0, 1000);
+    p.y = 3;
+    p.touch = EASEMPE_EV_NO_TOUCH;
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);
+    CHECK_EQ(easempe_remote_grid_post(e, &p), 0);  /* held by the post already: nothing */
+    easempe_sync(e);
+    easempe_surface_event evs[16];
+    CHECK_EQ(pop(s, evs, 16), 1);
+    CHECK_EQ(evs[0].kind, EASEMPE_EV_KEY);
+    CHECK_EQ(evs[0].x, 2);
+    CHECK_EQ(evs[0].y, 3);
+    CHECK_EQ(evs[0].value, 1);
+    CHECK_EQ(evs[0].touch, EASEMPE_EV_NO_TOUCH);
+    CHECK_EQ(evs[0].flags, 0);
+    CHECK_EQ(evs[0].time_ns, 1000);
+    CHECK_EQ(s->held.key[3], 1u << 2);
+
+    /* a finger on the same key: no event; the post lets go: the finger still holds it */
+    frame(e, 30000000, 20, 250, 350);
+    p.value = 0;
+    p.time_ns = 2000;
+    easempe_remote_grid_post(e, &p);
+    easempe_remote_grid_post(e, &p);  /* not held by a post: nothing */
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 0);
+    CHECK_EQ(s->held.key[3], 1u << 2);
+    /* the post again, the finger lifts: still held; the post lets go: up */
+    p.value = 1;
+    easempe_remote_grid_post(e, &p);
+    frame(e, 30010000, -1, 0, 0);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 0);
+    CHECK_EQ(s->held.key[3], 1u << 2);
+    p.value = 0;
+    p.time_ns = 3000;
+    easempe_remote_grid_post(e, &p);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 1);
+    CHECK_EQ(evs[0].value, 0);
+    CHECK_EQ(evs[0].touch, EASEMPE_EV_NO_TOUCH);
+    CHECK_EQ(evs[0].time_ns, 3000);
+    CHECK_EQ(s->held.key[3], 0);
+
+    /* outside the grid shown (16 x 8): dropped */
+    p = post_event(EASEMPE_EV_KEY, 20, 1, 0, 4000);
+    easempe_remote_grid_post(e, &p);
+    p.x = 1;
+    p.y = 9;
+    easempe_remote_grid_post(e, &p);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 0);
+
+    /* the release forgets the posted key: a post up after it changes nothing */
+    p = post_event(EASEMPE_EV_KEY, 0, 1, 0, 5000);
+    easempe_remote_grid_post(e, &p);
+    easempe_remote_grid_release(e);
+    p.value = 0;
+    easempe_remote_grid_post(e, &p);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 2);
+    CHECK_EQ(evs[1].kind, EASEMPE_EV_RESET);
+    CHECK_EQ(s->held.key[0], 0);
+
+    /* the grid's end too */
+    p.value = 1;
+    easempe_remote_grid_post(e, &p);
+    easempe_set_remote_grid(e, NULL, 0, NULL);
+    easempe_sync(e);
+    CHECK_EQ(pop(s, evs, 16), 2);
+    CHECK_EQ(evs[1].kind, EASEMPE_EV_RESET);
+    CHECK_EQ(s->held.key[0], 0);
+    easempe_destroy(e);
+    munmap(s, sizeof *s);
+}
+
 int main(void)
 {
     test_device_keys();
     test_post();
+    test_post_key();
     test_arguments();
     test_latency();
     printf("%d checks, %d failures\n", checks, failures);

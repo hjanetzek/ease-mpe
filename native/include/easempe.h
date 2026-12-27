@@ -659,7 +659,7 @@ void easempe_remote_grid_init(easempe_remote_grid *grid);  /* 16 x 8, sliding, n
  * change are ignored until they lift. */
 int easempe_set_remote_grid(easempe *engine, void *surface, size_t length, const easempe_remote_grid *grid);
 /* Every key, ring key and button up (the held blocks cleared, EV_RESET if any was held, also a
- * posted ring key or button), the touches forgotten: the host hid the grid or lost its client. */
+ * posted key, ring key or button), the touches forgotten: the host hid the grid or lost its client. */
 int easempe_remote_grid_release(easempe *engine);
 /* (2.2) The host's events for the surface's other parts (its buttons, knobs, arc rings: the host
  * reads those touches itself) written by the engine while it has the grid, so the ring keeps one
@@ -667,10 +667,15 @@ int easempe_remote_grid_release(easempe *engine);
  * time_ns as given; the client is woken with the batch's wake. EASEMPE_EV_BUTTON (x < 8, value 1
  * or 0): the held buttons (easempe_surface_buttons_held) updated first, as
  * easempe_surface_push_button; EASEMPE_EV_ENC_KEY (x < 4, value 1 or 0): the held block's
- * ring_keys first; EASEMPE_EV_KNOB (x < 8), EASEMPE_EV_ENC (x < 4) as they are. Other kinds (the
- * keys, RESET) or indexes: -EINVAL. Without a grid when it runs, it is dropped (the host posts only
- * while the engine has its memory). easempe_remote_grid_release and the grid's end also release
- * the posted ring keys and buttons. */
+ * ring_keys first; EASEMPE_EV_KNOB (x < 8), EASEMPE_EV_ENC (x < 4) as they are. (2.3)
+ * EASEMPE_EV_KEY (x < 32, y < 32, value 1 or 0): a key held without a finger (a controller's
+ * button mapped to it): it counts as one more finger on the key, so the key is down while a
+ * finger or the post holds it, one event down for the first holder and one up for the last
+ * (EASEMPE_EV_NO_TOUCH, no position or z: flags 0), the held block before it; a second post down
+ * (up) of the same key changes nothing, a post down outside the grid's cols x rows is dropped.
+ * Other kinds (KEY_MOVE, RESET) or indexes: -EINVAL. Without a grid when it runs, it is dropped
+ * (the host posts only while the engine has its memory). easempe_remote_grid_release and the
+ * grid's end also release the posted keys, ring keys and buttons. */
 struct easempe_surface_event;
 int easempe_remote_grid_post(easempe *engine, const struct easempe_surface_event *event);
 

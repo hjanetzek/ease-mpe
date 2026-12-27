@@ -29,7 +29,9 @@ typedef struct remote_grid {
     easempe_remote_grid cfg;
     rg_touch touches[EASEMPE_MAX_TOUCHES];  /* in landing order */
     int32_t ntouches;
-    uint16_t count[EASEMPE_SURFACE_GRID_ROWS][EASEMPE_SURFACE_GRID_COLS];  /* fingers per key [y][x] */
+    uint16_t count[EASEMPE_SURFACE_GRID_ROWS][EASEMPE_SURFACE_GRID_COLS];  /* holders per key [y][x]: the
+                                 * fingers and a posted key */
+    uint32_t posted[EASEMPE_SURFACE_GRID_ROWS];  /* the keys held by posts (bit x of row y) */
     int32_t pending;            /* pushed since the last wake */
     uint64_t pushed;            /* events written (or dropped: the ring was full) */
 } remote_grid;
@@ -45,13 +47,15 @@ void rg_set(remote_grid *g, easempe_surface *s, const easempe_remote_grid *cfg);
 void rg_input(remote_grid *g, int kind, int32_t id, int from_device, int has_pos, double x, double y,
               const model_raw *raw, uint64_t time_us);
 /* Every key, ring key and button up (the held blocks cleared; EV_RESET if any touch, key, ring
- * key or button was held), touches forgotten */
+ * key or button was held), touches and posted keys forgotten */
 void rg_release(remote_grid *g);
 /* A posted event's validity (easempe_remote_grid_post): 0 or -EINVAL */
 int rg_post_check(const easempe_surface_event *ev);
-/* A host's event for the other parts (a button, a knob, a ring, a ring key) into the ring, as
- * the host's helpers write it: the held buttons before EV_BUTTON, the held block's ring keys
- * before EV_ENC_KEY. Nothing without memory. */
+/* A host's event for the other parts (a button, a knob, a ring, a ring key) or a key without a
+ * finger into the ring, as the host's helpers write it: the held buttons before EV_BUTTON, the
+ * held block's ring keys before EV_ENC_KEY. A posted EV_KEY holds its key as one more finger
+ * would (down for the first holder, up for the last; posted twice: once; a key outside the
+ * grid's cols x rows: dropped). Nothing without memory. */
 void rg_post(remote_grid *g, const easempe_surface_event *ev);
 /* Wake the client if this pushed since the last wake (after a touch frame, a command batch) */
 void rg_wake(remote_grid *g);

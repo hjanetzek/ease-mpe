@@ -114,6 +114,7 @@ void rg_release(remote_grid *g)
         had |= easempe_surface_load(&g->s->held.ring_keys) != 0 || easempe_surface_buttons_held_mask(g->s) != 0;
     g->ntouches = 0;
     memset(g->count, 0, sizeof g->count);
+    memset(g->posted, 0, sizeof g->posted);
     if (g->s != NULL && had) {
         write_held_rings(g, 0);
         easempe_surface_set_buttons_held(g->s, 0);
@@ -134,15 +135,44 @@ int rg_post_check(const easempe_surface_event *ev)
         return ev->x < EASEMPE_SURFACE_RINGS ? 0 : -EINVAL;
     case EASEMPE_EV_ENC_KEY:
         return ev->x < EASEMPE_SURFACE_RINGS && (ev->value == 0 || ev->value == 1) ? 0 : -EINVAL;
+    case EASEMPE_EV_KEY:
+        return ev->x < EASEMPE_SURFACE_GRID_COLS && ev->y < EASEMPE_SURFACE_GRID_ROWS &&
+                       (ev->value == 0 || ev->value == 1)
+                   ? 0
+                   : -EINVAL;
     default:
-        return -EINVAL;  /* the keys are the grid's (its touches), RESET the release's */
+        return -EINVAL;  /* KEY_MOVE is a finger's, RESET the release's */
     }
+}
+
+/* A posted key (GridHost.post_key): one more holder of the key, without a finger */
+static void post_key(remote_grid *g, const easempe_surface_event *ev)
+{
+    int kx = ev->x, ky = ev->y;
+    uint32_t bit = 1u << kx;
+    if (!(g->posted[ky] & bit) == !ev->value || (ev->value && (kx >= g->cfg.cols || ky >= g->cfg.rows)))
+        return;  /* held (let go of) by a post already, or down outside the grid shown */
+    if (ev->value) {
+        g->posted[ky] |= bit;
+        if (++g->count[ky][kx] != 1)
+            return;
+    } else {
+        g->posted[ky] &= ~bit;
+        if (--g->count[ky][kx] != 0)
+            return;
+    }
+    write_held(g);
+    push(g, EASEMPE_EV_KEY, EASEMPE_EV_NO_TOUCH, kx, ky, ev->value, 0, 0, 0, 0, ev->time_ns);
 }
 
 void rg_post(remote_grid *g, const easempe_surface_event *ev)
 {
     if (g->s == NULL)
         return;
+    if (ev->kind == EASEMPE_EV_KEY) {
+        post_key(g, ev);
+        return;
+    }
     if (ev->kind == EASEMPE_EV_BUTTON) {
         /* the held buttons first (Host.button, easempe_surface_push_button) */
         uint32_t mask = easempe_surface_buttons_held_mask(g->s);
