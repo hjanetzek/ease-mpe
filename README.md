@@ -3,7 +3,8 @@
 A touchscreen MPE instrument and touch controller for Linux (PySide6/QML): isomorphic grids,
 keyboards and drum pads with visual feedback and Erae-like modes, a handpan, two-hand layouts,
 the thunder layout (after the Buchla Thunder overlay for the Sensel Morph), a remote
-monome-like grid for other programs (norns, sequencers; "Remote grid"), and touch versions of
+monome-like grid for other programs, with norns' screen, keys, encoders and arc beside it
+(norns, sequencers; "Remote grid"), and touch versions of
 the controllers DrivenByMoss supports.
 
 It is also a library: the Qt-free core (instrument, settings, MIDI output interface) and the QML
@@ -407,6 +408,46 @@ The keys are square and as large as the window allows (letterboxed). A key at le
 pad; the LEDs are a warm white whose brightness follows the level and the client's intensity
 (the theme's `gridLed`, `gridCurve`). The options are saved.
 
+#### The whole norns on one screen
+
+A client may offer more than a grid: **a screen, buttons, knobs and an arc** (norns: its 128 × 64
+screen, K1–K3, E1–E3 and its virtual arc). `--mode grid` then shows all of it at once, so norns
+plays from the touchscreen alone (no zynthian, no hardware): the grid fills the main area, a
+strip holds the screen with E1 and K1 left of it and E2 E3 over K2 K3 right of it (norns' own
+order), the arc's rings sit in the strip, beside the grid or under it, whatever leaves the grid's
+keys the largest (on a 1280 × 800 screen with a 16 × 8 grid: the strip on top, the screen about
+390 × 195; a 16 × 16 grid moves it to the left side, with a larger screen; portrait stacks them).
+A client with only a grid looks as before.
+
+To run it with norns: start norns separately (norns-ease's headless norns, e.g. its `norns-run`;
+it makes `surface-norns-<N>.shm` itself), then
+
+    ease-mpe --mode grid                   # finds norns-0 (or --grid-client norns-1)
+
+The screen is drawn by norns-ease's renderer (`norns_host.display`, from norns-ease's
+`linux/python`; put it on `PYTHONPATH` or install it) with norns' own fonts, sharp at any size;
+ease-mpe doesn't depend on it, and without it the screen says "norns_host not installed". While
+norns is still starting, its screen is dimmed and its buttons and knobs are greyed (they may not
+respond yet).
+
+- **Buttons** (K1–K3): a touch presses, the lift releases; several at once (hold K1 and press K2
+  with a second finger). A light inside shows the client's level if it has one.
+- **Knobs** (E1–E3, endless): **turn by a circular drag** around the knob, one turn of the finger
+  one turn of the knob (24 detents a turn, or the client's own). A finger landing in the knob's
+  centre drags **vertically** instead (up turns clockwise, the knob's height a quarter turn).
+- **Arc rings**: a circular drag on a ring turns it (1024 ticks a turn); a tap in its centre is
+  the ring's key; small rings (under 80 px) turn by a vertical drag.
+- **Fine**: while a second finger rests on the controls' strip (not on a button) or on the knob
+  itself, a knob turns at a quarter of the speed; while one rests on the arc's background or on
+  the ring, a ring at an eighth. Nothing is lost between the steps.
+- **Screen, Controls, Arc** (in the bar, `--grid-screen`, `--grid-controls`, `--grid-arc`, saved):
+  show or hide the parts; a hidden part lets go of what it held. The client still has them
+  (norns keeps its arc plugged).
+
+With the native engine on the device the engine writes the grid's keys (as before) and also the
+other parts' events, which ease-mpe hands it (doc/NATIVE.md "The remote grid"); a touch outside
+the grid comes back from the engine as a sample and is played by the same code as a mouse click.
+
 ## Touch debug and expression mapping
 
 **The debug view** (key **D**, "Debug" in the settings bar, `--touch-debug [overlay|panel]`)
@@ -601,7 +642,8 @@ With the library built, `tests/test_native.py` compares the MIDI of the Python a
 path byte by byte (scripted touches, a fuzz, evdev replays, the app); without it they are
 skipped. The GUI tests run offscreen (the test sets QT_QPA_PLATFORM=offscreen); the ALSA test is skipped
 without a usable sequencer; `tests/test_no_qt.py` checks that the core imports with PySide6
-blocked. The tests need no config and no writable home (they set a temporary
+blocked. The combined view's display tests draw norns' screen with norns-ease's renderer: put its
+`linux/python` on `PYTHONPATH` (`norns_host`); without it those are skipped. The tests need no config and no writable home (they set a temporary
 `XDG_CONFIG_HOME`; the app's runs pass their own directories or `--no-save`).
 
 ## Tools

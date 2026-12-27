@@ -7,8 +7,11 @@ ease-mpe hosts the remote grid (`--mode grid`: `ease_mpe/grid_host.py`, `qt_surf
 `RemoteGrid.qml`) with a reference client (`ease_mpe/grid_demo.py`); with the native engine its
 thread writes the key events (phase 3: `easempe_set_remote_grid`, §5 "The hand-over"). Status
 2026-12-27: the layout **1.1** (§10: buttons, knobs and a display, appended after 1.0) is in the
-header, the Python reference and the tests; no UI for it yet. Next: ease-mpe's norns view (§10,
-"Order"), and the arc (phase 4). The user's decisions on §9 are in §9.
+header, the Python reference and the tests; **the combined view and the arc (phase 4) are done**
+(branch `norns-view`): `--mode grid` shows a client's grid, screen, buttons, knobs and arc on one
+screen (§2 "Both on one screen", §5, §10), with the native engine writing the other parts'
+events posted to it (libeasempe 2.2.0, `easempe_remote_grid_post`). Next: the Duet with a real
+norns; zynthian (phase 5). The user's decisions on §9 are in §9.
 
 ## 1. Goal and roles
 
@@ -95,6 +98,11 @@ inside zynthian (EMBEDDING.md), and the same surfaces are zynthian's.
   small rings) turns too: one ring height = 1/4 turn, up clockwise.
 - **Key per ring:** a tap in the ring's centre disc (inside 45 % of its radius): EV_ENC_KEY down /
   up. A touch that starts in the centre stays the key and doesn't turn.
+- **As built (phase 4, `surface_parts.py`):** as above; the vertical drag is for small rings
+  (radius under 40 px), larger ones turn only by the circular drag (a vertical drag on a ring's
+  side would turn it the other way round on the other side). The fine finger: one resting on the
+  arc's area (not on a ring) or a second one on the same ring (the first one turns it). The
+  fractions are kept per finger (no tick lost), at most one EV_ENC per ring per touch frame.
 - **Labels:** a name per ring (≤ 16 bytes), drawn under it.
 
 ### Both on one screen
@@ -105,6 +113,23 @@ the grid in landscape when the width left over is at least a quarter of the scre
 a row under it; a switch shows either one full size. Separate pages (a grid page, an arc page) are
 the same components placed by a host (zynthian's own layout); the QML items are independent:
 `RemoteGrid` and `RemoteArc` take a surface object each.
+
+**As built (the combined view, with 1.1's screen, buttons and knobs):** `RemoteSurface.qml` shows
+every part the client offers (F_GRID, F_DISPLAY, F_BUTTONS / F_KNOBS, F_ARC with rings), placed by
+`ease_mpe/surface_layout.py` (Qt-free, so the same rects place the items and hit-test the
+touches, also the native engine's): the screen with the controls in norns' order (E1 and K1 left
+of it, E2 E3 over K2 K3 right of it) form a **strip**, on top of the grid or left of it; the rings
+go into the strip, in a column right of the grid or in a row under it. Every arrangement is
+tried and the one whose grid keys are the largest wins; the strip takes a share of the view
+(27 % of the height on top, 30 % of the width at the side) even when the grid could use it, and
+grows into what the grid can't use (a 16 × 16 grid on a landscape screen: a side strip with a
+large screen); minimums (a 52 px control cell, a 64 px screen, a 96 px ring) shrink only for
+views too small for them. 1280 × 800 with a 16 × 8 grid: the strip on top, the screen 388 × 194,
+the knobs 76 px, the rings 139 px, keys of 65 px. Portrait stacks them (strip, grid, rings). The
+user's switches (the bar's Screen, Controls, Arc; `grid_screen`, `grid_controls`, `grid_arc`)
+hide a part (it lets go of what it holds; the client keeps it plugged, only `*_VISIBLE` clears).
+A separate `RemoteArc` item for a host's own pages is not built: a host places the same parts
+through the layout's rects.
 
 ### What is reused
 
@@ -308,6 +333,23 @@ inline helpers *are* the API.
   fed to a running engine thread without SCHED_FIFO, a client thread asleep in
   `easempe_surface_wait`): from the frame's time to the client running again, median 12 µs, p90
   21 µs, p99 69 µs, max 0.1 ms; no Python on the path.
+- **The display, the rings (the combined view):** the display's `frame` is polled at the same
+  tick; a moved frame is copied (`Host.read_display`) only while the display is shown, and
+  `SurfaceDisplay` (`qt_surface.py`) renders it into one texture only on a new frame or a resize:
+  norns' display list through norns-ease's `norns_host.display.render` at the item's device
+  pixels (sharp at any size; imported at use time, ease-mpe doesn't depend on it), GRAY8 /
+  ARGB32 as their own pixels, scaled nearest. Measured offscreen on the development machine with
+  a fake norns publishing at 30 Hz: one render per frame, render and upload 0.7 ms (median) at
+  390 × 195, the bridge's tick 0.08 ms; the renderer alone 0.3 ms for a simple frame and 1.3 ms
+  for a dense one (317 ops), mostly Python per op, little per pixel. A ring is a
+  `QQuickPaintedItem` (`RingLevels`) painted again only when the arc block changed.
+- **The other parts' touches:** one touch area over the whole view gives every touch to the host
+  normalised to the key area; a touch landing on the keys is the grid's, one landing elsewhere
+  the other parts' (buttons, knobs, rings: `surface_parts.Parts`, in the view's pixels through
+  the layout's key rect), and its moves and lift follow it there. With the native engine its
+  device touches outside the grid rect come back as samples without `EASEMPE_SAMPLE_GRID` and
+  take the same way; the parts' events go to the engine (`easempe_remote_grid_post`) while it
+  has the ring, so it stays the one producer (below).
 - **Touches, Python (the fallback and phase 2):** Qt touch points → the bridge → `Host.key()` and
   `Host.wake()` on the Qt thread. Slower (the Qt event loop, the GIL) but the same events. As
   built: the touches go through the instrument (`Instrument.touch` → `Instrument.grid_sink` →
@@ -330,6 +372,15 @@ inline helpers *are* the API.
   are taken by the side whose flag they carry. `tests/test_grid_native.py` checks it: no host
   write while the engine has the memory, the engine silent after the sync, a lapse, an exited
   client, a restart, the grid hidden and off, the engine thread while the host ticks.
+  **The other parts (2.2):** while the engine has the ring the host posts its buttons', knobs',
+  rings' and ring keys' events (`easempe_remote_grid_post`, queued with the touches, pushed in
+  order, woken with the batch). The engine keeps the held words as the host's helpers do: the
+  held buttons before EV_BUTTON, the held block's `ring_keys` before EV_ENC_KEY (the posted
+  command carries only the event; the Python host's `Host.button` / `ring_key` do the same, and
+  `tests/test_surface_parts.py` compares the two byte for byte). The engine's release and its
+  letting go clear them too (EV_RESET when anything was held), and the host forgets its parts'
+  held state with them. The engine takes the ring only from a client with a grid (F_GRID): for
+  one without, the host writes everything.
 - **Presence:** the host renews its heartbeat from its UI loop (250 ms); it is hidden-tolerant:
   2 s of a stalled UI thread (GC, a page load) don't unplug the client's grid.
 - **The client** sleeps in `easempe_surface_wait` (a thread of its own, e.g. next to matron's
@@ -416,12 +467,17 @@ In norns-ease (the norns-noodles session's work, after phase 2):
    held blocks byte for byte over scripted and random sequences, 48 random variants of size,
    slide, events wanted and z, an overflowing ring and the evdev replay with several slots; the
    hand-over).
-4. **The arc:** `RemoteArc.qml`, the gestures (circular drag, fine, centre key), in Python and in
-   the engine.
+4. **The arc (done 2026-12-27, with the combined view):** the rings in `RemoteSurface.qml`
+   (`RingLevels`), the gestures (circular drag, fine, centre key; a vertical drag for small rings)
+   in Python (`surface_parts.py`); the engine writes them posted (`easempe_remote_grid_post`), it
+   doesn't hit-test the rings itself (the host reads those touches from its samples: the rings
+   need no µs latency, and one gesture implementation serves the mouse, Qt touches and the
+   device).
 5. **zynthian:** the surfaces in zynthian's QML (the norns widget's grid replaced), the in-process
    memory (`from_address`) for zynseq and others.
 6. **Layout 1.1 (the header done 2026-12-27, §10):** buttons, knobs and a display in the header,
-   `surface_shm.py` and the tests; next ease-mpe's norns view (§10 "Order"), before phase 4.
+   `surface_shm.py` and the tests; **the norns view done 2026-12-27** (the combined view, §2,
+   §5, §10 "Order").
 
 ## 9. Decisions (the user's, 2026-12-26)
 
@@ -534,16 +590,33 @@ with the latest frame and `frame` (in the block) counts the frames published (0:
 | EV_BUTTON, EV_KNOB | takes | pushes |
 | BUTTONS/KNOBS/DISPLAY_PLUGGED/_VISIBLE | reads | writes |
 
-With the native engine on the ring (§5 "The hand-over") only the engine pushes events; until it
-takes buttons and knobs too, the host's button and knob events need the ring back (or are posted
-to the engine as its touches are): a decision for the norns view.
+With the native engine on the ring (§5 "The hand-over") only the engine pushes events: the host's
+button and knob events are **posted to the engine** (`easempe_remote_grid_post`, libeasempe
+2.2.0); the engine writes the held buttons before each EV_BUTTON itself, as
+`easempe_surface_push_button` does.
+
+### The norns view (as built)
+
+- **K1–K3:** a touch presses (EV_BUTTON 1, the held mask first), the last finger's lift releases;
+  several at once (K1 held, K2 with a second finger); a finger sliding off keeps its button. The
+  client's `button_led` shows as a light. Greyed while the client is STARTING; the events go
+  anyway (norns drops them itself until it is ready).
+- **E1–E3:** a circular drag around the knob, one turn of the finger one turn of the knob,
+  `knob_steps` detents to the turn (24 when the client gives none), + clockwise (EV_KNOB); a finger
+  landing in the knob's centre (inside 35 % of its radius) drags vertically instead (up
+  clockwise, the knob's height a quarter turn). **Fine:** while another finger rests on the
+  controls' strip (not on a button: K1 held with E2 is norns' alternate function, not fine) or a
+  second one on the same knob, a quarter of the steps, EV_F_FINE; the fractions are kept, no step
+  is lost. At most one EV_KNOB per knob per touch frame.
+- **The display:** §5 "The display, the rings"; dimmed while STARTING; "norns_host not installed"
+  where norns-ease's renderer isn't importable.
 
 ### Order
 
 1. **This step (done):** the header, `surface_shm.py`, the tests and this section.
-2. **ease-mpe's norns view:** the display drawn by norns' renderer (`norns_display.py`, which
-   norns-ease ships as `norns_host.display`), the buttons and knobs as touch controls (a tap for
-   a button, a drag for a knob, fine with a second finger as on the arc), next to the grid; then
-   phase 4 (the arc).
+2. **ease-mpe's norns view (done 2026-12-27):** the display drawn by norns' renderer
+   (`norns_host.display`), the buttons and knobs as touch controls (a tap for a button, a circular
+   drag for a knob, fine with a second finger as on the arc), next to the grid; and phase 4 (the
+   arc).
 3. ease-mpe only **attaches**: a separate launcher starts norns; ease-mpe finds its file as
    today (§3 "The file, naming, discovery").

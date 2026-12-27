@@ -1,6 +1,20 @@
 # ease-mpe: status
 
 **Where to pick up (2026-12-27):**
+- **The combined surface view** (branch `norns-view`; CONTROL_SURFACE_PLAN.md §2, §10, phase 4):
+  `--mode grid` shows what the client offers: the grid, norns' screen (norns_host.display,
+  optional at runtime; GRAY8 / ARGB32 as textures), K1–K3 and E1–E3 in norns' order beside it, the
+  arc's rings (phase 4: circular drag, 1024 ticks a turn, fine 1/8 with a resting finger, the
+  centre key). `surface_layout.py` (a strip on top or at the side, the rings in the strip, right
+  of the grid or under it; the arrangement with the largest grid keys), `surface_parts.py` (the
+  gestures; knobs: circular, vertical in the centre, fine 1/4), `RemoteSurface.qml` (the display
+  rendered only on a new frame or a resize: about 0.7 ms a frame at 390 × 195 on the development
+  machine), the bar's Screen / Controls / Arc (state version 12), the host flags of every part,
+  STARTING greys and dims. Native: libeasempe 2.2.0 `easempe_remote_grid_post` (the parts'
+  events through the engine while it has the ring; the held buttons and ring keys kept by it;
+  byte parity with the Python host), the samples of a touch outside the grid without
+  `EASEMPE_SAMPLE_GRID` (the parts take them). **Not yet on the Duet, not yet with a real
+  norns.**
 - **Surface layout 1.1** (branch `surface-v1.1`; CONTROL_SURFACE_PLAN.md §10): buttons, knobs and
   a display appended to `easempe_surface.h` (280192 bytes; a 1.1 side refuses 1.0 files):
   EV_BUTTON / EV_KNOB, the held-buttons mask before every button event (cleared on RESET), the

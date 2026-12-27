@@ -265,7 +265,7 @@ differ from the last values sent; `reset()` adds CC123 on every channel notes pl
 
 `engine.addImportPath(ease_mpe.qml_import_path())`, then `import EaseMpe`. Files:
 `KeyGrid`, `KeyCell`, `TouchMarker` (the grid), `PadSurface` (the pads), `RemoteGrid` (a
-client's grid: below), `ExpressionRings`,
+client's grid: below), `RemoteSurface` (a client's grid, screen, buttons, knobs and arc), `ExpressionRings`,
 `VelocityFlash` (the touches' expression), `EaseTheme` (the look), and the standalone app's
 `TopBar` (settings), `StatusBar`, `MidiMonitor`. `qml_import_path()` also holds `Main.qml`, the
 standalone window (the same pieces).
@@ -357,6 +357,40 @@ sees `GRID_VISIBLE`; false: every key up), `levelRevision` (one per LED change),
 `labelRevision`, `labels` ({x, y, text}), `groups` ({x1, y1, x2, y2, style, region, name}),
 `title` (the client's title line), `script`, `touches` ({id, x, y, kx, ky}),
 `touchDown/touchMove/touchUp(id, x, y)` (normalised to the key area).
+
+### RemoteSurface (a client's whole surface: the combined view)
+
+`RemoteSurface { surface: grid }` shows what the client offers by its features (version 1.1 of
+the surface, CONTROL_SURFACE_PLAN.md §10): the grid (a `RemoteGrid` inside), the display (norns'
+screen), the buttons and knobs (K1–K3, E1–E3) and the arc's rings, placed by
+`ease_mpe.surface_layout` (Qt-free) for the item's size; with only a grid it is a `RemoteGrid`.
+One touch area covers it all: the touches go to `surface.touchDown/...` normalised to the key
+area (`keyRect`, the native transform's grid rect: give it to `setGridGeometry`), and the host
+(`GridHost`) gives a touch landing on the keys to the grid and the others to the parts
+(`ease_mpe.surface_parts`: the gestures in README "Remote grid"). It needs the QML types
+`EaseMpeSurface.SurfaceDisplay` and `RingLevels` too (`qt_surface.register_types()`).
+
+| property | default | |
+|---|---|---|
+| `surface`, `theme`, `inputEnabled`, `multitouch`, `maximumTouchPoints`, `mouseEnabled` | as RemoteGrid's | the theme's `surface*` colours: the screen's edge, the buttons, the knobs, the ring dot and key, `surfaceStartingOpacity` |
+| `keyRect` | read only | the key area in the item ({x, y, width, height}: the whole item without a grid) |
+| `keyArea` | read only | the item of the keys (the RemoteGrid's), else the RemoteSurface |
+
+SurfaceBridge's additions: `setViewSize(w, h)` (RemoteSurface calls it), `layout` (the rects:
+key, grid, screen, controls, arc; circles {cx, cy, r, x, y, size}: buttons, knobs, rings;
+`arrangement`), `starting` (the client's `client_state` STARTING: the screen dimmed, the controls
+greyed, the events still go), `hasGrid`, `hasDisplay`, `hasControls`, `hasArc` (what the client
+offers), `showDisplay`, `showControls`, `showArc` (the settings `grid_screen`, `grid_controls`,
+`grid_arc`, passed in `set_options`' settings), `buttons` ({name, led, modifier}), `knobs`
+({name, steps}), `heldButtons`, `heldRingKeys` (bit masks), `knobPositions` (the steps sent),
+`touchedParts`, `arcRevision`, `ringCount`, `ringNames`, `displayRevision`, `displayError`
+("norns_host not installed": the display's renderer is norns-ease's `norns_host.display`,
+imported when a frame in norns' format comes), `displayFrame`; Python `render_display(w, h)`.
+`grid_host.GridHost` (Qt-free): `set_view(w, h)`, `set_show(display, controls, arc)`,
+`frame_parts()` (the arc, controls and display blocks when they moved), `layout`,
+`layout_revision`, `offered()`, `parts` (`surface_parts.Parts`), `display`, `display_info`,
+`arc`, `controls`. The host flags: `*_PLUGGED` for every part the client offers while the host
+is active, `*_VISIBLE` while it is shown (the surface visible, the part's switch on).
 
 **GridHost** (`ease_mpe.grid_host`, Qt-free, one thread): `GridHost(directory=None,
 choice="auto", slide=True, size="auto", name="ease-mpe")`; `set_active(on)` (scan and claim /
