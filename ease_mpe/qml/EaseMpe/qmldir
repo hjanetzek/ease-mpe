@@ -13,3 +13,4 @@ VelocityFlash 1.0 VelocityFlash.qml
 HandCalibration 1.0 HandCalibration.qml
 RemoteGrid 1.0 RemoteGrid.qml
 RemoteSurface 1.0 RemoteSurface.qml
+EaseView 1.0 EaseView.qml

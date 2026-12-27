@@ -19,7 +19,8 @@
 // they may not respond yet (the events still go).
 //
 // Properties:
-//   surface          required: a ease_mpe.qt_surface.SurfaceBridge (the app's ease.grid)
+//   surface          required: a ease_mpe.qt_surface.SurfaceBridge (the app's ease.grid); it may
+//                    change (a host switching clients: the new one laid out for this size)
 //   theme            an EaseTheme
 //   inputEnabled, multitouch, maximumTouchPoints, mouseEnabled   as RemoteGrid's
 //   keyArea          (read only) the item of the keys (the whole view without a grid): its rect
@@ -52,6 +53,7 @@ Item {
 
     onWidthChanged: surface.setViewSize(width, height)
     onHeightChanged: surface.setViewSize(width, height)
+    onSurfaceChanged: surface.setViewSize(width, height)  // another client's surface (a host's switch)
     Component.onCompleted: surface.setViewSize(width, height)
 
     Rectangle {
