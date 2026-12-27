@@ -528,6 +528,15 @@ tick (a hidden host's controller is as quick as the shown one's), nor does `snap
 
 ### EaseBridge (`ease_mpe.qt_bridge`)
 
+**A host's mode picker** (zynthian's top bar): `bridge.surfaceModes` (Python
+`settings.SURFACE_MODES`) lists the modes in order, each `{id, label, midi, setup}`: `keygrid`
+"Keys", `drums` "Drums", `handpan` "Handpan", `hands` "Hands" (setup `calibration`: optional,
+`startCalibration(hand)`; without it the default hand size), `thunder` "Thunder", `grid` "Grid"
+(`midi` false: a remote surface's client, setup `client`: `grid_client`, e.g. `norns-2`). Pick one
+with `bridge.set("surface", id)`; each mode's own settings (the drum rows, the handpan scale, the
+thunder preset, …) are further settings, all in `to_dict()`. A synth chain offers the modes with
+`midi`, a norns chain `grid`.
+
 `EaseBridge(instrument, parent=None, own_grid=True)`; create it on the Qt thread. Besides the engine
 interface:
 `settings` (map, 0-based channels), `set(key, value) -> bool`, `apply(map) -> bool` (several

@@ -113,6 +113,19 @@ class EaseViewCase(unittest.TestCase):
 
 
 class EaseViewTest(EaseViewCase):
+    def test_surface_modes(self):
+        """The modes a host's picker offers: every surface, by the bridge's set("surface", id)."""
+        from ease_mpe.settings import SURFACES
+        modes = self.bridge.surfaceModes
+        self.assertEqual([m["id"] for m in modes], list(SURFACES))
+        self.assertEqual({m["id"]: m["setup"] for m in modes if m["setup"]},
+                         {"hands": "calibration", "grid": "client"})
+        self.assertEqual([m["id"] for m in modes if not m["midi"]], ["grid"])
+        for m in modes:
+            self.assertTrue(m["label"])
+            self.assertTrue(self.bridge.set("surface", m["id"]) or self.instrument.settings.surface == m["id"])
+            self.assertEqual(self.instrument.settings.surface, m["id"])
+
     def test_keygrid_and_pads(self):
         self.assertEqual(self.qml_errors(), [])
         self.assertEqual(self.view.property("mode"), "keygrid")

@@ -55,6 +55,18 @@ SURFACE_HANDS = "hands"
 SURFACE_THUNDER = "thunder"
 SURFACE_GRID = "grid"
 SURFACES = (SURFACE_KEYGRID, SURFACE_DRUMS, SURFACE_HANDPAN, SURFACE_HANDS, SURFACE_THUNDER, SURFACE_GRID)
+SURFACE_MODES = (
+    # For a host's mode picker (zynthian's top bar): the ``surface`` setting's values, a short label,
+    # whether it plays MIDI (grid: a remote surface's client, no MIDI), and the setup it offers
+    # ("calibration": the hands' calibration, optional, startCalibration on the bridge; "client": a
+    # surface client to attach, grid_client).
+    {"id": SURFACE_KEYGRID, "label": "Keys", "midi": True, "setup": ""},
+    {"id": SURFACE_DRUMS, "label": "Drums", "midi": True, "setup": ""},
+    {"id": SURFACE_HANDPAN, "label": "Handpan", "midi": True, "setup": ""},
+    {"id": SURFACE_HANDS, "label": "Hands", "midi": True, "setup": "calibration"},
+    {"id": SURFACE_THUNDER, "label": "Thunder", "midi": True, "setup": ""},
+    {"id": SURFACE_GRID, "label": "Grid", "midi": False, "setup": "client"},
+)
 GRID_SIZES = ("auto", "8x8", "16x8", "16x16")
 HANDS_ASSIGNS = ("consecutive", "mirror", "mirror-symmetric")
 HANDS_ROW_OFFSETS = ("octave", "fifth", "fourth")

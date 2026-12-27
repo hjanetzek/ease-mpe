@@ -47,7 +47,7 @@ from . import tunings as tn
 from .scaler import NOTE_NAMES
 from .pads import HANDPAN_SCALES, thunder_preset_title
 from .settings import (DRUM_SHAPES, HANDS_ASSIGNS, HANDS_ROW_OFFSETS, LAYOUTS, MODE_CHANNEL, MODES, PAD_BENDS,
-                       PAD_VELOCITIES, SURFACES, SettingsError, Y_MODES)
+                       PAD_VELOCITIES, SURFACE_MODES, SURFACES, SettingsError, Y_MODES)
 from .touch import DOWN, MOVE, UP, TouchEvent, TouchSource
 
 LOG_LINES = 400
@@ -629,6 +629,11 @@ class EaseBridge(QObject):
     @Property("QStringList", constant=True)
     def surfaceNames(self):
         return list(SURFACES)
+
+    @Property("QVariantList", constant=True)
+    def surfaceModes(self):
+        """settings.SURFACE_MODES: id, label, midi, setup (a host's mode picker)."""
+        return [dict(m) for m in SURFACE_MODES]
 
     @Property("QStringList", constant=True)
     def handpanScales(self):
