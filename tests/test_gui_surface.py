@@ -316,6 +316,27 @@ class DisplayTest(SurfaceViewCase):
         self.assertEqual(self.qml_errors(), [])
 
 
+    @unittest.skipUnless(HAVE_NORNS_HOST, "norns_host not on the path (norns-ease's linux/python): an optional import")
+    def test_old_textures_freed(self):
+        """Each new frame's texture replaces the last one (PySide doesn't own createTextureFromImage's
+        textures: the node must; before, every frame's texture stayed, ~10 MB/s at 30 Hz)."""
+        def rss_mb():
+            with open("/proc/self/status") as f:
+                return int(f.read().split("VmRSS:")[1].split()[0]) // 1024
+        self.window.resize(2400, 1500)  # a large screen: about 1 MB a frame's texture
+        self.norns.publish(1)
+        self.wait_for(lambda: self.display.property("renders") >= 1)
+        QTest.qWait(100)
+        s = self.grid.layout["screen"]
+        size_mb = s["width"] * s["height"] * 4 / 2 ** 20
+        self.assertGreater(size_mb, 0.5)
+        start = self.display.property("renders")
+        before = rss_mb()
+        for n in range(1, 121):
+            self.norns.publish(n + 1)
+            self.wait_for(lambda n=n: self.display.property("renders") == start + n)
+        self.assertLess(rss_mb() - before, 120 * size_mb / 3)  # every texture kept: 120 x size_mb
+
 class GridOnlyTest(SurfaceViewCase):
     features = shm.F_GRID | shm.F_LABELS
     arrangement = "grid"

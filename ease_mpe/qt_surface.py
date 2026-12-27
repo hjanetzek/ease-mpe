@@ -37,6 +37,7 @@ after the touches (a zero timer), not per touch point.
 """
 
 import math
+from collections import deque
 import time
 
 from PySide6.QtCore import Property, QObject, QPointF, QRectF, Qt, QTimer, Signal, Slot
@@ -549,7 +550,6 @@ class GridLevels(QQuickItem):
         self._off = QColor("#26272d")
         self._curve = 0.8
         self._paints = 0
-        self._texture = None
         self._table = None
 
     def _get_surface(self):
@@ -628,10 +628,9 @@ class GridLevels(QQuickItem):
         image = image.copy(0, 0, cols, rows)
         if node is None:
             node = QSGSimpleTextureNode()
+            node.setOwnsTexture(True)  # PySide doesn't own createTextureFromImage's texture: the node does
             node.setFiltering(QSGTexture.Nearest)
-        texture = self.window().createTextureFromImage(image)
-        node.setTexture(texture)
-        self._texture = texture  # the previous one goes now (on this thread), the node holds this
+        node.setTexture(self.window().createTextureFromImage(image))  # deletes the previous one
         node.setRect(QRectF(0, 0, w, h))
         self._paints += 1
         return node
@@ -669,9 +668,8 @@ class SurfaceDisplay(QQuickItem):
         self._paints = 0
         self._renders = 0
         self._last_ms = 0.0
-        self.render_ms: list[float] = []
+        self.render_ms: deque[float] = deque(maxlen=600)  # the last renders' times
         self._key = None
-        self._texture = None
         self._image_size = (0, 0)
 
     def _get_surface(self):
@@ -708,12 +706,13 @@ class SurfaceDisplay(QQuickItem):
         info = s.host.display_info
         pixels = info is not None and info.format in (shm.DISPLAY_GRAY8, shm.DISPLAY_ARGB32)
         key = (self._revision, None if pixels else (pw, ph))
+        if node is None:
+            self._key = None  # a new node needs a texture (a node returned None went with its own)
         if key != self._key:
             self._key = key
             t0 = time.perf_counter()
             image = s.render_display(pw, ph)
             if image is None:
-                self._texture = None
                 return None
             texture = win.createTextureFromImage(image)
             self._last_ms = (time.perf_counter() - t0) * 1000
@@ -721,14 +720,9 @@ class SurfaceDisplay(QQuickItem):
             self._renders += 1
             if node is None:
                 node = QSGSimpleTextureNode()
-            node.setTexture(texture)
-            self._texture = texture  # the previous one goes now (on this thread), the node holds this
+                node.setOwnsTexture(True)  # PySide doesn't own createTextureFromImage's texture: the node does
+            node.setTexture(texture)  # deletes the previous one
             self._image_size = (image.width(), image.height())
-        if self._texture is None:
-            return None
-        if node is None:
-            node = QSGSimpleTextureNode()
-            node.setTexture(self._texture)
         node.setFiltering(QSGTexture.Nearest)
         iw, ih = self._image_size
         if pixels and iw > 0 and ih > 0:
