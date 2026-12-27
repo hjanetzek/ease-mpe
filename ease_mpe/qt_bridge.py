@@ -93,8 +93,13 @@ class EaseBridge(QObject):
     settingsVisibleChanged = Signal()
     nativeChanged = Signal()
     calibrationChanged = Signal()
+    gridChanged = Signal()
 
-    def __init__(self, instrument, parent=None):
+    def __init__(self, instrument, parent=None, own_grid: bool = True):
+        """``own_grid``: the bridge has its own remote grid (``grid``: a SurfaceBridge claimed
+        while the surface is "grid", its options from the settings, ticked by the bridge's
+        timer: the standalone app); False: the host has its own (one per client) and gives the
+        shown one to ``set_grid``, sets their options and ticks them."""
         super().__init__(parent)
         self.instrument = instrument
         self.source = TouchSource()
@@ -137,13 +142,11 @@ class EaseBridge(QObject):
         self._debug = DebugBridge(self, self)
         from .qt_surface import SurfaceBridge, register_types as register_surface_types
         register_surface_types()
-        self._grid = SurfaceBridge(route=self.source.emit, parent=self)
-        instrument.grid_sink = self._grid.sink
-        instrument.grid_samples = self._grid.host.samples
-        instrument.grid_native = self._grid.host.set_native
-        self._grid.host.set_native(instrument.grid_engine)
-        self._grid.infoChanged.connect(self.statusChanged)
-        self._grid_options()
+        self._own_grid = bool(own_grid)
+        self._grid = None
+        if self._own_grid:
+            self._show_grid(SurfaceBridge(route=self.source.emit, parent=self))
+            self._grid_options()
         instrument.add_listener(self._on_change)
         instrument.monitor = self._on_midi
         self._rebuild_cells()
@@ -164,14 +167,11 @@ class EaseBridge(QObject):
         """Stop following the instrument (a host dropping the bridge before the instrument)."""
         self._timer.stop()
         self._debug.visible = False
-        self._grid.close()
-        if self.instrument.grid_sink == self._grid.sink:
-            self.instrument.grid_sink = None
-        if self.instrument.grid_samples == self._grid.host.samples:
-            self.instrument.grid_samples = None
-        if self.instrument.grid_native == self._grid.host.set_native:
-            self.instrument.grid_native = None
-        self._grid.host.set_native(None)
+        grid = self._grid
+        if grid is not None and self.instrument.grid_host is grid.host:
+            self.instrument.set_grid_host(None)
+        if grid is not None and self._own_grid:
+            grid.close()
         self.instrument.remove_listener(self._on_change)
         if self.instrument.monitor == self._on_midi:
             self.instrument.monitor = None
@@ -252,11 +252,38 @@ class EaseBridge(QObject):
             self._log_dirty = False
             self.logChanged.emit()
         self._debug.tick()
-        self._grid.tick()
+        if self._own_grid:
+            self._grid.tick()
 
     def _grid_options(self) -> None:
+        if not self._own_grid:
+            return
         s = self.instrument.settings
         self._grid.set_options(s.surface == "grid", s.grid_client, s.grid_slide, s.grid_labels, s.grid_size, s)
+
+    def set_grid(self, surface) -> None:
+        """The remote grid shown (a qt_surface.SurfaceBridge of the host's, None: none), on a
+        bridge made with ``own_grid=False``: ``grid`` (EaseView's default surface), the status
+        line, and the instrument's shown host (Instrument.set_grid_host: the touches, the native
+        engine's key events; switching hands the engine over). The bridge neither ticks it nor
+        sets its options: the host does (one tick driver per host)."""
+        if self._own_grid:
+            raise ValueError("this bridge has its own grid (EaseBridge(..., own_grid=True))")
+        self._show_grid(surface)
+
+    def _show_grid(self, surface) -> None:
+        if surface is self._grid:
+            return
+        if self._grid is not None:
+            self._grid.infoChanged.disconnect(self.statusChanged)
+        self._grid = surface
+        if surface is not None:
+            self.instrument.set_grid_host(surface.host, sink=surface.sink)
+            surface.infoChanged.connect(self.statusChanged)
+        else:
+            self.instrument.set_grid_host(None)
+        self.gridChanged.emit()
+        self.statusChanged.emit()
 
     def log(self, line: str) -> None:
         with self._dirty_lock:
@@ -411,10 +438,11 @@ class EaseBridge(QObject):
         major, minor = max(width, height), min(width, height)
         self._contact[touch_id] = (p, round(major) if major > 0 else None, round(minor) if minor > 0 else None)
 
-    @Property(QObject, constant=True)
+    @Property(QObject, notify=gridChanged)
     def grid(self):
-        """The remote grid (qt_surface.SurfaceBridge; RemoteGrid.qml's surface): claimed while
-        the surface is "grid"."""
+        """The remote grid shown (qt_surface.SurfaceBridge; RemoteSurface.qml's surface): the
+        bridge's own, claimed while the surface is "grid", or the host's (set_grid; null
+        without one)."""
         return self._grid
 
     @Property(QObject, constant=True)
@@ -676,7 +704,8 @@ class EaseBridge(QObject):
     def statusText(self):
         parts = [self._midi_status, self.zoneText]
         if self.instrument.settings.surface == "grid":
-            parts = [self._midi_status, f"Remote grid (no MIDI): {self._grid.statusText}"]
+            parts = [self._midi_status,
+                     f"Remote grid (no MIDI): {self._grid.statusText if self._grid is not None else 'none'}"]
         if self.instrument.input_paused:
             parts.append(f"Input paused ({self.instrument.input_reason})")
         if self._fit_note:

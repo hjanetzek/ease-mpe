@@ -196,6 +196,7 @@ class Instrument:
         self.grid_native: Callable[[object], None] | None = None
         """Told the engine the remote grid's events go to (``grid_engine``) whenever it changes
         (grid_host.GridHost.set_native): before it is detached, it's None."""
+        self._grid_host = None
         self._engine_quiet = False
         self._build()
 
@@ -269,6 +270,38 @@ class Instrument:
     def _grid_native(self) -> None:
         if self.grid_native is not None:
             self.grid_native(self.grid_engine)
+
+    @property
+    def grid_host(self):
+        """The remote grid's host shown (set_grid_host), None: none."""
+        return self._grid_host
+
+    def set_grid_host(self, host, sink: Callable[[TouchEvent], None] | None = None) -> None:
+        """The remote grid's host shown (a grid_host.GridHost; None: none): the touches on the
+        remote grid go to it (``sink``, default ``host.sink``; a Qt host may wake the client once
+        per event loop pass: qt_surface.SurfaceBridge.sink), the native engine's touch samples
+        too, and the engine writes its key events while the remote grid is shown
+        (``grid_engine``). With several hosts in one process (one per client) the one engine
+        writes for one at a time: switching hands it over, the old host takes the ring back (the
+        engine lets go of its memory, its keys up) and lets go of its own touches and posts
+        (keys, buttons and ring keys up), then the new one gets the engine (if it has a live
+        client). Sets ``grid_sink``, ``grid_samples`` and ``grid_native``."""
+        with self.lock:
+            old = self._grid_host
+            if host is not old:
+                if old is not None:
+                    if self.native is not None and self.remote_grid and self.calibration is None:
+                        self.native.sync()
+                        self._drain_native()  # the samples of its touches still to the old one
+                    old.set_native(None)
+                    old.release_all()
+                    old.flush()
+                self._grid_host = host
+            self.grid_sink = (sink or host.sink) if host is not None else None
+            self.grid_samples = host.samples if host is not None else None
+            self.grid_native = host.set_native if host is not None else None
+            if host is not None:
+                host.set_native(self.grid_engine)
 
     def set_aspect(self, aspect: float) -> None:
         """The surface's width / height in pixels (the bridge gives it when the surface's size

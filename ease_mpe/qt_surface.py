@@ -468,23 +468,27 @@ class SurfaceBridge(QObject):
 
     @Property(int, notify=partsChanged)
     def heldButtons(self):
-        """Bit n while button n is held here."""
-        return self.host.parts.held_buttons()
+        """Bit n while button n is held here (by a finger, the control socket or a post)."""
+        with self.host.lock:  # the parts change under it (posts come from other threads)
+            return self.host.parts.held_buttons()
 
     @Property(int, notify=partsChanged)
     def heldRingKeys(self):
-        return self.host.parts.held_ring_keys()
+        with self.host.lock:
+            return self.host.parts.held_ring_keys()
 
     @Property("QVariantList", notify=partsChanged)
     def knobPositions(self):
         """The steps sent per knob (the drawing's angle)."""
-        pos = self.host.parts.knob_position
+        with self.host.lock:
+            pos = dict(self.host.parts.knob_position)
         return [pos.get(i, 0) for i in range(len(self._knobs))]
 
     @Property("QVariantList", notify=partsChanged)
     def touchedParts(self):
         """The fingers on the parts: target ("button", "knob", "ring", "ring_key", "rest"), index."""
-        return self.host.parts.touching()
+        with self.host.lock:
+            return self.host.parts.touching()
 
     @Property(int, notify=arcChanged)
     def arcRevision(self):

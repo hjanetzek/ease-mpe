@@ -33,7 +33,10 @@ The control socket (control.py) presses and turns them without a finger: ``press
 or a ring's key as one more finger would (one down for the first holder, one up for the last; a
 hidden part lets go of it too), ``turn`` queues detents or ticks as a drag's result is queued
 (one event per knob and ring at the next ``flush``, the drawing's position follows). Their events
-carry no finger (``EV_NO_TOUCH``).
+carry no finger (``EV_NO_TOUCH``). A host's posts (grid_host.GridHost.post_button, a controller
+mapped to the surface) press as another holder (``holder="post"``): a holder of its own besides
+the control socket and the fingers, kept when the layout changes or a part is hidden (the posts
+don't depend on the view).
 """
 
 import math
@@ -73,6 +76,11 @@ class _Touch:
     acc: float = 0.0     # the fraction not sent yet
 
 
+def _posted(touch_id) -> bool:
+    """A post's press (``press(..., holder="post")``)."""
+    return isinstance(touch_id, tuple) and touch_id[0] == "post"
+
+
 def _area_part(area: str) -> str:
     """The part a resting finger's area belongs to: "controls" (the strip, a knob) or "arc"."""
     return "controls" if area == "controls" or area.startswith("knob") else "arc" if area else ""
@@ -106,6 +114,8 @@ class Parts:
         n_knobs = len(layout.knobs) if layout else 0
         n_rings = len(layout.rings) if layout else 0
         for tid, t in list(self._touches.items()):
+            if _posted(tid):
+                continue
             gone = (t.target == "button" and t.index >= n_buttons) or (t.target == "knob" and t.index >= n_knobs) \
                 or (t.target in ("ring", "ring_key") and t.index >= n_rings)
             if gone:
@@ -139,6 +149,8 @@ class Parts:
         dropped (their turns not sent)."""
         targets = ("button", "knob") if part == "controls" else ("ring", "ring_key")
         for tid, t in list(self._touches.items()):
+            if _posted(tid):
+                continue
             if t.target in targets or (t.target == "rest" and _area_part(t.area) == part):
                 self._lift(tid, time_ns)
         kinds = (shm.EV_KNOB,) if part == "controls" else (shm.EV_ENC,)
@@ -147,10 +159,11 @@ class Parts:
 
     # -- the control socket (no finger)
 
-    def press(self, target: str, index: int, down: bool, time_ns: int | None) -> bool:
+    def press(self, target: str, index: int, down: bool, time_ns: int | None, holder: str = "ctl") -> bool:
         """Hold (down) or let go of button or ring key ``index`` (target "button", "ring_key") as
-        a finger would. False: it was held (down) or not held (up) by this already."""
-        key = ("ctl", target, index)
+        a finger would; ``holder``: "ctl" (the control socket) or "post" (the host's posts), each
+        one holder. False: it was held (down) or not held (up) by this holder already."""
+        key = (holder, target, index)
         if not down:
             if key not in self._touches:
                 return False
@@ -167,9 +180,9 @@ class Parts:
         self.revision += 1
         return True
 
-    def pressed(self) -> list[tuple[str, int]]:
-        """The control socket's presses: (target, index)."""
-        return [(k[1], k[2]) for k in self._touches if isinstance(k, tuple)]
+    def pressed(self, holder: str = "ctl") -> list[tuple[str, int]]:
+        """The control socket's presses (or the posts', holder "post"): (target, index)."""
+        return [(k[1], k[2]) for k in self._touches if isinstance(k, tuple) and k[0] == holder]
 
     def turn(self, target: str, index: int, value: int, fine: bool, time_ns: int | None) -> None:
         """Knob ``index`` by ``value`` detents or ring ``index`` by ``value`` ticks (target "knob",

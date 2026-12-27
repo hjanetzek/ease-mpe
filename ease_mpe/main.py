@@ -639,19 +639,12 @@ class HeadlessGrid:
         self.host.set_view(*HEADLESS_VIEW)
         self._status = None
         self._dirty = True
-        instrument.grid_sink = self.sink
-        instrument.grid_samples = self.host.samples
-        instrument.grid_native = self.host.set_native
-        self.host.set_native(instrument.grid_engine)
+        instrument.set_grid_host(self.host)
         instrument.add_listener(self._changed)
 
     def _changed(self, what: str) -> None:
         if what == "settings":
             self._dirty = True
-
-    def sink(self, event) -> None:
-        self.host.touch(event.kind, event.id, event.x, event.y, event.time, event.pressure, event.size, event.minor)
-        self.host.flush()
 
     def tick(self) -> None:
         if self._dirty:
@@ -674,10 +667,8 @@ class HeadlessGrid:
 
     def close(self) -> None:
         self.instrument.remove_listener(self._changed)
-        for hook in ("grid_sink", "grid_samples", "grid_native"):
-            setattr(self.instrument, hook, None)
+        self.instrument.set_grid_host(None)
         self.host.close()
-        self.host.set_native(None)
 
 
 def native_status(engine, args, connected: str = "") -> str:

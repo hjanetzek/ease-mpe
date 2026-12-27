@@ -5,7 +5,8 @@
 surface file, claims it, keeps the presence, reads the LED and label blocks when they change and
 turns touches into key events.
 
-``GridHost`` is driven from one thread (the UI's, or the headless loop's):
+``GridHost`` is driven from one thread (the UI's, or the headless loop's; the thread rules
+below):
 
 - ``tick()`` at the frame rate (the bridge's 16 ms timer): the scan (once a second while it has
   no client, and to notice a restarted client: the file replaced), the claim, the host's
@@ -52,11 +53,39 @@ lapsed or gone, another client, the grid off) the engine lets go of the memory (
 scripts) posts the touches to the engine, and ``samples`` (the engine's touch samples, the
 instrument's ``grid_samples``) follows the touches the engine took, for the markers
 (``touches()``) and ``held()``.
+
+Threads. One thread drives the host (``tick``, ``frame``, ``frame_parts``, the touches, the
+options: the Qt thread, or the headless loop); two more ways in are safe from any thread:
+
+- ``snapshot(since=None)``: a plain-Python copy of the surface (the client, its grid, arc,
+  labels and controls, the held keys, buttons and ring keys) read from the shared memory with
+  the blocks' sequence locks, without the producer lock: a poller never waits for ``tick`` nor
+  holds it up. Only the mapping's lifetime is guarded (``_map_lock``, held while it reads and
+  around a detach), so a client swapped or released by ``tick`` meanwhile can't unmap the memory
+  under it. Each part carries its ``seq``; given the last snapshot, a part whose seq didn't move
+  is taken over from it unread.
+- ``post_key``, ``post_button``, ``post_knob``, ``post_ring``, ``post_ring_key``: a controller's
+  presses and turns (zynthian's DBM controller thread), checked as the control socket's (no
+  client, not offered, out of range: SurfaceError) and written at once, not at the next tick:
+  the held block (or the held buttons) before the event, then the client woken. A post holds a
+  key, button or ring key as one more finger would: down for the first holder, up for the last
+  (a finger and a post on one key: up when both let go); a second post down (up) of the same one
+  changes nothing. Their events carry no finger (``EV_NO_TOUCH``) and no position. While the
+  native engine has the ring they go to it (``easempe_remote_grid_post``, in order with its
+  touches). A hand-over (the engine taking or giving back the ring, the shown host switched,
+  the client lost or hidden) lets go of them as of the touches.
+
+Every write into the ring (the touches, the parts, the posts, EV_RESET, the release, the
+hand-over) and every change of the client happens under one lock (``lock``, re-entrant: the
+producer lock), so the ring keeps one producer whichever thread posts. The driving thread takes
+it in each call; a post waits at most for one call of it (a tick: a scan once a second).
 """
 
 import errno
+import functools
 import math
 import os
+import threading
 from dataclasses import dataclass, field
 
 from . import expression as ex
@@ -125,6 +154,15 @@ def matches(choice: str, name: str, instance: int) -> bool:
     return choice == name or choice == client_label(name, instance)
 
 
+def _locked(method):
+    """The method under the host's producer lock (``GridHost.lock``)."""
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 @dataclass
 class _Touch:
     finger: int
@@ -147,6 +185,10 @@ class GridHost:
         self.clock = clock
         self.settings = None
         """The instrument's settings for z (the Z mapping's source, range and curve; None: no z)."""
+        self.lock = threading.RLock()
+        """The producer lock: every ring write and client change (the module's doc, Threads)."""
+        self._map_lock = threading.Lock()
+        """Held while ``snapshot`` reads the mapping and around its detach."""
         self.host: shm.Host | None = None
         self.active = False
         self.visible = False
@@ -164,6 +206,10 @@ class GridHost:
         self._last_beat = None
         self._touches: dict[int, _Touch] = {}
         self._count: dict[tuple[int, int], int] = {}
+        self._posted: set[tuple[int, int]] = set()
+        """The keys held by posts (post_key): one more holder each besides the fingers."""
+        self._attached = 0
+        """Counts the attaches (a snapshot's parts are of one mapping)."""
         self._wake = False
         self.events_pushed = 0
         self.touch_revision = 0
@@ -193,6 +239,7 @@ class GridHost:
 
     # -- the client
 
+    @_locked
     def set_active(self, on: bool) -> bool:
         """Look for a client and claim it (on), or release the claim (off). True: changed."""
         on = bool(on)
@@ -208,6 +255,7 @@ class GridHost:
             self.status = OFF
         return True
 
+    @_locked
     def set_choice(self, choice: str) -> None:
         choice = choice or "auto"
         if choice == self.choice:
@@ -219,15 +267,18 @@ class GridHost:
             self.status = SEARCHING
         self._last_scan = None
 
+    @_locked
     def set_slide(self, on: bool) -> None:
         self.slide = bool(on)
         self._sync_native()
 
+    @_locked
     def set_size(self, size: str) -> None:
         self.size = parse_size(size)
         self._offer()
         self._sync_native()
 
+    @_locked
     def set_visible(self, on: bool) -> None:
         """The grid is shown now (GRID_VISIBLE); hidden: every key up."""
         on = bool(on)
@@ -239,9 +290,11 @@ class GridHost:
             self.flush()
         self._flags()
 
+    @_locked
     def close(self) -> None:
         self.set_active(False)
 
+    @_locked
     def tick(self) -> bool:
         """Presence and discovery (call it at the frame rate). True when info() changed."""
         if not self.active:
@@ -309,7 +362,9 @@ class GridHost:
 
     def _attach(self, path: str) -> None:
         host = shm.Host.attach(path, self.name)
-        self.host = host
+        with self._map_lock:
+            self.host = host
+            self._attached += 1
         self._inode = os.fstat(host._fd).st_ino
         self._grid_seq = self._labels_seq = None
         self.grid = self.labels = None
@@ -332,8 +387,9 @@ class GridHost:
         if self._owner:
             self._take_back()  # before the memory goes
         self.flush()
-        self.host.detach()
-        self.host = None
+        with self._map_lock:  # not while a snapshot reads it
+            self.host.detach()
+            self.host = None
         self._inode = None
         self._alive = False
         self.client = {}
@@ -401,6 +457,7 @@ class GridHost:
 
     # -- the other parts and the view
 
+    @_locked
     def set_view(self, width: float, height: float) -> None:
         """The combined view's size in px: the layout."""
         view = (float(width), float(height))
@@ -408,6 +465,7 @@ class GridHost:
             self.view = view
             self._relayout()
 
+    @_locked
     def set_show(self, display: bool | None = None, controls: bool | None = None, arc: bool | None = None) -> None:
         """The user's switches; a part hidden lets go of what it holds (BUTTON up, ENC_KEY up)."""
         changed = False
@@ -461,6 +519,7 @@ class GridHost:
         self.layout_revision += 1
         p.set_layout(lay)
 
+    @_locked
     def frame_parts(self) -> set[str]:
         """The other parts' blocks copied when they moved: "arc", "controls", "display_info",
         "display" (a new frame; read only while the display is shown)."""
@@ -585,6 +644,7 @@ class GridHost:
         if self.host is None or not self._alive:
             raise SurfaceError(f"no client ({self.status_text()})")
 
+    @_locked
     def key_point(self, x: int, y: int, fx: float = 0.5, fy: float = 0.5) -> tuple[float, float]:
         """The touch point (the key area's) of the client's key x, y (0-based, y from the top) at
         fx, fy inside it (0..1 from its left / top)."""
@@ -597,6 +657,7 @@ class GridHost:
                                f"y 0..{rows - 1} (from the top left)")
         return (x + fx) / cols, (y + fy) / rows
 
+    @_locked
     def view_point(self, px: float, py: float) -> tuple[float, float]:
         """The touch point (the key area's) of a point of the view in its pixels (the layout's
         coordinates, as ``dump()["layout"]`` gives them): whatever part is there takes it."""
@@ -606,6 +667,7 @@ class GridHost:
         k = lay.key
         return (px - k.x) / k.w, (py - k.y) / k.h
 
+    @_locked
     def check_part(self, part: str, index: int) -> None:
         """SurfaceError unless ``part`` (PARTS) ``index`` (0-based) is there to press or turn: a
         client alive, offering it, the user's switch on, the index in range."""
@@ -625,6 +687,7 @@ class GridHost:
             raise SurfaceError(f"no {what} {index}: {what}s 0..{n - 1} (0-based: {first} is 0)" if n else
                                f"no {what} {index}: none shown")
 
+    @_locked
     def press(self, part: str, index: int, down: bool, time_ns: int | None = None) -> bool:
         """Hold or let go of a button or a ring's key ("button", "ring_key") without a finger;
         the event is written (or posted to the engine) now. False: no change (held already / not
@@ -635,6 +698,7 @@ class GridHost:
         self.flush()
         return changed
 
+    @_locked
     def turn(self, part: str, index: int, value: int, fine: bool = False, time_ns: int | None = None) -> None:
         """Turn a knob by detents or a ring by ticks ("knob", "ring"; + clockwise) without a
         finger: one event, written (or posted to the engine) now."""
@@ -643,12 +707,14 @@ class GridHost:
             self.parts.turn(part, index, value, fine, time_ns)
         self.flush()
 
+    @_locked
     def release_presses(self, time_ns: int | None = None) -> None:
         """The control socket's held buttons and ring keys up."""
         for part, index in self.parts.pressed():
             self.parts.press(part, index, False, time_ns)
         self.flush()
 
+    @_locked
     def dump(self) -> dict:
         """The surface's state (the control socket's ``dump``): the client (name, instance, state,
         features), what it offers and what is shown, the held keys, buttons and ring keys (and
@@ -697,6 +763,7 @@ class GridHost:
 
     # -- the blocks
 
+    @_locked
     def frame(self) -> tuple[bool, bool]:
         """(grid changed, labels changed): the blocks copied when their seq moved."""
         h = self.host
@@ -724,6 +791,7 @@ class GridHost:
 
     # -- the native engine
 
+    @_locked
     def set_native(self, engine) -> None:
         """Hand the event writing to a native engine (None: this host writes). It takes it while
         a client is claimed and alive (the module's doc: the hand-over)."""
@@ -776,12 +844,14 @@ class GridHost:
             self.host.reset()  # the engine went without letting go: its keys up here
             self.host.wake()
         self.parts.forget()  # the engine's release put them up
-        if self._touches or self._count:
+        if self._touches or self._count or self._posted:
             self._touches.clear()
             self._count.clear()
+            self._posted.clear()
             self.touch_revision += 1
         self._native_pos.clear()
 
+    @_locked
     def samples(self, samples: list[dict]) -> None:
         """The native engine's touch samples (native.sample_dict; Instrument.grid_samples): those
         it took (``grid``) are followed without writing (the markers, ``held()``) while it writes;
@@ -818,6 +888,7 @@ class GridHost:
         cols, rows = self.shape
         return (min(cols - 1, max(0, int(x * cols))), min(rows - 1, max(0, int(y * rows))))
 
+    @_locked
     def touch(self, kind: str, touch_id: int, x: float | None, y: float | None, time_us: int | None = None,
               pressure=None, size=None, minor=None) -> None:
         """A touch (kind touch.DOWN / MOVE / UP / CANCEL) in the key area's coordinates: one landing
@@ -907,7 +978,7 @@ class GridHost:
         t.key = key
         n = self._count.get(key, 0) + 1
         self._count[key] = n
-        if n == 1 and not self._owner:
+        if n == 1 and not self._owner and key not in self._posted:
             fx, fy, z, flags = self._extra(t, key)
             self.host.key(key[0], key[1], True, touch=t.finger, fx=fx, fy=fy, z=z, flags=flags,
                           time_ns=_ns(time_us))
@@ -923,19 +994,21 @@ class GridHost:
             self._count[key] = n
             return
         self._count.pop(key, None)
-        if self._owner:
+        if self._owner or key in self._posted:
             return
         fx, fy, z, flags = self._extra(t, key)
         self.host.key(key[0], key[1], False, touch=t.finger, fx=fx, fy=fy, z=z, flags=flags, time_ns=_ns(time_us))
         self.events_pushed += 1
         self._wake = True
 
+    @_locked
     def release_all(self) -> None:
         """Every key, button and ring key up (EV_RESET and the held blocks cleared), the touches
         forgotten."""
-        had = bool(self._touches or self._count or self.parts.holding())
+        had = bool(self._touches or self._count or self._posted or self.parts.holding())
         self._touches.clear()
         self._count.clear()
+        self._posted.clear()
         self.parts.forget()
         if self._owner:
             self.native.remote_grid_release()  # the engine's keys (it decides about EV_RESET)
@@ -946,6 +1019,7 @@ class GridHost:
         if had:
             self.touch_revision += 1
 
+    @_locked
     def flush(self) -> None:
         """The frame's turns (the parts'), then wake the client after the pushes of a frame of
         touches."""
@@ -954,15 +1028,209 @@ class GridHost:
             self.host.wake()
         self._wake = False
 
+    @_locked
     def touches(self) -> list[dict]:
         """The fingers on the grid: id, x, y (the key area's), the key they hold."""
         return [{"id": tid, "x": t.x, "y": t.y, "finger": t.finger,
                  "kx": t.key[0] if t.key else -1, "ky": t.key[1] if t.key else -1}
                 for tid, t in self._touches.items()]
 
+    @_locked
     def held(self) -> set[tuple[int, int]]:
-        return set(self._count)
+        """The keys held: by a finger or a post."""
+        return set(self._count) | self._posted
+
+    @_locked
+    def sink(self, event) -> None:
+        """A touch.TouchEvent (``Instrument.grid_sink``, ``Instrument.set_grid_host``'s default),
+        the client woken at once."""
+        self.touch(event.kind, event.id, event.x, event.y, event.time, event.pressure, event.size, event.minor)
+        self.flush()
+
+    # -- posts (any thread: the module's doc, Threads)
+
+    def _check_post(self, part: str, index: int) -> None:
+        """SurfaceError unless the client is alive and offers ``part`` (PARTS) ``index``: the
+        client's own counts (its controls block, its rings), not the view's layout or switches."""
+        offer = PARTS[part][0]
+        self._need_client()
+        noun = {"buttons": "buttons", "knobs": "knobs", "arc": "arc"}[offer]
+        if not self.offered()[offer]:
+            raise SurfaceError(f"{self.info()['label']} has no {noun}")
+        if part in ("button", "knob"):
+            c = self.controls if self.controls is not None else self.host.read_controls()
+            n = len((c.buttons if part == "button" else c.knobs) if c is not None else [])
+        else:
+            n = self.rings()
+        what = part.replace("_", " ")
+        if not 0 <= index < n:
+            raise SurfaceError(f"no {what} {index}: {what}s 0..{n - 1} (0-based: {PARTS[part][3]} is 0)" if n else
+                               f"no {what} {index}: the client has none")
+
+    @_locked
+    def post_key(self, x: int, y: int, down: bool, time_ns: int | None = None) -> bool:
+        """Hold (down) or let go of the client's key x, y (0-based, y from the top) without a
+        finger, written now. Down: SurfaceError for no client, no grid, a key outside the grid
+        shown. False: no change (held by a post already / not held by one)."""
+        key = (int(x), int(y))
+        down = bool(down)
+        if down:
+            self.key_point(*key)  # the checks
+        if down == (key in self._posted):
+            return False
+        (self._posted.add if down else self._posted.discard)(key)
+        if self._owner:
+            self.native.remote_grid_post(shm.EV_KEY, key[0], int(down), shm.EV_NO_TOUCH, 0, time_ns, y=key[1])
+            self.events_pushed += 1
+        elif key not in self._count and self.host is not None:
+            self.host.key(key[0], key[1], down, touch=shm.EV_NO_TOUCH, time_ns=time_ns)
+            self.events_pushed += 1
+            self._wake = True
+        self.touch_revision += 1
+        self.flush()
+        return True
+
+    @_locked
+    def post_button(self, index: int, down: bool, time_ns: int | None = None) -> bool:
+        """Hold or let go of button ``index`` (0-based: K1 is 0) without a finger, written now.
+        Down: SurfaceError for no client, no buttons, out of range. False: no change."""
+        if down:
+            self._check_post("button", index)
+        changed = self.parts.press("button", index, bool(down), time_ns, holder="post")
+        self.flush()
+        return changed
+
+    @_locked
+    def post_ring_key(self, index: int, down: bool, time_ns: int | None = None) -> bool:
+        """Hold or let go of the arc ring ``index``'s key (0-based) without a finger, written now.
+        Down: SurfaceError for no client, no arc, out of range. False: no change."""
+        if down:
+            self._check_post("ring_key", index)
+        changed = self.parts.press("ring_key", index, bool(down), time_ns, holder="post")
+        self.flush()
+        return changed
+
+    @_locked
+    def post_knob(self, index: int, steps: int, fine: bool = False, time_ns: int | None = None) -> None:
+        """Turn knob ``index`` (0-based: E1 is 0) by ``steps`` detents (+ clockwise; ``fine``:
+        EV_F_FINE), one EV_KNOB written now. SurfaceError for no client, no knobs, out of range."""
+        self._check_post("knob", index)
+        if steps:
+            self.parts.turn("knob", index, int(steps), fine, time_ns)
+        self.flush()
+
+    @_locked
+    def post_ring(self, index: int, ticks: int, fine: bool = False, time_ns: int | None = None) -> None:
+        """Turn the arc ring ``index`` (0-based) by ``ticks`` (1024 a turn, + clockwise; ``fine``:
+        EV_F_FINE), one EV_ENC written now. SurfaceError for no client, no arc, out of range."""
+        self._check_post("ring", index)
+        if ticks:
+            self.parts.turn("ring", index, int(ticks), fine, time_ns)
+        self.flush()
+
+    # -- the snapshot (any thread: the module's doc, Threads)
+
+    def snapshot(self, since: dict | None = None) -> dict:
+        """The surface as plain Python, read from the shared memory without the producer lock
+        (from any thread):
+
+        - ``status``, ``status_text``, ``attach`` (counts the clients claimed: the parts belong to
+          one), ``writer`` ("python" or "native"), ``visible``;
+        - ``client``: name, instance, label, title, state ("STARTING", "READY", "STOPPED"),
+          features (names), alive; None without a client;
+        - ``grid``: seq, cols, rows (what the client draws), intensity, levels (rows, top first);
+        - ``arc``: seq, rings, intensity, levels ([ring][64 LEDs]);
+        - ``labels``: seq, title, script, keys ({x, y, text}), groups ({x1, y1, x2, y2, style,
+          name}), rings (the rings' names);
+        - ``controls``: seq, buttons ({name, led (None: none), modifier}), knobs ({name, steps});
+        - ``held``: seq, keys ([x, y]), ring_keys, buttons_seq, buttons (indexes);
+        - ``changed``: the parts read now (the others taken over from ``since``).
+
+        A part is None without a client or while its writer held it through every try (it comes
+        with the next snapshot). ``since``: the last snapshot; a part whose seq didn't move (and
+        of the same ``attach``) is taken over from it unread."""
+        out = {"status": self.status, "status_text": self.status_text(),
+               "writer": "native" if self._owner else "python", "visible": self.visible, "attach": None,
+               "client": None, "grid": None, "arc": None, "labels": None, "controls": None, "held": None,
+               "changed": []}
+        with self._map_lock:
+            h = self.host
+            out["attach"] = self._attached
+            if h is None or h.s is None:
+                return out
+            same = since is not None and since.get("attach") == self._attached and since.get("client") is not None
+            c = h.client
+            features = c["features"]
+            out["client"] = {"name": c["name"], "instance": c["instance"],
+                             "label": client_label(c["name"], c["instance"]), "title": c["title"],
+                             "state": STATE_NAMES.get(c["state"], ""),
+                             "features": [name for name, bit in FEATURE_NAMES if features & bit],
+                             "alive": h.client_alive()}
+            parts = (("grid", h.s.grid.h, _snap_grid), ("arc", h.s.arc.h, _snap_arc),
+                     ("labels", h.s.labels.h, _snap_labels), ("controls", h.s.controls.h, _snap_controls),
+                     ("held", h.s.held.h, _snap_held))
+            for name, block, read in parts:
+                seq = block.seq
+                old = since.get(name) if same else None
+                if old is not None and old["seq"] == seq and not seq & 1 and \
+                        (name != "held" or old["buttons_seq"] == h.s.buttons_held.h.seq):
+                    out[name] = old
+                    continue
+                out[name] = read(h)
+                if out[name] is not None:
+                    out["changed"].append(name)
+        return out
 
 
 def _ns(time_us):
     return None if time_us is None else int(time_us) * 1000
+
+
+# The snapshot's parts (GridHost.snapshot): plain Python from a seqlocked copy, None while the
+# writer held the block through every try
+
+def _snap_grid(h: shm.Host) -> dict | None:
+    g = h.read_grid()
+    if g is None:
+        return None
+    cols, rows = min(g.cols, shm.GRID_COLS), min(g.rows, shm.GRID_ROWS)
+    return {"seq": g.seq, "cols": cols, "rows": rows, "intensity": g.intensity,
+            "levels": [list(g.level[y * shm.GRID_COLS:y * shm.GRID_COLS + cols]) for y in range(rows)]}
+
+
+def _snap_arc(h: shm.Host) -> dict | None:
+    a = h.read_arc()
+    if a is None:
+        return None
+    n = min(shm.RINGS, a.rings)
+    return {"seq": a.seq, "rings": n, "intensity": a.intensity,
+            "levels": [list(a.level[r * shm.RING_LEDS:(r + 1) * shm.RING_LEDS]) for r in range(n)]}
+
+
+def _snap_labels(h: shm.Host) -> dict | None:
+    lb = h.read_labels()
+    if lb is None:
+        return None
+    return {"seq": lb.seq, "title": lb.title, "script": lb.script,
+            "keys": [{"x": x, "y": y, "text": text} for (x, y), text in sorted(lb.keys.items())],
+            "groups": [{"x1": g.x1, "y1": g.y1, "x2": g.x2, "y2": g.y2, "style": g.style, "name": g.name}
+                       for g in lb.groups],
+            "rings": list(lb.rings)}
+
+
+def _snap_controls(h: shm.Host) -> dict | None:
+    c = h.read_controls()
+    if c is None:
+        return None
+    return {"seq": c.seq, "buttons": [{"name": b.name, "led": b.led, "modifier": b.modifier} for b in c.buttons],
+            "knobs": [{"name": k.name, "steps": k.steps} for k in c.knobs]}
+
+
+def _snap_held(h: shm.Host) -> dict | None:
+    held = h.read_held()
+    buttons = h.read_buttons_held()
+    if held is None or buttons is None:
+        return None
+    return {"seq": held[0], "keys": [list(k) for k in sorted(held[1])],
+            "ring_keys": [i for i in range(shm.RINGS) if held[2] >> i & 1],
+            "buttons_seq": buttons[0], "buttons": [i for i in range(shm.BUTTONS) if buttons[1] >> i & 1]}
