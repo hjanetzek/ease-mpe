@@ -23,6 +23,7 @@ Item {
         width: 2 * flash.r
         height: width
         radius: flash.r
+        antialiasing: !flash.theme.simple
         color: "transparent"
         border.width: 3
         border.color: flash.theme.velocityRing

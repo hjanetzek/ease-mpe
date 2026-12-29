@@ -31,7 +31,7 @@ Item {
     ExpressionRings {
         objectName: "expressionRings"
         visible: marker.showRings && marker.info !== null
-        info: marker.info
+        info: marker.showRings ? marker.info : null  // hidden: its bindings don't follow the touch
         settings: marker.settings
         theme: marker.theme
         cx: marker.px
@@ -50,7 +50,7 @@ Item {
         y: marker.py0 - height / 2
         width: Math.sqrt(dx * dx + dy * dy)
         height: 3
-        radius: 1.5
+        radius: marker.theme.simple ? 0 : 1.5
         color: marker.theme.marker
         opacity: 0.5
         transformOrigin: Item.Left
@@ -62,6 +62,7 @@ Item {
         width: 8
         height: 8
         radius: 4
+        antialiasing: !marker.theme.simple
         color: marker.theme.marker
         opacity: 0.6
     }
@@ -72,6 +73,7 @@ Item {
         width: marker.ring
         height: marker.ring
         radius: width / 2
+        antialiasing: !marker.theme.simple
         color: "transparent"
         border.width: 3
         border.color: marker.info && marker.info.stolen ? marker.theme.markerStolen : marker.theme.marker
@@ -83,7 +85,7 @@ Item {
         y: marker.py + marker.ring / 2 + 4
         width: Math.max(2, Math.abs(len))
         height: 6
-        radius: 3
+        radius: marker.theme.simple ? 0 : 3
         color: marker.bend >= 0 ? marker.theme.bendUp : marker.theme.bendDown
     }
     // The values (the rings' labels show them instead)
@@ -91,7 +93,7 @@ Item {
         visible: !(marker.showRings && marker.showRingLabels)
         x: marker.px + marker.ring / 2 + 4
         y: marker.py - marker.ring / 2 - height
-        text: !marker.info ? "" : (marker.bend >= 0 ? "+" : "") + marker.bend.toFixed(2) + " st  CC74 " + marker.info.timbre
+        text: !visible || !marker.info ? "" : (marker.bend >= 0 ? "+" : "") + marker.bend.toFixed(2) + " st  CC74 " + marker.info.timbre
         color: marker.theme.text
         font.family: marker.theme.fontFamily
         font.pixelSize: marker.theme.markerTextSize

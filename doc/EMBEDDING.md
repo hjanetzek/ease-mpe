@@ -399,7 +399,9 @@ file; no MIDI. `RemoteGrid { surface: grid }` with `grid` a `ease_mpe.qt_surface
 | `keySize`, `columns`, `rows`, `ready` | read only | |
 
 The key area is opaque (the gaps and the keys' corners are a mask over the LED texture, in
-`theme.background`, or `theme.gridGap` where the background is transparent).
+`theme.background`, or `theme.gridGap` where the background is transparent; with `theme.simple`
+plain bars, square keys, no key edges; the rich look a multisampled layer with rounded keys and
+`gridKeyEdge` outlines).
 
 **SurfaceBridge** (`ease_mpe.qt_surface`, on the Qt thread): `SurfaceBridge(host=None,
 route=None, timer=False)`. `host`: a `grid_host.GridHost` (default: one on the surface
@@ -564,11 +566,12 @@ shown host (`Instrument.set_grid_host`: the engine follows).
 
 | property | default | |
 |---|---|---|
+| `simple` | `true` | the plain look, cheap on a weak GPU (doc/QML_PERFORMANCE.md): square cells and keys, no border on a held cell or pad, no antialiased edges, no gradients, no multisampled layers, no colour fades, solid distance lines; the states read by colour. `false`: the rich look (rounded, outlined, smoothed edges, gradients) |
 | `background` | `#121316` | behind the cells and pads; `"transparent"`: nothing drawn (the host's own background shows) |
 | `tonic`, `inScale`, `outside` | `#2f63c8`, `#3a3d47`, `#1d1e23` | cells by role |
 | `held`, `sounding`, `echo` | `#f2c14e`, `#9c7f32`, `#3f8f6a` | a touched cell, cells of a sounding note (any row), incoming notes (phase 2) |
 | `text`, `textDim`, `textOnLit` | `#e4e4ea`, `#7c7d86`, `#1a1a1a` | note names, outside cells' names and labels, names on lit cells |
-| `marker`, `markerStolen` | `#ffffff`, `#808080` | the touch ring, its trail, a held cell's border |
+| `marker`, `markerStolen` | `#ffffff`, `#808080` | the touch ring, its trail, a held cell's border (the rich look) |
 | `bendUp`, `bendDown` | `#f28c4e`, `#4ec2f2` | the bend bar |
 | `zRing`, `timbreRing`, `bendRing`, `ccRing`, `velocityRing` | `#ff6fd8`, `#5ee0a0`, `#f28c4e`, `#a08cff`, `#ff5c5c` | the expression rings: Z, CC74, the bend's arc, the extra CC, the velocity's flash |
 | `ringScale` | `#33ffffff` | the rings' scale circle (the largest value) |
@@ -577,7 +580,7 @@ shown host (`Instrument.set_grid_host`: the engine follows).
 | `fontSize` | `14` | the bars' text (px) |
 | `cellLabelScale`, `cellLabelMin` | `0.2`, `9` | note names: part of the cell's smaller side, least px |
 | `markerTextSize` | `12` | the marker's values |
-| `cellGapScale`, `cellGapMin`, `cellRadius` | `0.03`, `1`, `0.08` | gap and corner radius as parts of the cell's smaller side |
+| `cellGapScale`, `cellGapMin`, `cellRadius` | `0.03`, `1`, `0` (`0.08` with `simple: false`) | gap and corner radius as parts of the cell's smaller side |
 | `touchTarget` | `44` | the bars' controls (px; bind zynthian's `Theme.fingerPx`) |
 | `markerMin` | `28` | the least touch ring (px) |
 

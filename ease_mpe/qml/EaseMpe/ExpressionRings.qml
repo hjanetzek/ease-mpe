@@ -15,7 +15,8 @@
 //
 // The velocity's flash at the strike is VelocityFlash (one object per strike, the surfaces).
 // A label next to each ring's edge ("Z 87", "CC74 64", "+0.25 st") unless labels is false.
-// Plain Rectangles and one Shape for the arc; nothing is created per frame.
+// Plain Rectangles (antialiased in the rich look only: theme.simple false) and one Shape for the
+// arc; nothing is created per frame.
 //
 // Properties: info (a touch of engine.touches, or null: hidden), settings (engine.settings, for
 // the Z mapping and the CC numbers), theme, cx / cy (the finger, px), maxRadius, inner (the
@@ -71,6 +72,7 @@ Item {
         x: rings.cx - width / 2
         y: rings.cy - height / 2
         radius: width / 2
+        antialiasing: !rings.theme.simple
         color: "transparent"
         border.width: 2
         border.color: tint
@@ -100,6 +102,7 @@ Item {
         x: rings.cx - rings.maxRadius
         y: rings.cy - rings.maxRadius
         radius: rings.maxRadius
+        antialiasing: !rings.theme.simple
         color: "transparent"
         border.width: 1
         border.color: rings.theme.ringScale

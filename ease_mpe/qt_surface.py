@@ -41,7 +41,7 @@ from collections import deque
 import time
 
 from PySide6.QtCore import Property, QObject, QPointF, QRectF, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QPainter, QPolygonF
 from PySide6.QtQuick import QQuickItem, QQuickPaintedItem, QSGSimpleTextureNode, QSGTexture
 
 from . import surface_shm as shm
@@ -50,7 +50,6 @@ from .settings import GRID_SIZES
 from .touch import DOWN, MOVE, UP, TouchEvent
 
 TICK_MS = 16
-_FLAT_CAP = Qt.PenCapStyle.FlatCap
 _NO_PEN = Qt.PenStyle.NoPen
 
 
@@ -746,7 +745,10 @@ class SurfaceDisplay(QQuickItem):
 class RingLevels(QQuickPaintedItem):
     """An arc ring of a SurfaceBridge: its 64 LEDs (0 at the top, clockwise) as segments in the
     varibright colours, the dot where the knob points; painted again only when ``revision`` (bind
-    surface.arcRevision), a colour or the size changes (``paints`` counts)."""
+    surface.arcRevision) changed this ring's LEDs or dot, a colour or the size changes (``paints``
+    counts). The segments are polygons built once per size and filled (stroking 64 arcs took
+    2.3 ms a ring on the Duet's CPU, the polygons 0.6 ms). ``antialiased`` (default true):
+    smoothed edges (false: the theme's simple look, a little cheaper)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -758,6 +760,10 @@ class RingLevels(QQuickPaintedItem):
         self._dot = QColor("#ff9a3c")
         self._curve = 0.8
         self._paints = 0
+        self._antialiased = True
+        self._segments: list[QPolygonF] = []
+        self._segments_size = None
+        self._painted = None  # this ring's (intensity, levels, dot) at the last paint
         self.setAntialiasing(True)
 
     def _prop(name, kind, convert=lambda v: v):  # noqa: N805 - a property factory
@@ -773,12 +779,41 @@ class RingLevels(QQuickPaintedItem):
 
     surface = _prop("_surface", QObject)
     ring = _prop("_ring", int, int)
-    revision = _prop("_revision", int, int)
+
+    def _ring_state(self):
+        rings, intensity, level, dots = self._surface.arc_data
+        base = self._ring * shm.RING_LEDS
+        return intensity, bytes(level[base:base + shm.RING_LEDS]), dots[self._ring] if self._ring < len(dots) else -1.0
+
+    def _get_revision(self):
+        return self._revision
+
+    def _set_revision(self, value):
+        value = int(value)
+        if value != self._revision:
+            self._revision = value
+            # another ring's change (one revision for the arc): nothing to paint
+            if self._surface is None or self._ring_state() != self._painted:
+                self.update()
+
+    revision = Property(int, _get_revision, _set_revision)
     ledColor = _prop("_led", QColor, QColor)
     offColor = _prop("_off", QColor, QColor)
     dotColor = _prop("_dot", QColor, QColor)
     curve = _prop("_curve", float, float)
     paints = Property(int, lambda self: self._paints)
+
+    def _get_antialiased(self):
+        return self._antialiased
+
+    def _set_antialiased(self, value):
+        value = bool(value)
+        if value != self._antialiased:
+            self._antialiased = value
+            self.setAntialiasing(value)
+            self.update()
+
+    antialiased = Property(bool, _get_antialiased, _set_antialiased)
 
     def paint(self, painter: QPainter):
         s = self._surface
@@ -791,25 +826,37 @@ class RingLevels(QQuickPaintedItem):
             return
         thick = max(2.0, d * 0.11)
         radius = d / 2 - thick / 2 - 1
-        rect = QRectF(w / 2 - radius, h / 2 - radius, 2 * radius, 2 * radius)
-        step = 360 / shm.RING_LEDS
-        span = step * 0.72
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        if self._segments_size != (w, h):
+            self._segments_size = (w, h)
+            self._segments = ring_segments(w / 2, h / 2, radius - thick / 2, radius + thick / 2)
+        painter.setRenderHint(QPainter.Antialiasing, self._antialiased)
+        painter.setPen(_NO_PEN)
+        ramp = [varibright(self._off, self._led, self._curve, v, intensity) for v in range(16)]
         base = self._ring * shm.RING_LEDS
-        for i in range(shm.RING_LEDS):
-            pen = QPen(varibright(self._off, self._led, self._curve, level[base + i], intensity), thick)
-            pen.setCapStyle(_FLAT_CAP)
-            painter.setPen(pen)
-            centre = i * step  # clockwise from the top
-            painter.drawArc(rect, round((90 - centre + span / 2) * 16), round(-span * 16))
+        for i, segment in enumerate(self._segments):
+            painter.setBrush(ramp[min(15, level[base + i])])
+            painter.drawPolygon(segment)
         dot = dots[self._ring] if self._ring < len(dots) else -1.0
         if dot is not None and dot >= 0:
             a = math.radians(dot * 360 - 90)
             r = radius - thick * 1.3
-            painter.setPen(_NO_PEN)
             painter.setBrush(self._dot)
             painter.drawEllipse(QPointF(w / 2 + r * math.cos(a), h / 2 + r * math.sin(a)), thick * 0.35, thick * 0.35)
+        self._painted = self._ring_state()
         self._paints += 1
+
+
+def ring_segments(cx: float, cy: float, inner: float, outer: float) -> list[QPolygonF]:
+    """An arc ring's 64 LED segments (0 at the top, clockwise), each 72 % of its step: quads
+    between the inner and the outer radius (a segment's 4 degrees are straight enough)."""
+    step = 2 * math.pi / shm.RING_LEDS
+    half = step * 0.72 / 2
+    out = []
+    for i in range(shm.RING_LEDS):
+        a0, a1 = i * step - half - math.pi / 2, i * step + half - math.pi / 2
+        out.append(QPolygonF([QPointF(cx + r * math.cos(a), cy + r * math.sin(a))
+                              for r, a in ((outer, a0), (outer, a1), (inner, a1), (inner, a0))]))
+    return out
 
 
 def register_types() -> None:

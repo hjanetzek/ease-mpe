@@ -165,6 +165,24 @@ class EaseViewTest(EaseViewCase):
         self.assertEqual(self.bridge._geometry[:2], (10, 30))
         self.assertEqual(self.qml_errors(), [])
 
+    def test_looks(self):
+        """Every surface in the simple look (the theme's default) and in the rich one
+        (theme.simple false): no QML errors; the radii follow the switch."""
+        from ease_mpe.settings import SURFACES
+        theme = self.view.property("theme")
+        self.assertTrue(theme.property("simple"))
+        self.assertEqual((theme.property("cellRadius"), theme.property("gridKeyRadius")), (0, 0))
+        for simple in (True, False):
+            theme.setProperty("simple", simple)
+            for surface in SURFACES:
+                self.assertTrue(self.bridge.set("surface", surface) or self.instrument.settings.surface == surface)
+                self.wait_for(lambda: self.view.property("playingSurface") is not None
+                              or self.view.property("mode") == "grid")
+                QTest.qWait(30)
+        self.assertGreater(theme.property("cellRadius"), 0)
+        self.assertGreater(theme.property("gridKeyRadius"), 0)
+        self.assertEqual(self.qml_errors(), [])
+
     def test_active(self):
         """active: the native engine's on state (setScreenActive) and the input."""
         self.assertTrue(self.view.property("playing"))

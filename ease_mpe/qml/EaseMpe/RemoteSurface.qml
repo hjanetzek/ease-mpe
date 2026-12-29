@@ -123,6 +123,7 @@ Item {
             Rectangle {
                 anchors.fill: parent
                 radius: width / 2
+                antialiasing: !root.theme.simple
                 color: parent.held ? root.theme.surfaceButtonPressed : root.theme.surfaceButton
                 border.color: root.theme.surfaceKnobRim
                 border.width: 2
@@ -133,6 +134,7 @@ Item {
                 width: parent.width * 0.3
                 height: width
                 radius: width / 2
+                antialiasing: !root.theme.simple
                 color: root.mix(root.theme.gridKeyOff, root.theme.gridLed,
                                 parent.info !== null ? Math.pow(Math.max(0, parent.info.led) / 15, root.theme.gridCurve) : 0)
             }
@@ -164,6 +166,7 @@ Item {
             Rectangle {
                 anchors.fill: parent
                 radius: width / 2
+                antialiasing: !root.theme.simple
                 color: root.theme.surfaceKnob
                 border.color: root.theme.surfaceKnobRim
                 border.width: Math.max(2, parent.width * 0.05)
@@ -176,7 +179,7 @@ Item {
                     y: parent.height * 0.1
                     width: Math.max(3, parent.width * 0.07)
                     height: parent.height * 0.28
-                    radius: width / 2
+                    radius: root.theme.simple ? 0 : width / 2
                     color: root.theme.surfaceKnobPointer
                 }
             }
@@ -211,12 +214,14 @@ Item {
                 offColor: root.theme.gridKeyOff
                 dotColor: root.theme.surfaceRingDot
                 curve: root.theme.gridCurve
+                antialiased: !root.theme.simple
             }
             Rectangle {  // the key: the centre disc
                 anchors.centerIn: parent
                 width: parent.width * 0.45
                 height: width
                 radius: width / 2
+                antialiasing: !root.theme.simple
                 color: (root.surface.heldRingKeys >> parent.index) & 1 ? root.theme.surfaceRingKey : "transparent"
                 border.color: root.theme.gridKeyEdge
                 border.width: 1

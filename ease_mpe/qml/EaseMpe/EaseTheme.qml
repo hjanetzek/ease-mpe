@@ -12,6 +12,12 @@
 import QtQuick
 
 QtObject {
+    // The look's weight: simple (the default) is plain and cheap to draw on a weak GPU (the Duet's
+    // Mali on panfrost: doc/QML_PERFORMANCE.md): square cells and keys, no outline on a held cell, no
+    // antialiased edges, no multisampled cached layers, no colour fades; the state still reads
+    // by colour. false: the rich look (rounded, outlined, smoothed edges)
+    property bool simple: true
+
     // Cells by role and state
     property color background: "#121316"
     property color tonic: "#2f63c8"
@@ -99,17 +105,17 @@ QtObject {
     property real markerTextSize: 12
 
     // Sizes: the gap around a cell as a part of its smaller side (and its least px), the
-    // corner radius as a part of its smaller side, touch targets of the chrome (px, >= 40),
+    // corner radius as a part of its smaller side (0 while simple), touch targets of the chrome (px, >= 40),
     // the least touch ring
     property real cellGapScale: 0.03
     property real cellGapMin: 1
-    property real cellRadius: 0.08
+    property real cellRadius: simple ? 0 : 0.08
     property real touchTarget: 44
     property real markerMin: 28
-    // The remote grid: the gap between keys and the corner radius as parts of a key's pitch, the
-    // least key size (px) that shows labels
+    // The remote grid: the gap between keys and the corner radius as parts of a key's pitch (0
+    // while simple), the least key size (px) that shows labels
     property real gridGapScale: 0.08
-    property real gridKeyRadius: 0.12
+    property real gridKeyRadius: simple ? 0 : 0.12
     property real gridLabelMinKey: 36
 
     function cellColor(role, lit) {

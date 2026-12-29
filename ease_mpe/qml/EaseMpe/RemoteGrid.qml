@@ -20,9 +20,10 @@
 //   keySize          (read only) a key's pitch in px
 //
 // Rendering (qt_surface.py): the LEDs are one texture (GridLevels: a texel per key, the varibright
-// ramp as its colour table), scaled with nearest filtering; over it a static mask (the gaps and
-// the keys' rounded corners in the background colour, a faint outline per key), drawn again only
-// when the size changes. A change of the LEDs redraws the texture and nothing else. The key area
+// ramp as its colour table), scaled with nearest filtering; over it a static mask: simple
+// (theme.simple, the default) the gaps as plain bars; the rich look the gaps and the keys' rounded
+// corners in the background colour and a faint outline per key, a multisampled layer drawn again
+// only when the size changes. A change of the LEDs redraws the texture and nothing else. The key area
 // is opaque (the mask in theme.background, or theme.gridGap where that is transparent); around
 // it, the letterbox, only theme.background.
 
@@ -77,15 +78,40 @@ Item {
             curve: root.theme.gridCurve
         }
 
-        // The static mask: the background with a rounded hole per key, a faint edge around each
-        // (built when the size changes; a cached layer)
+        // The static mask, simple (theme.simple, the default): the gaps between the keys as plain
+        // bars, one batch
+        Repeater {
+            model: root.theme.simple ? root.columns + 1 : 0
+            delegate: Rectangle {
+                required property int index
+                x: index * root.keySize - root.gap / 2
+                width: root.gap
+                height: keys.height
+                color: root.maskColor
+            }
+        }
+        Repeater {
+            model: root.theme.simple ? root.rows + 1 : 0
+            delegate: Rectangle {
+                required property int index
+                y: index * root.keySize - root.gap / 2
+                width: keys.width
+                height: root.gap
+                color: root.maskColor
+            }
+        }
+        // The rich look's: the background with a rounded hole per key, a faint edge around each
+        // (built when the size changes; a cached layer, multisampled)
         Shape {
             id: mask
+            visible: !root.theme.simple
             anchors.fill: parent
             preferredRendererType: Shape.GeometryRenderer
-            layer.enabled: true
+            layer.enabled: visible
             layer.samples: 4
             readonly property string keysPath: {
+                if (!visible)
+                    return ""
                 var k = root.keySize, g = root.gap / 2, r = Math.min(k * root.theme.gridKeyRadius, k / 2 - g)
                 var s = ""
                 for (var y = 0; y < root.rows; y++) {
@@ -137,7 +163,7 @@ Item {
                     y: -height / 2
                     width: groupName.implicitWidth + 8
                     height: groupName.implicitHeight + 2
-                    radius: 3
+                    radius: root.theme.simple ? 0 : 3
                     color: root.maskColor
                     Text {
                         id: groupName
@@ -185,6 +211,7 @@ Item {
                 width: d
                 height: d
                 radius: d / 2
+                antialiasing: !root.theme.simple
                 color: "transparent"
                 border.width: 2
                 border.color: root.theme.marker

@@ -23,12 +23,13 @@
 // landing point, as wide as the distance was, and flashes its velocity. Tone fields light while
 // they sound.
 //
-// Rendering (weak GPUs, e.g. a Mali on panfrost): everything that changes only with the layout or
-// a lit pad (the panel, the pan, the hands' patches, the areas, the pads and their labels) is one
-// layer (padLayer: a texture of the surface's size, 4x multisampled; drawn again only when a pad
-// lights or goes out), its shapes triangulated (Shape.GeometryRenderer: straight-edged, and the
-// layer's multisampling smooths them); only the touches (markers, rings, ripples) draw live on
-// top. Nothing in the layer reads per-touch state: the pads bind engine.litRevision (bumped when
+// Rendering (weak GPUs, e.g. a Mali on panfrost: doc/QML_PERFORMANCE.md): everything that changes only
+// with the layout or a lit pad (the panel, the pan, the hands' patches, the areas, the pads and
+// their labels) is one layer (padLayer: a texture of the surface's size, drawn again only when a
+// pad lights or goes out), its shapes triangulated (Shape.GeometryRenderer: straight-edged); only
+// the touches (markers, rings, ripples) draw live on top. theme.simple (the default): plain fills,
+// no edges, square drum pads, no colour fades, the layer not multisampled; the rich look: the
+// gradients, the edges, rounded drum pads, the layer 4x multisampled (it smooths the edges). Nothing in the layer reads per-touch state: the pads bind engine.litRevision (bumped when
 // the lit pads change), not engine.revision (every finger move).
 
 import QtQuick
@@ -123,7 +124,9 @@ Item {
         anchors.fill: parent
         readonly property bool cached: layer.enabled
         layer.enabled: surface.visible && surface.pads.length > 0
-        layer.samples: 4
+        // multisampled in the rich look only: re-rendering a 4x layer when a pad lights took ~20 ms
+        // of the Duet's GPU (a missed frame), a plain one ~5 ms
+        layer.samples: surface.theme.simple ? 0 : 4
 
         Rectangle {
             anchors.fill: parent
@@ -138,7 +141,7 @@ Item {
             y: (surface.panel.y || 0) * surface.unit
             width: (surface.panel.width || 0) * surface.unit
             height: (surface.panel.height || 0) * surface.unit
-            radius: height * 0.04
+            radius: surface.theme.simple ? 0 : height * 0.04
             color: surface.theme.thunderPanel
         }
 
@@ -274,20 +277,24 @@ Item {
 
                 // Ellipses (round drum pads, the handpan's fields): a dimple, lighter in the middle
                 Shape {
+                    id: ellipseShape
                     anchors.fill: parent
                     visible: padItem.elliptic
                     preferredRendererType: Shape.GeometryRenderer
+                    // the rich look's (theme.simple false; simple: the plain colour, no edge)
+                    readonly property ShapeGradient dimple: RadialGradient {
+                        centerX: padItem.width / 2; centerY: padItem.height / 2
+                        focalX: padItem.width / 2; focalY: padItem.height * 0.42
+                        centerRadius: Math.max(padItem.width, padItem.height) / 2
+                        focalRadius: 0
+                        GradientStop { position: 0.0; color: Qt.lighter(surface.fieldColor(padItem.modelData, padItem.lit), 1.35) }
+                        GradientStop { position: 1.0; color: Qt.darker(surface.fieldColor(padItem.modelData, padItem.lit), 1.25) }
+                    }
                     ShapePath {
-                        strokeWidth: padItem.lit === "held" ? 3 : 1.5
+                        strokeWidth: surface.theme.simple ? -1 : padItem.lit === "held" ? 3 : 1.5
                         strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
-                        fillGradient: RadialGradient {
-                            centerX: padItem.width / 2; centerY: padItem.height / 2
-                            focalX: padItem.width / 2; focalY: padItem.height * 0.42
-                            centerRadius: Math.max(padItem.width, padItem.height) / 2
-                            focalRadius: 0
-                            GradientStop { position: 0.0; color: Qt.lighter(surface.fieldColor(padItem.modelData, padItem.lit), 1.35) }
-                            GradientStop { position: 1.0; color: Qt.darker(surface.fieldColor(padItem.modelData, padItem.lit), 1.25) }
-                        }
+                        fillColor: surface.fieldColor(padItem.modelData, padItem.lit)
+                        fillGradient: surface.theme.simple ? null : ellipseShape.dimple
                         PathAngleArc {
                             centerX: padItem.width / 2; centerY: padItem.height / 2
                             radiusX: padItem.width / 2 - 1; radiusY: padItem.height / 2 - 1
@@ -306,18 +313,21 @@ Item {
                     readonly property real ox: padItem.modelData.cx - padItem.modelData.rx
                     readonly property real oy: padItem.modelData.cy - padItem.modelData.ry
                     readonly property color fill: padItem.polygon ? surface.thunderColor(padItem.modelData, padItem.lit) : "black"
+                    // the rich look's (theme.simple false; simple: the plain colour, no edge)
+                    readonly property ShapeGradient slide: LinearGradient {
+                        x1: polygonShape.axis ? (polygonShape.axis.x0 - polygonShape.ox) * surface.unit : padItem.width / 2
+                        y1: polygonShape.axis ? (polygonShape.axis.y0 - polygonShape.oy) * surface.unit : 0
+                        x2: polygonShape.axis ? (polygonShape.axis.x1 - polygonShape.ox) * surface.unit : padItem.width / 2
+                        y2: polygonShape.axis ? (polygonShape.axis.y1 - polygonShape.oy) * surface.unit : padItem.height
+                        GradientStop { position: 0.0; color: polygonShape.axis ? Qt.darker(polygonShape.fill, 1.25) : Qt.lighter(polygonShape.fill, 1.08) }
+                        GradientStop { position: 1.0; color: polygonShape.axis ? Qt.lighter(polygonShape.fill, 1.1) : Qt.darker(polygonShape.fill, 1.08) }
+                    }
                     ShapePath {
-                        strokeWidth: padItem.lit === "held" ? 3 : 1
+                        strokeWidth: surface.theme.simple ? -1 : padItem.lit === "held" ? 3 : 1
                         strokeColor: padItem.lit === "held" ? surface.theme.marker : surface.theme.thunderKeyEdge
                         joinStyle: ShapePath.RoundJoin
-                        fillGradient: LinearGradient {
-                            x1: polygonShape.axis ? (polygonShape.axis.x0 - polygonShape.ox) * surface.unit : padItem.width / 2
-                            y1: polygonShape.axis ? (polygonShape.axis.y0 - polygonShape.oy) * surface.unit : 0
-                            x2: polygonShape.axis ? (polygonShape.axis.x1 - polygonShape.ox) * surface.unit : padItem.width / 2
-                            y2: polygonShape.axis ? (polygonShape.axis.y1 - polygonShape.oy) * surface.unit : padItem.height
-                            GradientStop { position: 0.0; color: polygonShape.axis ? Qt.darker(polygonShape.fill, 1.25) : Qt.lighter(polygonShape.fill, 1.08) }
-                            GradientStop { position: 1.0; color: polygonShape.axis ? Qt.lighter(polygonShape.fill, 1.1) : Qt.darker(polygonShape.fill, 1.08) }
-                        }
+                        fillColor: polygonShape.fill
+                        fillGradient: surface.theme.simple ? null : polygonShape.slide
                         PathPolyline {
                             path: padItem.polygon ? surface.polygonPath(padItem.modelData.vertices, polygonShape.ox,
                                                                          polygonShape.oy, 0, 0, 1) : []
@@ -357,11 +367,11 @@ Item {
                 Rectangle {
                     anchors.fill: parent
                     visible: !padItem.elliptic && !padItem.polygon
-                    radius: padItem.modelData.corner * surface.unit
+                    radius: surface.theme.simple ? 0 : padItem.modelData.corner * surface.unit
                     color: surface.fieldColor(padItem.modelData, padItem.lit)
-                    border.width: padItem.lit === "held" ? 3 : 1
+                    border.width: surface.theme.simple ? 0 : padItem.lit === "held" ? 3 : 1
                     border.color: padItem.lit === "held" ? surface.theme.marker : surface.theme.padEdge
-                    Behavior on color { ColorAnimation { duration: 60 } }
+                    Behavior on color { enabled: !surface.theme.simple; ColorAnimation { duration: 60 } }
                 }
                 // A thunder key's labels: its letter, the note number (or its controller) and name; on
                 // a feather towards its far end (as on the overlay)
@@ -466,11 +476,13 @@ Item {
             Shape {
                 visible: mark.pad !== null && mark.pad.shape === "polygon"
                 anchors.fill: parent
-                preferredRendererType: Shape.CurveRenderer
+                // simple: triangulated, solid (the curve renderer's dashes rebuilt per frame cost
+                // ~1 ms on the Duet)
+                preferredRendererType: surface.theme.simple ? Shape.GeometryRenderer : Shape.CurveRenderer
                 ShapePath {
                     strokeWidth: 2
                     strokeColor: surface.theme.marker
-                    strokeStyle: ShapePath.DashLine
+                    strokeStyle: surface.theme.simple ? ShapePath.SolidLine : ShapePath.DashLine
                     fillColor: "transparent"
                     PathPolyline {
                         path: {
@@ -499,11 +511,13 @@ Item {
                 y: mark.pad ? mark.pad.cy * surface.unit : 0
                 rotation: mark.pad ? mark.pad.angle * 180 / Math.PI : 0
                 transformOrigin: Item.TopLeft
-                preferredRendererType: Shape.CurveRenderer
+                // simple: triangulated, solid (the curve renderer's dashes rebuilt per frame cost
+                // ~1 ms on the Duet)
+                preferredRendererType: surface.theme.simple ? Shape.GeometryRenderer : Shape.CurveRenderer
                 ShapePath {
                     strokeWidth: 2
                     strokeColor: surface.theme.marker
-                    strokeStyle: ShapePath.DashLine
+                    strokeStyle: surface.theme.simple ? ShapePath.SolidLine : ShapePath.DashLine
                     fillColor: "transparent"
                     PathAngleArc {
                         radiusX: mark.pad ? Math.max(1, Math.min(1.2, mark.distance) * mark.pad.rx * surface.unit) : 1
@@ -517,7 +531,7 @@ Item {
                 objectName: "expressionRings"
                 anchors.fill: parent
                 visible: surface.showRings && mark.info !== null && mark.pad !== null
-                info: mark.info
+                info: surface.showRings ? mark.info : null  // hidden: its bindings don't follow the touch
                 settings: surface.ringSettings
                 theme: surface.theme
                 cx: mark.px
@@ -540,6 +554,7 @@ Item {
                 width: mark.ring
                 height: mark.ring
                 radius: width / 2
+                antialiasing: !surface.theme.simple
                 color: "transparent"
                 border.width: 3
                 border.color: mark.info && mark.info.stolen ? surface.theme.markerStolen : surface.theme.marker
@@ -600,6 +615,7 @@ Item {
             width: surface.theme.markerMin + grow * reach
             height: width
             radius: width / 2
+            antialiasing: !surface.theme.simple
             color: "transparent"
             border.width: 3
             border.color: surface.theme.ripple
