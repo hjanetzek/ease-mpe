@@ -30,15 +30,18 @@
 //                     touch_rings / touch_ring_labels)
 //   showPanel         the thunder's panel (PadSurface's)
 //   showDebug         the touch debug view (TouchDebug, engine.debug.visible) over the view (true);
-//                     the standalone has its own over the window (false here)
+//                     the standalone has its own over the window (false here); created while shown
 //   showCalibration   the hands' calibration (HandCalibration) over the view (true); the standalone
-//                     has its own over the window's settings bar too (false here)
+//                     has its own over the window's settings bar too (false here); created while
+//                     a calibration runs
 //   mode              (read only) "keygrid", "pads" or "grid"
 //   playing           (read only) active, visible and not covered by the debug panel
 //   playingSurface    (read only) the item the touches are normalised to: the keygrid, the pads, or
 //                     the remote surface's key area
 //   surfaceRows       (read only) the rows shown (a host sizes its bars by it)
-//   keyGrid, padSurface, remoteSurface   (read only) the items (remoteSurface null without surface)
+//   keyGrid, padSurface, remoteSurface   (read only) the items: only the mode's exists (created
+//                     when the mode is entered, destroyed when it is left), the others null;
+//                     remoteSurface null without surface
 // Functions: pushGeometry() (the view moved by an ancestor the view doesn't see: call it then)
 
 import QtQuick
@@ -64,11 +67,11 @@ Item {
     readonly property bool pads: engine.surface !== "keygrid" && !remote
     readonly property string mode: remote ? "grid" : pads ? "pads" : "keygrid"
     readonly property bool playing: active && visible && !(engine.debug.visible && engine.debug.panel)
-    readonly property Item keyGrid: keyGridItem
-    readonly property Item padSurface: padItem
+    readonly property Item keyGrid: keyGridLoader.item
+    readonly property Item padSurface: padLoader.item
     readonly property Item remoteSurface: remoteLoader.item
     readonly property Item playingSurface: remote ? (remoteSurface ? remoteSurface.keyArea : null)
-                                                  : pads ? padItem : keyGridItem
+                                                  : pads ? padSurface : keyGrid
     readonly property int surfaceRows: remote ? (surface ? surface.rows : 1) : !pads ? engine.rows
                                        : engine.surface === "drums" ? engine.settings.drum_rows
                                        : engine.surface === "hands" ? 2 * engine.settings.hands_rows
@@ -122,39 +125,45 @@ Item {
     onWindowHeightChanged: pushGeometry()
     Component.onCompleted: { engine.setScreenActive(playing); pushGeometry(); showSurface() }
 
-    KeyGrid {
-        id: keyGridItem
-        objectName: "keyGrid"
+    // Only the mode's surface exists (a Loader each: the others aren't created, nor kept bound to
+    // the bridge while hidden; creating one costs tens of ms on a weak device)
+    Loader {
+        id: keyGridLoader
         anchors.fill: parent
-        visible: !view.pads && !view.remote
-        engine: view.engine
-        theme: view.theme
-        multitouch: view.multitouch
-        maximumTouchPoints: view.maximumTouchPoints
-        mouseEnabled: view.mouseEnabled
-        showNames: view.showNames
-        showMarkers: view.showMarkers
-        showRings: view.showRings
-        showRingLabels: view.showRingLabels
-        inputEnabled: view.inputOn && visible
+        active: view.mode === "keygrid"
+        sourceComponent: KeyGrid {
+            objectName: "keyGrid"
+            engine: view.engine
+            theme: view.theme
+            multitouch: view.multitouch
+            maximumTouchPoints: view.maximumTouchPoints
+            mouseEnabled: view.mouseEnabled
+            showNames: view.showNames
+            showMarkers: view.showMarkers
+            showRings: view.showRings
+            showRingLabels: view.showRingLabels
+            inputEnabled: view.inputOn
+        }
     }
 
-    PadSurface {
-        id: padItem
-        objectName: "padSurface"
+    Loader {
+        id: padLoader
         anchors.fill: parent
-        visible: view.pads
-        engine: view.engine
-        theme: view.theme
-        multitouch: view.multitouch
-        maximumTouchPoints: view.maximumTouchPoints
-        mouseEnabled: view.mouseEnabled
-        showNames: view.showNames
-        showMarkers: view.showMarkers
-        showRings: view.showRings
-        showRingLabels: view.showRingLabels
-        showPanel: view.showPanel
-        inputEnabled: view.inputOn && visible
+        active: view.pads
+        sourceComponent: PadSurface {
+            objectName: "padSurface"
+            engine: view.engine
+            theme: view.theme
+            multitouch: view.multitouch
+            maximumTouchPoints: view.maximumTouchPoints
+            mouseEnabled: view.mouseEnabled
+            showNames: view.showNames
+            showMarkers: view.showMarkers
+            showRings: view.showRings
+            showRingLabels: view.showRingLabels
+            showPanel: view.showPanel
+            inputEnabled: view.inputOn
+        }
     }
 
     // The remote surface: the client's grid, and its screen, buttons, knobs and arc when it has
@@ -163,8 +172,7 @@ Item {
     Loader {
         id: remoteLoader
         anchors.fill: parent
-        active: view.surface !== null
-        visible: view.remote
+        active: view.remote && view.surface !== null
         sourceComponent: RemoteSurface {
             objectName: "remoteSurface"
             surface: view.surface
@@ -172,7 +180,7 @@ Item {
             multitouch: view.multitouch
             maximumTouchPoints: view.maximumTouchPoints
             mouseEnabled: view.mouseEnabled
-            inputEnabled: view.inputOn && view.remote
+            inputEnabled: view.inputOn
             onKeyRectChanged: view.pushGeometry()
             onKeyAreaChanged: view.pushGeometry()
         }
@@ -183,7 +191,7 @@ Item {
     Loader {
         anchors.fill: parent
         z: 3
-        active: view.showCalibration
+        active: view.showCalibration && view.engine.calibration.active === true
         sourceComponent: HandCalibration {
             objectName: "handCalibration"
             engine: view.engine
@@ -196,7 +204,7 @@ Item {
     Loader {
         anchors.fill: parent
         z: 2
-        active: view.showDebug
+        active: view.showDebug && view.engine.debug.visible
         sourceComponent: TouchDebug {
             objectName: "touchDebug"
             engine: view.engine

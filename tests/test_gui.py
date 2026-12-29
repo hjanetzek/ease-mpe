@@ -146,7 +146,8 @@ class SurfaceTest(unittest.TestCase):
         QTest.qWait(60)
         pads = self.window.findChild(QtQuick.QQuickItem, "padSurface")
         self.assertTrue(pads.isVisible())
-        self.assertFalse(self.grid.isVisible())
+        # only the mode's surface exists (EaseView's Loaders)
+        self.assertIsNone(self.window.findChild(QtQuick.QQuickItem, "keyGrid"))
         self.assertAlmostEqual(self.instrument.aspect, pads.width() / pads.height(), places=3)
         self.assertEqual(len(self.bridge.pads), 16)
         device = QTest.createTouchDevice()
@@ -410,7 +411,8 @@ class SurfaceTest(unittest.TestCase):
             QTest.touchEvent(self.window, device).release(0, points[0]).release(1, points[1]).release(2, points[2]).commit()
             QTest.qWait(80)
             self.assertEqual(self.notes_on(), [])
-            self.assertFalse(overlay.isVisible())
+            # done: the overlay is gone (created only while a calibration runs)
+            self.assertIsNone(self.window.findChild(QtQuick.QQuickItem, "handCalibration"))
             self.assertIsNotNone(self.instrument.settings.hands_calibration)
             fit = self.instrument.pads.fit
             self.assertTrue(fit["calibrated"])
@@ -436,7 +438,7 @@ class SurfaceTest(unittest.TestCase):
             QTest.mouseClick(self.window, Qt.LeftButton, Qt.NoModifier, self.centre_of("calibrationCancel"))
             QTest.qWait(60)
             self.assertFalse(self.instrument.calibrating)
-            self.assertFalse(overlay.isVisible())
+            self.assertIsNone(self.window.findChild(QtQuick.QQuickItem, "handCalibration"))
         finally:
             qInstallMessageHandler(previous)
         self.assertEqual([m for m in messages if "qml" in m.lower() or "Error" in m], [])

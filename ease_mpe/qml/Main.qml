@@ -74,28 +74,33 @@ ApplicationWindow {
         anchors.bottom: monitor.visible ? monitor.top : statusBar.top
     }
 
-    // The hands' calibration over the playing surface (while it runs; the touches go through)
-    HandCalibration {
-        id: handCalibration
-        objectName: "handCalibration"
+    // The hands' calibration over the playing surface (while it runs; the touches go through;
+    // created only then)
+    Loader {
         z: 3
-        engine: ease
-        theme: easeTheme
         anchors.fill: easeView
+        active: ease.calibration.active === true
+        sourceComponent: HandCalibration {
+            objectName: "handCalibration"
+            engine: ease
+            theme: easeTheme
+        }
     }
 
     // The touch debug view: over the playing surface (the overlay) or over everything but the
-    // status line (the panel; the surface doesn't play meanwhile)
-    TouchDebug {
-        id: touchDebug
-        objectName: "touchDebug"
+    // status line (the panel; the surface doesn't play meanwhile); created only while shown
+    Loader {
         z: 2
-        engine: ease
-        theme: easeTheme
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: ease.debug.panel ? parent.top : easeView.top
         anchors.bottom: ease.debug.panel ? statusBar.top : easeView.bottom
+        active: ease.debug.visible
+        sourceComponent: TouchDebug {
+            objectName: "touchDebug"
+            engine: ease
+            theme: easeTheme
+        }
     }
 
     MidiMonitor {

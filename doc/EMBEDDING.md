@@ -311,13 +311,17 @@ window's shortcuts: the host's own (Main.qml is one EaseView with them around it
 | `multitouch`, `maximumTouchPoints`, `mouseEnabled`, `showNames`, `showMarkers` | as KeyGrid's | passed to the surface shown |
 | `showRings`, `showRingLabels` | the settings' `touch_rings`, `touch_ring_labels` | |
 | `showPanel` | `true` | the thunder's panel (PadSurface's) |
-| `showDebug` | `true` | the touch debug view (`engine.debug.visible`) over the view: the overlay, or the panel covering it (Main.qml: false, its own covers the window) |
-| `showCalibration` | `true` | the hands' calibration over the view while it runs (Main.qml: false, its own lies over the settings bar too) |
+| `showDebug` | `true` | the touch debug view (`engine.debug.visible`) over the view: the overlay, or the panel covering it (Main.qml: false, its own covers the window); created only while shown |
+| `showCalibration` | `true` | the hands' calibration over the view while it runs (Main.qml: false, its own lies over the settings bar too); created only while it runs |
 | `mode` | read only | `"keygrid"`, `"pads"`, `"grid"` |
 | `playing` | read only | `active && visible` and not under the debug panel |
 | `playingSurface` | read only | the item the touches are normalised to (the keygrid, the pads, the remote surface's key area) |
 | `surfaceRows` | read only | the rows shown (Main.qml sizes the settings bar's overlay by it) |
-| `keyGrid`, `padSurface`, `remoteSurface` | read only | the items (`remoteSurface` null without a surface) |
+| `keyGrid`, `padSurface`, `remoteSurface` | read only | the items: only the mode's exists (created when the mode is entered, destroyed when it is left), the others null; `remoteSurface` null without a surface |
+
+Only the mode's surface exists (a `Loader` each): creating one costs tens of ms on a weak device
+(the Duet: the keygrid ~70 ms, the touch debug view ~75 ms), and a hidden one would still follow
+every touch. A host holding one of the items keeps it only while its mode is shown.
 
 `pushGeometry()`: the geometry again; EaseView sees its own moves and resizes, the mode's and
 the window's size, not an ancestor's move: a host moving a parent calls it. The `surface` may

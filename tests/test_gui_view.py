@@ -129,9 +129,15 @@ class EaseViewTest(EaseViewCase):
     def test_keygrid_and_pads(self):
         self.assertEqual(self.qml_errors(), [])
         self.assertEqual(self.view.property("mode"), "keygrid")
-        grid, pads = self.item("keyGrid"), self.item("padSurface")
+        # Only the mode's surface exists (the others aren't created: EaseView's Loaders), and the
+        # overlays only while shown
+        grid = self.item("keyGrid")
         self.assertTrue(grid.isVisible())
-        self.assertFalse(pads.isVisible())
+        self.assertIsNone(self.item("padSurface"))
+        self.assertIsNone(self.item("remoteSurface"))
+        self.assertIsNone(self.item("touchDebug"))
+        self.assertIsNone(self.item("handCalibration"))
+        self.assertEqual(self.view.property("keyGrid"), grid)
         self.assertEqual((grid.width(), grid.height()), (600, 400))
         # The key area in the window, the window's size
         self.assertEqual(self.bridge._geometry, (40, 30, 600, 400, 800, 480))
@@ -145,8 +151,10 @@ class EaseViewTest(EaseViewCase):
         # The pads by the bridge's setting
         self.assertTrue(self.bridge.set("surface", "drums"))
         self.wait_for(lambda: self.view.property("mode") == "pads")
+        pads = self.item("padSurface")
         self.assertTrue(pads.isVisible())
-        self.assertFalse(grid.isVisible())
+        self.assertIsNone(self.item("keyGrid"))
+        self.assertIsNone(self.view.property("keyGrid"))
         self.assertEqual(self.view.property("surfaceRows"), self.instrument.settings.drum_rows)
         # Resized by the host: pushed again; moved by an ancestor: the host calls pushGeometry
         self.item("host").setWidth(500)
