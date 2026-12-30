@@ -60,6 +60,7 @@ Window {
 @unittest.skipUnless(HAVE_QT, "PySide6 missing")
 class EaseViewCase(unittest.TestCase):
     own_grid = True
+    host_qml = HOST_QML
     settings = Settings().updated(columns=8, rows=4)
 
     @classmethod
@@ -77,7 +78,7 @@ class EaseViewCase(unittest.TestCase):
         self.engine = QQmlApplicationEngine()
         self.engine.addImportPath(qml_import_path())
         self.engine.rootContext().setContextProperty("ease", self.bridge)
-        self.engine.loadData(HOST_QML)
+        self.engine.loadData(self.host_qml)
         self.assertTrue(self.engine.rootObjects(), "the QML did not load")
         self.window = self.engine.rootObjects()[0]
         QTest.qWaitForWindowExposed(self.window)
@@ -297,3 +298,74 @@ class HostSurfacesTest(EaseViewCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+UNDER_QML = b"""
+import QtQuick
+import EaseMpe
+Window {
+    width: 800
+    height: 480
+    visible: true
+    property int touches: 0
+    property int clicks: 0
+    // The embedder's items underneath the view (zynthian's controllers)
+    MouseArea {
+        anchors.fill: parent
+        onPressed: clicks++
+    }
+    MultiPointTouchArea {  // above the MouseArea: the touches here, the mouse passes on
+        anchors.fill: parent
+        mouseEnabled: false
+        onPressed: (points) => touches += points.length
+    }
+    EaseView {
+        objectName: "view"
+        x: 40
+        y: 30
+        width: 600
+        height: 400
+        engine: ease
+    }
+}
+"""
+
+
+class InputBlockTest(EaseViewCase):
+    """The view owns its rect: nothing it covers reaches the items underneath, played or not."""
+    host_qml = UNDER_QML
+
+    def press(self, x, y):
+        device = QTest.createTouchDevice()
+        QTest.touchEvent(self.window, device).press(0, QPoint(x, y)).commit()
+        QTest.qWait(20)
+        QTest.touchEvent(self.window, device).release(0, QPoint(x, y)).commit()
+        QTest.mousePress(self.window, Qt.LeftButton, Qt.NoModifier, QPoint(x, y))
+        QTest.mouseRelease(self.window, Qt.LeftButton, Qt.NoModifier, QPoint(x, y))
+        QTest.qWait(20)
+
+    def under(self):
+        return self.window.property("touches"), self.window.property("clicks")
+
+    def test_blocked(self):
+        self.press(300, 200)  # on the keys, playing
+        self.assertEqual(self.under(), (0, 0))
+        self.view.setProperty("active", False)  # shown only: the keys' area is off
+        QTest.qWait(30)
+        self.press(300, 200)
+        self.assertEqual(self.under(), (0, 0))
+        self.press(700, 200)  # outside the view: the items underneath get it
+        self.assertEqual(self.under(), (1, 1))
+        for surface in ("drums", "grid"):  # the pads; the remote surface without a client
+            self.assertTrue(self.bridge.set("surface", surface))
+            QTest.qWait(80)
+            self.press(300, 200)
+            self.assertEqual(self.under(), (1, 1), surface)
+        self.assertEqual(self.qml_errors(), [])
+
+    def test_fall_through(self):
+        self.view.setProperty("blockInput", False)
+        self.view.setProperty("active", False)
+        QTest.qWait(30)
+        self.press(300, 200)
+        self.assertEqual(self.under(), (1, 1))

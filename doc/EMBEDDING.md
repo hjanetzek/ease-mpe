@@ -290,6 +290,12 @@ The instrument's playing view, as the standalone shows it, without the window's 
 EaseView { engine: ease; surface: shownSurface; theme: EaseTheme { ... }; active: pageShown }
 ```
 
+**The view owns its rect** (`blockInput`, default true): every touch, mouse and wheel event over it
+stops there, also what it doesn't play (the native engine reading the device, `active` false, the
+input gate closed, a gap or margin), so the host's items underneath (zynthian's screens under the
+overlay) never get them. Global gestures the host keeps (an edge swipe) belong outside the view's
+rect or in an item above it. `blockInput: false` lets what the surfaces don't take fall through.
+
 It shows what `engine.surface` (the settings' `surface`) says: the keygrid (`KeyGrid`), the pads
 (`PadSurface`: drums, handpan, hands, thunder) or the remote surface (`RemoteSurface`, grid mode);
 the mode changes through the bridge (`ease.set("surface", "grid")`, `from_dict`). What belongs to

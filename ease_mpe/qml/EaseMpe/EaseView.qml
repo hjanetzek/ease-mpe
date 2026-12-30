@@ -42,6 +42,9 @@
 //   keyGrid, padSurface, remoteSurface   (read only) the items: only the mode's exists (created
 //                     when the mode is entered, destroyed when it is left), the others null;
 //                     remoteSurface null without surface
+//   blockInput        the view takes every touch, mouse and wheel event over its rect, played or
+//                     not (true): nothing reaches an embedder's items underneath (false: what the
+//                     surfaces don't take falls through)
 // Functions: pushGeometry() (the view moved by an ancestor the view doesn't see: call it then)
 
 import QtQuick
@@ -62,6 +65,7 @@ Item {
     property bool showPanel: true
     property bool showDebug: true
     property bool showCalibration: true
+    property bool blockInput: true
 
     readonly property bool remote: engine.surface === "grid"
     readonly property bool pads: engine.surface !== "keygrid" && !remote
@@ -124,6 +128,19 @@ Item {
     onWindowWidthChanged: pushGeometry()
     onWindowHeightChanged: pushGeometry()
     Component.onCompleted: { engine.setScreenActive(playing); pushGeometry(); showSurface() }
+
+    // The view owns its rect (blockInput): every touch and mouse event over it stops here, also
+    // when the surfaces don't take it (the native engine reads the device, not playing, the input
+    // gate closed, a gap or margin), so an embedder's items underneath never get them. Below the
+    // surfaces: their own touch areas take theirs first
+    MultiPointTouchArea {
+        objectName: "easeViewInputBlock"
+        anchors.fill: parent
+        enabled: view.blockInput
+        mouseEnabled: true
+        maximumTouchPoints: 20
+    }
+    WheelHandler { enabled: view.blockInput }
 
     // Only the mode's surface exists (a Loader each: the others aren't created, nor kept bound to
     // the bridge while hidden; creating one costs tens of ms on a weak device)
